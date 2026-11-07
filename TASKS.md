@@ -1259,6 +1259,12 @@ Checked against the code on 2026-10-25.
 - **App tests broken by recent kernel commits.** Five cad-core failures in mesh volumes and
   STEP round trips have no known cause yet; bisect them here
   ([../PiezaCAD/TASKS.md](../PiezaCAD/TASKS.md) A1).
+- **Cutting an inverted `Processor` renumbers its parameters.** `Processor::cut` maps
+  `t` through the entity's current range when the orientation is reversed, so each piece
+  of an inverted `Conic` gets a new parameterization. Callers that cut one edge several
+  times at precomputed parameters (the app knurl's `split_rim`) then fail. The exact rim
+  chamfer avoids it by copying curves in their own direction; the decorator still breaks
+  the `Cut` contract. Add a test that cuts an inverted conic twice.
 - **Offsets for shell and thicken.** Typed offsets of spline surfaces, curved thickening and
   general concave shelling (plane-plane concave joins already work). Blocks the app's
   surfacing (`../PiezaCAD/TASKS.md` C6).
@@ -1866,3 +1872,21 @@ tolerance (1e-3 contract; actual8.8e-7). Decision for the user: exact rational c
 plane/coaxial-cylinder chamfers (rational chamfer surfaces in that path), or tighter
 contact fits (latency cost, needs benchmarks). No QA tolerance change. I2 positive export
 still passes exact QA. Evidence: target/ordinary-qa-20261107.
+
+2026-11-07 exact rounded-rim chamfers (user decision: exact cones, benchmarked against
+OCCT). Corrects the attribution above: the four failing OCCT pairs were parameter drift
+(curve point against pcurve point 7.4e-7 to 8.8e-7 apart), not a surface gap; the edges
+lay within 2.5e-9 of both faces. OCCT rebuilds pcurves for our spline edges on import.
+The consumed-corner rim builder (now `fillet/chamfer_rim.rs`) runs first for every
+tangent-projection rim of perpendicular planes and coaxial convex cylinders. It builds
+planar strips, `RevolutedCurve` cones and contacts copied from the rim curves, and the
+fitted path stays the fallback. The ordinary control's STEP is all analytic and OCCT
+exact QA passes (`exact_valid 1`, no witness in 80 pairs). Matched timing, one pinned
+core, median of 5x50: Truck 0.815 ms (was 17.547 ms) against OCCT 7.9.3 1.137 ms at
+d=0.2; 0.806 / 17.095 / 1.138 ms at d=0.5. The new r5 exactness test fails on the
+parent. tangent_chamfer_fit now samples each face's trimmed domain, because a cone's
+parameter domain is the full revolution. Only the knurled-bushing corpus mesh volume
+moved (chord error; fine meshes converge on the exact volume from both versions).
+Shapeops 709/709 with I2 and 703/704 by default (recorded I2 red); stepio 196/196 with
+ellipse and 190/191 by default (recorded graph test); app 449/449 and 451/451.
+Evidence: truck-benchmarks/results/2026-11-07-exact-rim-chamfer.

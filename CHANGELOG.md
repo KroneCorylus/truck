@@ -6,6 +6,10 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Chamfer planar rims bounded by perpendicular planes and coaxial convex cylinders exactly,
+  with planar strips, conical corners and circular contacts, before trying the fitted
+  tangent-chain path. Their STEP output is fully analytic and passes OCCT exact checks.
+  The rounded-cube rim chamfer drops from 17.5 ms to 0.82 ms (OCCT 7.9.3: 1.14 ms).
 - Import bounded STEP edges with an explicit caller-selected endpoint allowance while
   retaining the source curves; read declared length uncertainties and reject invalid
   allowances. Map spline parameter curves on cylinders and cones without changing their

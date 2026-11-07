@@ -2,8 +2,10 @@ use super::planar::valid_boundaries;
 use rustc_hash::FxHashMap as HashMap;
 use truck_modeling::*;
 
-// When an inset consumes a convex circular corner, its cone ends at an apex.
-// Below that apex the two planar chamfers meet along a new straight ridge.
+// Exact chamfer of a planar rim bounded by perpendicular planes and convex coaxial cylinders:
+// planar strips, conical corners and contacts that are transformed copies of the rim.
+// When an inset consumes a corner, its cone ends at an apex and the two neighbouring
+// planar chamfers meet along a new straight ridge below it.
 pub(super) fn chamfer(shell: &Shell, wire: &Wire, d0: f64, d1: f64, tol: f64) -> Option<Shell> {
     if wire.len() < 3 {
         return None;
@@ -58,7 +60,8 @@ pub(super) fn chamfer(shell: &Shell, wire: &Wire, d0: f64, d1: f64, tol: f64) ->
                 },
                 true,
             ) => {
-                if axis.cross(normal).magnitude() > TOLERANCE {
+                // Non-planar sides are not re-validated, so they must not carry holes.
+                if axis.cross(normal).magnitude() > TOLERANCE || side.boundaries().len() != 1 {
                     return None;
                 }
                 let center = origin + axis * (edge.front().point() - origin).dot(axis);
@@ -77,9 +80,6 @@ pub(super) fn chamfer(shell: &Shell, wire: &Wire, d0: f64, d1: f64, tol: f64) ->
         .iter()
         .map(|c| c.is_some_and(|(_, r)| inset >= r || inset.near(&r)))
         .collect();
-    if !collapsed.iter().any(|c| *c) {
-        return None;
-    }
     let mut cap_vertices: Vec<_> = (0..nv)
         .map(|i| {
             let point = if i < n {
@@ -173,14 +173,21 @@ pub(super) fn chamfer(shell: &Shell, wire: &Wire, d0: f64, d1: f64, tol: f64) ->
         }
         replacements.insert(old.id(), trim(old, point, vertex)?);
     }
+    // Inverted conics renumber their parameters when cut, so copies keep the source
+    // curve's direction and the edge carries the wire's orientation.
+    let copy = |edge: &Edge, a: &Vertex, b: &Vertex, transform: Matrix4| {
+        let curve = edge.curve().transformed(transform);
+        match edge.orientation() {
+            true => Edge::new(a, b, curve),
+            false => Edge::new(b, a, curve).inverse(),
+        }
+    };
     let side_contacts: Vec<_> = wire
         .iter()
         .enumerate()
         .map(|(i, e)| {
-            let curve = e
-                .oriented_curve()
-                .transformed(Matrix4::from_translation(-normal * depth));
-            Edge::new(&side_vertices[i], &side_vertices[(i + 1) % nv], curve)
+            let [a, b] = [&side_vertices[i], &side_vertices[(i + 1) % nv]];
+            copy(e, a, b, Matrix4::from_translation(-normal * depth))
         })
         .collect();
     let mut cap_contacts = Vec::new();
@@ -205,11 +212,7 @@ pub(super) fn chamfer(shell: &Shell, wire: &Wire, d0: f64, d1: f64, tol: f64) ->
             let transform = Matrix4::from_translation(center.to_vec())
                 * Matrix4::from_scale(scale)
                 * Matrix4::from_translation(-center.to_vec());
-            cap_contacts.push(Some(Edge::new(
-                a,
-                b,
-                wire[i].oriented_curve().transformed(transform),
-            )));
+            cap_contacts.push(Some(copy(&wire[i], a, b, transform)));
         } else {
             if (b.point() - a.point()).dot(direction(i, false)) <= TOLERANCE {
                 return None;
@@ -284,9 +287,12 @@ pub(super) fn chamfer(shell: &Shell, wire: &Wire, d0: f64, d1: f64, tol: f64) ->
             boundary.extend(cross[j].inverse());
         }
         let mut surface: Surface = if let Some((center, radius)) = corners[i] {
-            let apex = center - normal * (depth * (1. - radius / inset));
+            let top = match collapsed[i] {
+                true => center - normal * (depth * (1. - radius / inset)),
+                false => cap_vertices[i].point(),
+            };
             let mut cone: Surface = Processor::new(RevolutedCurve::by_revolution(
-                Curve::Line(Line(apex, side_vertices[i].point())),
+                Curve::Line(Line(top, side_vertices[i].point())),
                 center,
                 normal,
             ))

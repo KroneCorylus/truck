@@ -1,0 +1,6 @@
+d=0.2 truck-new     median    0.815 ms  p95    0.855  max    1.076  n=250  qa: QA consistent faces 18 mesh volume 990.6554774898265 expected 990.6586404101639
+d=0.2 truck-parent  median   17.547 ms  p95   18.955  max   19.465  n=250  qa: QA consistent faces 18 mesh volume 990.6554774898262 expected 990.6586404101639
+d=0.2 occt          median    1.137 ms  p95    1.165  max    1.721  n=250  qa: QA valid 1 faces 18 volume 990.659 expected 990.659 error -4.88853e-12
+d=0.5 truck-new     median    0.806 ms  p95    0.832  max    0.855  n=250  qa: QA consistent faces 18 mesh volume 986.7583194346789 expected 986.7614280664001
+d=0.5 truck-parent  median   17.095 ms  p95   17.274  max   18.763  n=250  qa: QA consistent faces 18 mesh volume 986.7583194346772 expected 986.7614280664001
+d=0.5 occt          median    1.138 ms  p95    1.162  max    1.188  n=250  qa: QA valid 1 faces 18 volume 986.761 expected 986.761 error -5.11591e-12

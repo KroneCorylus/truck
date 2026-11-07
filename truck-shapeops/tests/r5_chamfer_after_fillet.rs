@@ -137,6 +137,42 @@ fn complete_top_wire_after_four_vertical_fillets() {
 }
 
 #[test]
+fn rounded_rim_chamfer_is_exact_cones_planes_and_shared_edges() {
+    let solid = rounded();
+    let wire = top_wire(&solid);
+    for (d0, d1) in [(0.2, 0.2), (0.3, 0.15)] {
+        let result = chamfer_solid_along_wire(&solid, &wire, d0, d1, TOL).unwrap();
+        let mut cones = 0;
+        for face in &result.generated_faces {
+            match face.oriented_surface().elementary() {
+                Some((Elementary::Plane(_), true)) => {}
+                Some((Elementary::Cone { axis, .. }, true)) => {
+                    assert!(axis.cross(Vector3::unit_z()).magnitude() < 1e-12);
+                    cones += 1;
+                }
+                other => panic!("chamfer face is not exact: {other:?}"),
+            }
+        }
+        assert_eq!(cones, 4);
+        // Exact shared edges are what strict STEP checkers rebuild their parameter curves from.
+        for face in result.solid.face_iter() {
+            let surface = face.oriented_surface();
+            for edge in face.edge_iter() {
+                let curve = edge.curve();
+                let (a, b) = curve.range_tuple();
+                for i in 0..=8 {
+                    let p = curve.subs(a + (b - a) * i as f64 / 8.0);
+                    let (u, v) = surface
+                        .search_parameter(p, None, 100)
+                        .expect("point on face");
+                    assert!(surface.subs(u, v).distance(p) < 1e-10);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn asymmetric_distances_follow_wire_orientation() {
     let solid = rounded();
     let wire = top_wire(&solid);

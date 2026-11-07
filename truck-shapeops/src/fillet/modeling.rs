@@ -874,9 +874,10 @@ fn separate_chamfer_wires(
 /// Distances and supported geometry are described by [`super::chamfer_along_wire`]. Reversing
 /// the wire exchanges the sides associated with `d0` and `d1`. Returns `None` on invalid input
 /// or failed construction without modifying the input solid.
-/// On a planar rim bounded by perpendicular planes and convex cylinders, an inset may
-/// consume circular contacts. These corners end in exact conical tips; adjacent planar
-/// chamfers share a ridge beyond each tip. Consumed arcs must be bounded by straight edges.
+/// A planar rim bounded by perpendicular planes and coaxial convex cylinders gets an exact
+/// chamfer: planar strips, conical corners and circular contacts. An inset may consume
+/// circular contacts. These corners end in exact conical tips; adjacent planar chamfers
+/// share a ridge beyond each tip. Consumed arcs must be bounded by straight edges.
 /// For consumed corners, open chains must terminate on straight edges and retain the support faces.
 /// At an open end, a straight terminal edge may extend toward the new contact, allowing
 /// chamfers at concave radial steps. Interior and closed-chain edges remain bounded.
@@ -1045,7 +1046,13 @@ fn chamfer_solid_wire(
             mode,
         )
     };
-    let shell = build(false)
+    // Rims of perpendicular planes and coaxial convex cylinders have an exact chamfer.
+    let exact = (mode == super::chamfer::DistanceMode::TangentProjection)
+        .then(|| super::chamfer_rim::chamfer(&solid.boundaries()[index], wire, d0, d1, tol))
+        .flatten();
+    let shell = exact
+        .ok_or_else(|| Diagnostic::new(Code::BlendConstructionFailed, operation, "exact_rim"))
+        .or_else(|_| build(false))
         .or_else(|error| {
             if solid.boundaries().len() != 1
                 || error.stage != "trim_faces"
@@ -1077,14 +1084,6 @@ fn chamfer_solid_wire(
                 && can_continue_chamfer_contacts(&solid.boundaries()[index], wire)
             {
                 build(true)
-            } else {
-                Err(error)
-            }
-        })
-        .or_else(|error| {
-            if mode == super::chamfer::DistanceMode::TangentProjection {
-                super::chamfer_collapse::chamfer(&solid.boundaries()[index], wire, d0, d1, tol)
-                    .ok_or(error)
             } else {
                 Err(error)
             }

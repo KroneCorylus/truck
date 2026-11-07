@@ -1,0 +1,5 @@
+65a80ec7ca849928ea9eaf0a3f554e9d5f1fb1cab54e4b24ebabb67f2bdd4254  target/exact-rim-chamfer-20261107/truck-rim-new
+72eb3372055e5989ae5f6fcaadb9c6de680e655862e8613debeb55772c9a9b50  target/exact-rim-chamfer-20261107/truck-rim-parent
+99096bb3e73120d9251c4e4a8f74fb71f57b2463eabfe76357c9868930be73bb  target/exact-rim-chamfer-20261107/occt-rim
+51ba0dc7cdc79ce4df9eebf5d19ada72283f72cd66ce4ffb7f0ed22cb61c003f  truck-benchmarks/examples/rim_chamfer_matched.rs
+b52b5def930d27bda4ae33a7b5e6026b2e6c78b9c62feb202e804caadb08ed48  truck-benchmarks/occt/rim_chamfer_matched.cpp

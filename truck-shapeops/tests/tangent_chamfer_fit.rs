@@ -97,36 +97,52 @@ fn check_chamfer(scale: f64, moved: bool, reversed: bool, shifted: bool) {
         1e-4 * scale,
     );
     common::blend::assert_step(&result.solid, material() * scale.powi(3), 1e-4 * scale);
+    use truck_meshalgo::prelude::*;
     for face in &result.generated_faces {
-        let surface = face.oriented_surface();
-        let (urange, vrange) = surface.try_range_tuple();
-        let ((a, b), (c, d)) = (urange.unwrap(), vrange.unwrap());
-        for i in 1..16 {
-            for v in [0.25, 0.5, 0.75] {
-                let (u, v) = (a + (b - a) * i as f64 / 16., c + (d - c) * v);
-                let p = inverse.transform_point(surface.subs(u, v));
-                let n = inverse.transform_vector(surface.normal(u, v)).normalize();
-                let (error, expected) = if p.x < 6. - 1e-6 {
-                    (p.y - p.z + 29., Vector3::new(0., -1., 1.).normalize())
-                } else if p.y > 4. + 1e-6 {
-                    (p.x + p.z - 39., Vector3::new(1., 0., 1.).normalize())
-                } else {
-                    let r = Vector2::new(p.x - 6., p.y - 4.);
-                    (
-                        r.magnitude() + p.z - 33.,
-                        Vector3::new(r.x / r.magnitude(), r.y / r.magnitude(), 1.).normalize(),
-                    )
-                };
-                assert!(
-                    error.abs() * scale < 5e-7,
-                    "contact error {}",
-                    error * scale
-                );
-                assert!(
-                    n.distance(expected) < 1e-4,
-                    "normal {n:?}, expected {expected:?}"
-                );
+        // Exact cones extend past their face, so sample the face's trimmed domain.
+        let shell: Shell = vec![face.clone()].into();
+        let meshed = shell.triangulation(0.01 * scale);
+        let mesh = meshed[0].surface().unwrap();
+        let surface = face.surface();
+        let sign = if face.orientation() { 1. } else { -1. };
+        let mut samples = Vec::new();
+        for triangle in mesh.faces().triangle_iter() {
+            let uv = triangle.map(|vertex| mesh.uv_coords()[vertex.uv.unwrap()]);
+            // Interior barycentric points (i, j, k) / 6 with every weight positive.
+            for i in 1..5 {
+                for j in 1..6 - i {
+                    let w = [i as f64, j as f64, (6 - i - j) as f64];
+                    let point = (0..3).fold(Vector2::zero(), |sum, k| sum + uv[k] * w[k]) / 6.;
+                    samples.push((point.x, point.y));
+                }
             }
+        }
+        assert!(samples.len() >= 16);
+        for (u, v) in samples {
+            let p = inverse.transform_point(surface.subs(u, v));
+            let n = inverse
+                .transform_vector(surface.normal(u, v) * sign)
+                .normalize();
+            let (error, expected) = if p.x < 6. - 1e-6 {
+                (p.y - p.z + 29., Vector3::new(0., -1., 1.).normalize())
+            } else if p.y > 4. + 1e-6 {
+                (p.x + p.z - 39., Vector3::new(1., 0., 1.).normalize())
+            } else {
+                let r = Vector2::new(p.x - 6., p.y - 4.);
+                (
+                    r.magnitude() + p.z - 33.,
+                    Vector3::new(r.x / r.magnitude(), r.y / r.magnitude(), 1.).normalize(),
+                )
+            };
+            assert!(
+                error.abs() * scale < 5e-7,
+                "contact error {}",
+                error * scale
+            );
+            assert!(
+                n.distance(expected) < 1e-4,
+                "normal {n:?}, expected {expected:?}"
+            );
         }
     }
 }

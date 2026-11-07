@@ -507,7 +507,7 @@ mod collapsed_contacts;
 mod continued_support;
 pub use along_wire::{fillet_along_wire, try_fillet_along_wire};
 mod chamfer;
-mod chamfer_collapse;
+mod chamfer_rim;
 pub use chamfer::{chamfer_along_wire, chamfer_with_side, simple_chamfer, try_chamfer_along_wire};
 
 mod additive;

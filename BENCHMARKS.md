@@ -1,5 +1,13 @@
 # CPU action benchmarks
 
+## Exact rounded-rim chamfers
+
+The [2026-11-07 report](truck-benchmarks/results/2026-11-07-exact-rim-chamfer/REPORT.md)
+measures the 0.2 mm chamfer around a rounded 10 mm cube's top rim falling from
+**17.55 ms to 0.82 ms** on one pinned core, against **1.14 ms** for OCCT 7.9.3
+(`examples/rim_chamfer_matched.rs`, `occt/rim_chamfer_matched.cpp`). The exact cones and
+circles also make the exported STEP pass OCCT's exact validity check.
+
 ## Dense planar validation
 
 The [2026-10-10 validation report](truck-benchmarks/results/2026-10-10-planar-validation/REPORT.md)
