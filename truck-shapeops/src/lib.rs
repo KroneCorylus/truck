@@ -31,6 +31,14 @@
 //! 11.3 s and face division from 71.1 s to 3.8 s; face pairing remains about 15 ms. Whole-shell
 //! meshes are retained because inside/outside ray classification needs the remote faces too.
 //!
+//! ## Shell partitions
+//!
+//! [`try_split_shell`] partitions open or closed shells with a trimmed open cutter;
+//! [`try_split_shell_by_plane`] uses an unbounded oriented plane. Closed targets
+//! receive caps from the cutter. [`try_trim_shell`] keeps both the inside and outside
+//! portions of an open shell against a solid, without caps. [`ShellPartition`] records
+//! every output face's input origin for stable application names.
+//!
 //! ## Fillet and Chamfer
 //!
 //! Fillets and chamfers can be applied to a single edge whose end vertices are each adjacent to exactly three faces.
@@ -79,8 +87,9 @@ pub use healing::{RobustSplitClosedEdgesAndFaces, SplitClosedEdgesAndFaces};
 mod transversal;
 pub use transversal::{
     and, or, solid_components, subtract, subtract_with_effect, try_and, try_or,
-    try_solid_components, try_subtract, try_subtract_with_effect, ShapeOpsCurve, ShapeOpsSurface,
-    SubtractionResult,
+    try_solid_components, try_split_shell, try_split_shell_by_plane, try_subtract,
+    try_subtract_with_effect, try_trim_shell, FaceOrigin, ShapeOpsCurve, ShapeOpsSurface,
+    ShellPartition, SubtractionResult,
 };
 mod alternative;
 pub mod local;

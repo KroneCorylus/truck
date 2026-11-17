@@ -1,3 +1,7 @@
+mod partition;
+pub use partition::{
+    try_split_shell, try_split_shell_by_plane, try_trim_shell, FaceOrigin, ShellPartition,
+};
 mod components;
 mod through_hole;
 pub use components::{solid_components, try_solid_components};
@@ -194,6 +198,71 @@ fn classify_unknown<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     })
 }
 
+type AltClassification<C, S> = faces_classification::FacesClassification<
+    Point3,
+    Alternative<C, IntersectionCurve<PolylineCurve<Point3>, S, S>>,
+    S,
+>;
+
+struct DividedBoundaries<C, S> {
+    classes: [AltClassification<C, S>; 2],
+    sources: HashMap<FaceID<S>, FaceID<S>>,
+}
+
+fn divide_boundaries<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+    shells: [&Shell<Point3, C, S>; 2],
+    poly_shells: [&Shell<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>; 2],
+    tol: f64,
+    divide_cutter: bool,
+    record_sources: bool,
+) -> Result<DividedBoundaries<C, S>, Diagnostic> {
+    let [shell0, shell1] = shells;
+    let [poly_shell0, poly_shell1] = poly_shells;
+    let altshell0: AltCurveShell<C, S> =
+        shell0.mapped(|x| *x, |c| Alternative::FirstType(c.clone()), Clone::clone);
+    let altshell1: AltCurveShell<C, S> =
+        shell1.mapped(|x| *x, |c| Alternative::FirstType(c.clone()), Clone::clone);
+    let start = profile::now();
+    let quadruple =
+        loops_store::try_create_loops_stores(&altshell0, poly_shell0, &altshell1, poly_shell1, tol);
+    profile::lap(Stage::LoopsStore, start);
+    let loops_store::LoopsStoreQuadruple {
+        geom_loops_store0: loops_store0,
+        geom_loops_store1: loops_store1,
+        crosses_seam,
+        ..
+    } = quadruple?;
+    let start = profile::now();
+    let mut sources = HashMap::default();
+    let mut cls0 = divide_face::try_divide_faces(&altshell0, &loops_store0, tol, |id, i| {
+        if record_sources {
+            sources.insert(id, shell0[i].id());
+        }
+    })
+    .map_err(|e| e.operand(0))?;
+    if !crosses_seam {
+        cls0.integrate_by_component();
+    }
+    let mut cls1 = if divide_cutter {
+        divide_face::try_divide_faces(&altshell1, &loops_store1, tol, |id, i| {
+            if record_sources {
+                sources.insert(id, shell1[i].id());
+            }
+        })
+        .map_err(|e| e.operand(1))?
+    } else {
+        faces_classification::FacesClassification::default()
+    };
+    if !crosses_seam {
+        cls1.integrate_by_component();
+    }
+    profile::lap(Stage::Division, start);
+    Ok(DividedBoundaries {
+        classes: [cls0, cls1],
+        sources,
+    })
+}
+
 /// Cuts the complete boundaries `shell0` and `shell1` against each other and sorts the pieces into those inside the
 /// other solid (`[0]`) and those outside (`[1]`).
 ///
@@ -212,44 +281,11 @@ fn process_boundaries<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     intersection: bool,
     history: &mut Option<&mut HashMap<FaceID<S>, FaceID<S>>>,
 ) -> Result<(Shell<Point3, C, S>, bool), Diagnostic> {
-    let [shell0, shell1] = shells;
-    let [poly_shell0, poly_shell1] = poly_shells;
     let [meshes0, meshes1] = meshes;
-    let altshell0: AltCurveShell<C, S> =
-        shell0.mapped(|x| *x, |c| Alternative::FirstType(c.clone()), Clone::clone);
-    let altshell1: AltCurveShell<C, S> =
-        shell1.mapped(|x| *x, |c| Alternative::FirstType(c.clone()), Clone::clone);
-    let start = profile::now();
-    let quadruple =
-        loops_store::try_create_loops_stores(&altshell0, poly_shell0, &altshell1, poly_shell1, tol);
-    profile::lap(Stage::LoopsStore, start);
-    let loops_store::LoopsStoreQuadruple {
-        geom_loops_store0: loops_store0,
-        geom_loops_store1: loops_store1,
-        crosses_seam,
-        ..
-    } = quadruple?;
-    let start = profile::now();
-    let mut sources = HashMap::default();
-    let mut cls0 = divide_face::try_divide_faces(&altshell0, &loops_store0, tol, |id, i| {
-        if history.is_some() {
-            sources.insert(id, shell0[i].id());
-        }
-    })
-    .map_err(|e| e.operand(0))?;
-    if !crosses_seam {
-        cls0.integrate_by_component();
-    }
-    let mut cls1 = divide_face::try_divide_faces(&altshell1, &loops_store1, tol, |id, i| {
-        if history.is_some() {
-            sources.insert(id, shell1[i].id());
-        }
-    })
-    .map_err(|e| e.operand(1))?;
-    if !crosses_seam {
-        cls1.integrate_by_component();
-    }
-    profile::lap(Stage::Division, start);
+    let DividedBoundaries {
+        classes: [cls0, cls1],
+        sources,
+    } = divide_boundaries(shells, poly_shells, tol, true, history.is_some())?;
     let start = profile::now();
     let [mut and0, mut or0, unknown0] = cls0.and_or_unknown();
     let outside0 = or0.len();

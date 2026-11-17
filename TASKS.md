@@ -190,13 +190,10 @@ accuracy, STEP, modeling or performance failure.
   curvature-fold detection; cone and torus thickening; joins between different curved
   supports; general concave shelling of curved solids (acceptance: a filleted box shelled
   from its top, a cylinder with a hemispherical cap). Blocks the rest of app C6.
-- **Split and trim open shells.** Booleans need closed shells, so an open surface body cannot
-  be split or trimmed: open patch ∩ box, open patch − box and solid ∩ open cutting patch all
-  return `TRUCK_INVALID_INPUT_TOPOLOGY` (`TRUCK_TOPOLOGY_NOT_CLOSED_SHELL`). Reproducer:
-  `target/open-shell-split-20261117/main.rs`. Needed: a public partition of a shell or solid
-  by a plane or a trimmed surface, keeping both sides, with face ancestry for naming
-  (`try_intersect_surfaces` gives the curves; face division is private). Blocks app C6 Split
-  of surface bodies and Enclose of intersecting surfaces.
+- **Shell partition limits.** `try_split_shell`, `try_split_shell_by_plane` and
+  `try_trim_shell` do not handle coincident split regions, and every target component must
+  be reached by the cutter (uncut disconnected components and cavity boundaries are not
+  assigned to a side).
 - **Sweep corners on curved or closed paths.** Open line-only paths get bisector miters;
   curved and closed paths with corners still return `PathNotSmooth`.
 - **Boolean performance** (through-holes already use the analytic path in

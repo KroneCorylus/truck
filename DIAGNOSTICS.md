@@ -74,6 +74,7 @@ computations with extreme control point values.
 
 | Area | Diagnostic API |
 | --- | --- |
+| Shell partitions | `try_split_shell`, `try_split_shell_by_plane`, `try_trim_shell` |
 | Booleans | `try_and`, `try_or`, `try_subtract`, `try_subtract_with_effect`, `try_solid_components` |
 | Modeling blends | `try_fillet_solid_edges`, `try_fillet_solid_edges_with_radii`, `try_fillet_solid_along_wire`, `try_chamfer_solid_edge`, `try_chamfer_solid_along_wire`, `try_chamfer_solid_along_wire_chord`, `try_chamfer_solid_along_wire_angle` |
 | Generic shell blends | `try_fillet_edges`, `try_fillet_along_wire`, `try_chamfer_along_wire` |
@@ -231,3 +232,13 @@ geometric selection matcher. Both descriptors must resolve uniquely. The input
 identity must match; there is no implicit annotation lookup. Reports mark annotated
 calls with `explicit_corner_preferences`; compare these separately from unannotated
 baseline runs.
+
+Shell splitting reports `TRUCK_CUTTER_DOES_NOT_SEPARATE` when a trimmed cutter
+leaves undecided target regions, makes only a slit/contact, or fails to close both
+sides of a closed target. Extend the cutter across the entire target. Coincident
+split regions return `TRUCK_UNSUPPORTED_GEOMETRY`. Split normals point from the
+negative side to the positive side. Trim returns inside/outside portions without
+caps, using the closed cutter's nesting and orientation; an empty side is success.
+Coincident trim regions belong to the inside result once, independent of target
+orientation. Uncut disconnected components are rejected by Split rather than
+classified against an extension of a finite cutter.

@@ -57,6 +57,9 @@ pub enum Code {
     /// Intersection construction failed.
     #[serde(rename = "TRUCK_INTERSECTION_FAILED")]
     IntersectionFailed,
+    /// The cutter does not fully separate the target into two sides.
+    #[serde(rename = "TRUCK_CUTTER_DOES_NOT_SEPARATE")]
+    CutterDoesNotSeparate,
     /// A face could not be divided along its intersection loops.
     #[serde(rename = "TRUCK_FACE_DIVISION_FAILED")]
     FaceDivisionFailed,
@@ -154,6 +157,7 @@ impl Code {
             Self::UnsupportedGeometry => "TRUCK_UNSUPPORTED_GEOMETRY",
             Self::UnsupportedTopology => "TRUCK_UNSUPPORTED_TOPOLOGY",
             Self::BlendConstructionFailed => "TRUCK_BLEND_CONSTRUCTION_FAILED",
+            Self::CutterDoesNotSeparate => "TRUCK_CUTTER_DOES_NOT_SEPARATE",
             Self::NoIntersection => "TRUCK_NO_INTERSECTION",
             Self::OutsideNeighbour => "TRUCK_OUTSIDE_NEIGHBOUR",
             Self::NoOffset => "TRUCK_NO_OFFSET",
@@ -198,6 +202,7 @@ impl Code {
             Self::UnsupportedGeometry => "The geometry is outside the supported scope of this operation.",
             Self::UnsupportedTopology => "The topology is outside the supported scope of this operation.",
             Self::BlendConstructionFailed => "Blend construction failed; the numerical or geometric constraint could not be resolved.",
+            Self::CutterDoesNotSeparate => "The cutter does not fully separate the target into two sides.",
             Self::NoIntersection => "No usable intersection was found in the sampled domains.",
             Self::OutsideNeighbour => "The moved boundary leaves its neighbouring face.",
             Self::NoOffset => "The requested surface offset cannot be constructed.",

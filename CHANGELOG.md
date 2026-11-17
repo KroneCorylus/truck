@@ -6,6 +6,12 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Add `try_split_shell`, `try_split_shell_by_plane`, and `try_trim_shell`, reusing
+  Boolean face division for open surface partitions and inside/outside trimming.
+  Closed target shells receive cutter caps and must close on both sides. Return
+  connected pieces and exact face ancestry, including cutter/plane caps; reject
+  incomplete cutters with `TRUCK_CUTTER_DOES_NOT_SEPARATE`.
+
 - Add `local::try_thicken_between(&Shell, lower, upper)` for signed normal distances,
   and extend `thicken` / `try_thicken` to connected patches sharing a cylindrical or
   spherical support, including exact rational cylinders. Preserve shared boundaries and

@@ -41,6 +41,21 @@ impl<P, C, S> FacesClassification<P, C, S> {
         ]
     }
 
+    pub fn has_coincident_faces(&self) -> bool {
+        self.status
+            .values()
+            .any(|s| matches!(s, ShapesOpStatus::Both | ShapesOpStatus::Neither))
+    }
+
+    pub fn trimmed_shells(&self) -> [Shell<P, C, S>; 3] {
+        use ShapesOpStatus::*;
+        [
+            self.faces_where(|s| matches!(s, And | Both | Neither)),
+            self.faces_where(|s| s == Or),
+            self.faces_where(|s| s == Unknown),
+        ]
+    }
+
     pub fn excludes_first_material(&self) -> bool {
         self.status
             .values()
