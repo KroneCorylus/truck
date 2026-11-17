@@ -53,7 +53,8 @@
 //! restores the sharp edge.
 //! `local::draft` tilts planar and cylindrical faces about a neutral plane, cylinders becoming cones.
 //! `local::shell` hollows a convex-edged solid to walls of a thickness, with chosen faces opened.
-//! `local::thicken` makes a planar shell into a slab of a thickness.
+//! `local::thicken` thickens an open planar, cylindrical or spherical support exactly;
+//! `local::try_thicken_between` selects signed distances on either side.
 
 #![cfg_attr(not(debug_assertions), deny(warnings))]
 #![deny(clippy::all, rust_2018_idioms)]
@@ -68,8 +69,8 @@
     unused_qualifications
 )]
 
-pub mod thread;
 mod sewing;
+pub mod thread;
 pub use sewing::sew_shell;
 mod healing;
 #[doc(hidden)]

@@ -6,6 +6,15 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Add `local::try_thicken_between(&Shell, lower, upper)` for signed normal distances,
+  and extend `thicken` / `try_thicken` to connected patches sharing a cylindrical or
+  spherical support, including exact rational cylinders. Preserve shared boundaries and
+  close free loops with exact rational ruled walls. Reject radius collapse with
+  `NoOffset` and the `OffsetRadiusNotPositive` cause. General spline offsets and joins
+  between different curved supports remain unsupported.
+- Extend `Surface::offset` to stored spheres under similarity transforms, retaining
+  their charts and rejecting collapsed radii. Existing APIs and diagnostic codes remain.
+
 - Build multi-edge tangent-chain fillets together with planar corner blends, sharing
   internal rolling-ball sections and trimming cylinder/torus miters at true chain ends.
   The captured app notch now passes its unchanged independent section-volume oracle;

@@ -184,9 +184,12 @@ accuracy, STEP, modeling or performance failure.
 
 ## Other kernel work
 
-- **Offsets for shell and thicken.** Typed offsets of spline surfaces, curved thickening and
-  general concave shelling (plane-plane concave joins already work). Blocks app surfacing
-  (app C6).
+- **Offsets for shell and thicken.** `local::try_thicken_between` thickens connected patches
+  on one planar, cylindrical or spherical support (including rational cylinders) and rejects
+  radius collapse. Still missing: general NURBS offsets with a certified error bound and
+  curvature-fold detection; cone and torus thickening; joins between different curved
+  supports; general concave shelling of curved solids (acceptance: a filleted box shelled
+  from its top, a cylinder with a hemispherical cap). Blocks the rest of app C6.
 - **Sweep corners on curved or closed paths.** Open line-only paths get bisector miters;
   curved and closed paths with corners still return `PathNotSmooth`.
 - **Boolean performance** (through-holes already use the analytic path in

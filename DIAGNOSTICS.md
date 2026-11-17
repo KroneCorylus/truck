@@ -77,7 +77,7 @@ computations with extreme control point values.
 | Booleans | `try_and`, `try_or`, `try_subtract`, `try_subtract_with_effect`, `try_solid_components` |
 | Modeling blends | `try_fillet_solid_edges`, `try_fillet_solid_edges_with_radii`, `try_fillet_solid_along_wire`, `try_chamfer_solid_edge`, `try_chamfer_solid_along_wire`, `try_chamfer_solid_along_wire_chord`, `try_chamfer_solid_along_wire_angle` |
 | Generic shell blends | `try_fillet_edges`, `try_fillet_along_wire`, `try_chamfer_along_wire` |
-| Local operations | `try_move_faces`, `try_offset_faces`, `try_replace_surfaces`, `try_delete_face`, `try_draft`, `try_shell`, `try_thicken`, `try_intersect_surfaces` |
+| Local operations | `try_move_faces`, `try_offset_faces`, `try_replace_surfaces`, `try_delete_face`, `try_draft`, `try_shell`, `try_thicken`, `try_thicken_between`, `try_intersect_surfaces` |
 | Meshing | `triangulation_with_diagnostics`, `robust_triangulation_with_diagnostics`, `try_triangulation` |
 | STEP | `Table::from_step_with_diagnostics`, `record_diagnostics`, `to_compressed_shell_with_diagnostics`, `to_compressed_solid_with_diagnostics` |
 
@@ -136,6 +136,14 @@ RUSTFLAGS='--cfg=getrandom_backend="wasm_js"' cargo build -p truck-js --target w
 wasm-bindgen target/wasm32-unknown-unknown/debug/truck_js.wasm --target nodejs --out-dir /tmp/truck-wasm-pkg
 TRUCK_WASM_PKG=/tmp/truck-wasm-pkg/truck_js.js node --test truck-js/tests/diagnostics.test.mjs
 ```
+
+`local::try_thicken_between(shell, lower, upper)` takes finite signed distances with
+`lower < upper`. All faces must share a planar, cylindrical or spherical support and
+normal orientation. General splines and joins between different supports return
+`TRUCK_UNSUPPORTED_GEOMETRY`. A collapsed cylindrical or spherical radius returns
+`TRUCK_NO_OFFSET` at `offset_surface`, with the input face index and cause
+`TRUCK_MODELING_OFFSET_RADIUS_NOT_POSITIVE`. This is an analytic fold test for those
+supports, not a general curvature bound for splines.
 
 ## Scope and interpretation
 

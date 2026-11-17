@@ -273,12 +273,13 @@ fn shell_direction(
     })
 }
 
-/// Thickens the open `shell` by `thickness` along the normals of its faces into a solid: the
-/// shell, its offset, and a wall along every free edge. This first version takes a planar
-/// shell, all faces planes with one normal, whose walls are exact extrusions of the free edges;
-/// a face of another kind, or in another plane, is [`LocalOpError::Unsupported`] naming it, so
-/// a bent shell with a concave interior edge is refused by the face beyond the bend. A
-/// thickness that is not positive is [`LocalOpError::NotInward`]. The input is not modified.
+/// Thickens a connected open `shell` by positive `thickness` along its oriented normals.
+/// Equivalent to [`try_thicken_between`] with distances `0` and `thickness`.
+/// Faces must share one planar, cylindrical or spherical support and normal orientation.
+/// Rational cylinder patches recognized by [`Surface::elementary`] are supported exactly.
+/// Side walls are exact extrusions or rational ruled surfaces along every free boundary.
+/// Bent joins, general splines and non-rational boundary curves on curved supports are
+/// unsupported. Offsets that collapse a radius are rejected. The input is unchanged.
 /// # Examples
 /// ```
 /// use truck_modeling::*;
@@ -304,6 +305,21 @@ pub fn try_thicken(shell: &Shell, thickness: f64) -> Result<Solid, Diagnostic> {
                 .parameter("thickness", thickness),
         );
     }
+    try_thicken_between(shell, 0.0, thickness)
+}
+
+/// Makes a solid between signed normal distances `lower` and `upper` from an open shell.
+/// Distances must be finite and `lower < upper`. Use `(-t, 0)` for the opposite side,
+/// or `(-t / 2, t / 2)` for a total thickness `t` centered on the source.
+/// Geometry limits are those of [`thicken`]. Fold rejection includes the source face
+/// and the modeling `OffsetRadiusNotPositive` cause in the diagnostic.
+pub fn try_thicken_between(shell: &Shell, lower: f64, upper: f64) -> Result<Solid, Diagnostic> {
+    if !lower.is_finite() || !upper.is_finite() || lower >= upper {
+        return Err(
+            Diagnostic::new(Code::InvalidParameter, "thicken", "validate_input")
+                .parameter("distances", format!("{lower}, {upper}")),
+        );
+    }
     if shell.is_empty() {
         return Err(Diagnostic::new(
             Code::EmptySelection,
@@ -311,39 +327,122 @@ pub fn try_thicken(shell: &Shell, thickness: f64) -> Result<Solid, Diagnostic> {
             "validate_input",
         ));
     }
-    thicken_impl(shell, thickness).map_err(|e| locate_failure(shell.face_iter(), &[], "thicken", e))
+    thicken_between_impl(shell, lower, upper)
+        .map_err(|e| locate_failure(shell.face_iter(), &[], "thicken", e))
 }
 
 pub(super) fn thicken_impl(shell: &Shell, thickness: f64) -> Result<Solid, Failure> {
     if !thickness.is_finite() || thickness <= 0.0 {
         return Err(LocalOpError::NotInward.into());
     }
-    let mut normal: Option<Vector3> = None;
-    for face in shell.face_iter() {
-        let unsupported = LocalOpError::Unsupported { face: face.id() };
-        let Surface::Plane(_) = face.surface() else {
-            return Err(unsupported.into());
-        };
-        let n = face.oriented_surface().normal(0.0, 0.0);
-        match normal {
-            Some(m) if !(n - m).so_small() => return Err(unsupported.into()),
-            Some(_) => {}
-            None => normal = Some(n),
+    thicken_between_impl(shell, 0.0, thickness)
+}
+
+fn normal_map(face: &Face, distance: f64) -> Result<Matrix4, Failure> {
+    let surface = face.oriented_surface();
+    let unsupported = || LocalOpError::Unsupported { face: face.id() };
+    let Some((support, outward)) = surface.elementary() else {
+        return Err(unsupported().into());
+    };
+    let d = if outward { distance } else { -distance };
+    let radius_scale = |radius: f64| {
+        if radius + d <= TOLERANCE {
+            Err(Failure::new(
+                LocalOpError::NoOffset { face: face.id() },
+                Code::NoOffset,
+                "offset_surface",
+            )
+            .source(errors::Error::OffsetRadiusNotPositive))
+        } else {
+            Ok((radius + d) / radius)
         }
-    }
-    let Some(normal) = normal else {
+    };
+    Ok(match support {
+        Elementary::Plane(plane) => Matrix4::from_translation(plane.normal() * d),
+        Elementary::Sphere { center, radius } => {
+            Matrix4::from_translation(center.to_vec())
+                * Matrix4::from_scale(radius_scale(radius)?)
+                * Matrix4::from_translation(-center.to_vec())
+        }
+        Elementary::Cylinder {
+            origin,
+            axis,
+            radius,
+        } => {
+            let k = radius_scale(radius)?;
+            let linear = Matrix3::from_diagonal(Vector3::new(k, k, k))
+                + Matrix3::from_cols(axis * axis.x, axis * axis.y, axis * axis.z) * (1.0 - k);
+            let translation = origin.to_vec() - linear * origin.to_vec();
+            Matrix4::from_cols(
+                linear.x.extend(0.),
+                linear.y.extend(0.),
+                linear.z.extend(0.),
+                translation.extend(1.),
+            )
+        }
+        _ => return Err(unsupported().into()),
+    })
+}
+
+fn thicken_between_impl(shell: &Shell, lower: f64, upper: f64) -> Result<Solid, Failure> {
+    let Some(first) = shell.iter().next() else {
         return Err(LocalOpError::NotInward.into());
     };
-    let solids: Vec<Result<Solid, truck_topology::errors::Error>> =
-        builder::tsweep(shell, normal * thickness);
-    let unsupported = LocalOpError::Unsupported {
-        face: shell.face_iter().next().unwrap().id(),
-    };
-    match <[_; 1]>::try_from(solids) {
-        Ok([Ok(solid)]) => Ok(solid),
-        Ok([Err(e)]) => {
-            Err(Failure::new(unsupported, Code::InvalidOutputTopology, "validate_output").source(e))
-        }
-        _ => Err(unsupported.into()),
+    if shell.shell_condition() != ShellCondition::Oriented
+        || shell.connected_components().len() != 1
+    {
+        return Err(Failure::new(
+            LocalOpError::Unsupported { face: first.id() },
+            Code::InvalidInputTopology,
+            "validate_input",
+        ));
     }
+    let (low, high) = (normal_map(first, lower)?, normal_map(first, upper)?);
+    for face in shell.iter().skip(1) {
+        if !normal_map(face, lower)?.near(&low) || !normal_map(face, upper)?.near(&high) {
+            return Err(LocalOpError::Unsupported { face: face.id() }.into());
+        }
+    }
+    let unsupported = LocalOpError::Unsupported { face: first.id() };
+    let bottom = builder::transformed(shell, low);
+    if matches!(
+        first.surface().elementary(),
+        Some((Elementary::Plane(_), _))
+    ) {
+        let shift = high.w.truncate() - low.w.truncate();
+        let solids: Vec<Result<Solid, truck_topology::errors::Error>> =
+            builder::tsweep(&bottom, shift);
+        return match <[_; 1]>::try_from(solids) {
+            Ok([Ok(solid)]) => Ok(solid),
+            Ok([Err(e)]) => {
+                Err(
+                    Failure::new(unsupported, Code::InvalidOutputTopology, "validate_output")
+                        .source(e),
+                )
+            }
+            _ => Err(unsupported.into()),
+        };
+    }
+    let top = builder::transformed(shell, high);
+    let mut result: Shell = bottom.iter().map(Face::inverse).collect();
+    let bottom_loops = bottom.extract_boundaries();
+    let top_loops = top.extract_boundaries();
+    for (a, b) in bottom_loops.iter().zip(&top_loops) {
+        if a.iter().any(|edge| edge.curve().try_lift_up().is_none()) {
+            return Err(unsupported.into());
+        }
+        let walls: Shell = builder::try_wire_homotopy(a, b).map_err(|e| {
+            Failure::new(
+                unsupported.clone(),
+                Code::UnsupportedGeometry,
+                "build_side_walls",
+            )
+            .source(e)
+        })?;
+        result.extend(walls);
+    }
+    result.extend(top);
+    Solid::try_new(vec![result]).map_err(|e| {
+        Failure::new(unsupported, Code::InvalidOutputTopology, "validate_output").source(e)
+    })
 }

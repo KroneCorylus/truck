@@ -803,7 +803,8 @@ impl Surface {
     /// plane; an extruded circle keeps its axis and changes its radius, so a cylinder stays a
     /// cylinder; a revolved line or circle is shifted within its meridian plane, so cylinders,
     /// cones, spheres and tori stay what they are, with the apex of a cone moving along its
-    /// axis. Exact rational ruled cylinder patches become native extruded circular arcs.
+    /// axis. Stored spheres under similarity transforms retain their parameter chart.
+    /// Exact rational ruled cylinder patches become native extruded circular arcs.
     /// A negative `distance` moves the surface against its normal.
     /// # Failures
     /// - [`Error::OffsetRadiusNotPositive`] when a radius would vanish or turn over
@@ -833,6 +834,20 @@ impl Surface {
                     plane.origin() + plane.u_axis() + shift,
                     plane.origin() + plane.v_axis() + shift,
                 )))
+            }
+            Surface::Sphere(_) => {
+                let Some((Elementary::Sphere { center, radius }, outward)) = self.elementary()
+                else {
+                    return Err(no_typed_offset);
+                };
+                let new_radius = radius + if outward { distance } else { -distance };
+                if new_radius <= TOLERANCE {
+                    return Err(not_positive);
+                }
+                let transform = Matrix4::from_translation(center.to_vec())
+                    * Matrix4::from_scale(new_radius / radius)
+                    * Matrix4::from_translation(-center.to_vec());
+                Ok(self.transformed(transform))
             }
             Surface::NurbsSurface(surface) => {
                 let Some((

@@ -252,3 +252,38 @@ fn inverted_revolution_offsets_along_the_inverted_normal() {
         }
     }
 }
+
+#[test]
+fn native_sphere_offset_preserves_chart_and_rejects_fold() {
+    let center = Point3::new(4., -2., 7.);
+    let base = Surface::Sphere(Processor::new(Sphere::new(center, 3.)));
+    let placed = base.transformed(
+        Matrix4::from_translation(Vector3::new(11., 23., -7.))
+            * Matrix4::from_axis_angle(Vector3::new(1., 2., 3.).normalize(), Rad(0.7))
+            * Matrix4::from_scale(2.),
+    );
+    for surface in [
+        base.clone(),
+        base.inverse(),
+        placed.clone(),
+        placed.inverse(),
+    ] {
+        for distance in [-0.4, 0.4] {
+            let moved = surface.offset(distance).unwrap();
+            assert!(matches!(moved, Surface::Sphere(_)));
+            for (u, v) in [(0.3, 0.7), (1.2, 2.5), (2.4, 5.8)] {
+                let expected = surface.subs(u, v) + distance * surface.normal(u, v);
+                assert!(moved.subs(u, v).distance(expected) < EPS);
+                assert!(moved.normal(u, v).dot(surface.normal(u, v)) > 1. - EPS);
+            }
+        }
+        let (Elementary::Sphere { radius, .. }, outward) = surface.elementary().unwrap() else {
+            panic!()
+        };
+        let inward = if outward { -radius } else { radius };
+        assert_eq!(
+            surface.offset(inward).unwrap_err(),
+            Error::OffsetRadiusNotPositive
+        );
+    }
+}

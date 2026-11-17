@@ -12,7 +12,8 @@ pub use intersect::{intersect_surfaces, parameter_domain, try_intersect_surfaces
 pub use replace::{replace_surfaces, try_replace_surfaces};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 pub use shell::{
-    shell, thicken, try_shell, try_shell_outward, try_shell_with_history, try_thicken, ShellResult,
+    shell, thicken, try_shell, try_shell_outward, try_shell_with_history, try_thicken,
+    try_thicken_between, ShellResult,
 };
 use std::{fmt, result::Result};
 use truck_base::diagnostics::{Code, Diagnostic};
