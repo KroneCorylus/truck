@@ -19,8 +19,7 @@ reports; their build trees were removed on 2026-11-17.
 - `master` `f83098cd`. Shapeops 709/709 with `i2-reviewed-glibc`, 703/704 by default (the
   prospective I2 positive is red by design); stepio 196/196 with `ellipse-reviewed-glibc`,
   190/191 by default (recorded graph test `topology.rs:958`); other crates pass except
-  `pcurve_derivation` in truck-geometry. `tangent_chain_junction` is red by design until B4
-  lands. Workspace all-target Clippy needs `NOV3_CAPTURE_HELPERS` set for the benchmark
+  `pcurve_derivation` in truck-geometry. Workspace all-target Clippy needs `NOV3_CAPTURE_HELPERS` set for the benchmark
   examples. Clippy: two known warnings in shapeops tests.
 - Chamfer replay (full486): 369 construct / 347 limited passes, no lost checks. Last full
   capture `5a4e3bc6`: 396 cases / 648 operations
@@ -64,16 +63,7 @@ Owns `truck-shapeops/src/fillet/planar_fillet.rs`, `planar.rs`, `g4.rs`, `i2.rs`
 3. **Triage the rest:** `blend/simple/{H3,H5,H9,I4,I8}`, `blend/simple/X1/002`,
    `blend/tolblend_simple/{D3,D5}`, `bugs/modalg_4/bug828`, `bugs/modalg_5/bug25657_1`,
    `bugs/modalg_7/bug30940_{2,4,5,6}`, `blend/complex/G9/002`.
-4. **Multi-edge tangent chains at a junction:** a whole-solid fillet of a junction with a
-   multi-edge tangent chain (app `workflow_audit` notch) is rejected with
-   `UnsupportedGeometry`. Unblocks app B1 (W02). `tests/tangent_chain_junction.rs` holds the
-   captured notch and an independent section-volume oracle (3854.2052876851453); it is red
-   until this lands. A connected notch perimeter fits neither the local curved-junction
-   constructor (single-edge assumptions) nor the contour fallback (needs tangent
-   continuity); relaxing those checks would not build the shared corner. Needs a
-   chain-aware corner constructor. App side: the guard in `cad-core/src/kernel/blend.rs`
-   becomes `if junction`. Sequential notch fillet today: 12.6 ms median.
-5. F5 follow-up, only once a failing case exists: the extrusion branch samples blend
+4. F5 follow-up, only once a failing case exists: the extrusion branch samples blend
    orientation at chart point (0.5, 0.5), outside the fitted domain on short bodies.
 
 Preserve `tests/extrusion_remote_junction.rs`, `quartic_remote_junction.rs` and the G2/G4/G6/G8
@@ -173,7 +163,7 @@ W07, W09, and app sketch blends S01–S03). The rest, with the next concrete cas
 | N03 | Pcurve domains and seams | partial | G9 diagonal surface-curve import; ellipsoidal polar projection branches |
 | N04 | Almost tangent, nearly coplanar edges | partial | Dihedral angle swept across each threshold at several scales |
 | W01 | Sequential fillet/chamfer composition | partial | All four fillet/chamfer orders with nearby and intersecting selections (stream D) |
-| W02 | Simultaneous straight and curved selections | unverified | Same mixed selection in varied orders (B4, app B1) |
+| W02 | Simultaneous straight and curved selections | partial | Tangent chains at junctions work (notch, rounded box); same mixed selection in varied orders, disconnected mixed selections |
 | W04 | Stable references after topology edits | partial | Upstream edit after a face splits or disappears |
 | W06 | Actionable failures and recovery | partial | One invalid selection inside a valid operation |
 | W08 | Face-driven rolling ball, stopping faces | unverified | Face-pair fixture with an explicit stopping face |

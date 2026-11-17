@@ -26,20 +26,126 @@ pub(super) fn fillet(
     radius: f64,
     tol: f64,
 ) -> Result<Shell, Diagnostic> {
+    fillet_impl(shell, selected, radius, tol, false)
+}
+
+pub(super) fn fillet_chains(
+    shell: &Shell,
+    selected: &HashSet<EdgeID>,
+    radius: f64,
+    tol: f64,
+) -> Option<Result<Shell, Diagnostic>> {
+    let data =
+        super::planar::collect_neighborhood(shell, selected, "fillet_solid_edges", true).ok()?;
+    data.incident
+        .iter()
+        .enumerate()
+        .any(|(v, incident)| tangent_pair(&data, selected, v, incident).is_some())
+        .then(|| fillet_impl(shell, selected, radius, tol, true))
+}
+
+fn fillet_impl(
+    shell: &Shell,
+    selected: &HashSet<EdgeID>,
+    radius: f64,
+    tol: f64,
+    chains: bool,
+) -> Result<Shell, Diagnostic> {
     let error = |code| {
         Diagnostic::new(code, "fillet_solid_edges", "construct_local_fillet")
             .parameter("radius", radius)
     };
-    if let Some(result) = f9::build(shell, selected, radius, tol) {
-        return Ok(result);
+    if !chains {
+        if let Some(result) = f9::build(shell, selected, radius, tol) {
+            return Ok(result);
+        }
+        if let Some(result) = g8::build(shell, selected, radius, tol) {
+            return Ok(result);
+        }
+        if let Some(result) = g4::build(shell, selected, radius, tol) {
+            return Ok(result);
+        }
     }
-    if let Some(result) = g8::build(shell, selected, radius, tol) {
-        return Ok(result);
+    let mut data = if chains {
+        super::planar::collect_neighborhood(shell, selected, "fillet_solid_edges", true)?
+    } else {
+        neighborhood(shell, selected, "fillet_solid_edges", selected.len() > 1)?
+    };
+    let mut inward_cylinders = HashSet::default();
+    if chains {
+        for (f, face) in shell.iter().enumerate() {
+            if let Some((
+                Elementary::Cylinder {
+                    origin,
+                    axis,
+                    radius,
+                },
+                false,
+            )) = face.oriented_surface().elementary()
+            {
+                data.cylinders[f] = Some((origin, axis, radius));
+                inward_cylinders.insert(f);
+            }
+        }
+        if data
+            .planes
+            .iter()
+            .zip(&data.cylinders)
+            .any(|(p, c)| p.is_none() && c.is_none())
+        {
+            return Err(error(Code::UnsupportedGeometry).stage("validate_chain_supports"));
+        }
+        for (k, edge) in data
+            .original_edges
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| selected.contains(&e.id()))
+        {
+            let [a, b] = data.sides[k];
+            if data.planes[a].is_some() && data.planes[b].is_some() {
+                if !matches!(edge.curve(), Curve::Line(_)) {
+                    return Err(error(Code::UnsupportedGeometry).stage("validate_chain_spine"));
+                }
+                let tangent = edge.back().point() - edge.front().point();
+                let dihedral = data.planes[a]
+                    .unwrap()
+                    .0
+                    .cross(data.planes[b].unwrap().0)
+                    .dot(tangent.normalize());
+                if !dihedral.is_finite() || dihedral.abs() <= TOLERANCE {
+                    return Err(error(Code::UnsupportedGeometry).stage("validate_chain_dihedral"));
+                }
+            } else {
+                let f = if data.cylinders[a].is_some() { a } else { b };
+                let p = if f == a { b } else { a };
+                let (_, axis, outer) = data.cylinders[f].ok_or_else(|| {
+                    error(Code::UnsupportedGeometry).stage("validate_chain_supports")
+                })?;
+                let (normal, _) = data.planes[p].ok_or_else(|| {
+                    error(Code::UnsupportedGeometry).stage("validate_chain_supports")
+                })?;
+                if normal.cross(axis).magnitude() > TOLERANCE || outer <= 2. * radius {
+                    return Err(error(Code::UnsupportedGeometry).stage("validate_chain_rim"));
+                }
+            }
+        }
+        for (v, incident) in data.incident.iter().enumerate() {
+            let count = incident
+                .iter()
+                .filter(|&&k| selected.contains(&data.original_edges[k].id()))
+                .count();
+            if count == 0 {
+                continue;
+            }
+            if tangent_pair(&data, selected, v, incident).is_some() {
+                if !(2..=3).contains(&incident.len()) {
+                    return Err(error(Code::UnsupportedTopology).stage("validate_chain_graph"));
+                }
+            } else if incident.len() != 3 {
+                return Err(error(Code::UnsupportedTopology).stage("validate_chain_graph"));
+            }
+        }
     }
-    if let Some(result) = g4::build(shell, selected, radius, tol) {
-        return Ok(result);
-    }
-    let data = neighborhood(shell, selected, "fillet_solid_edges", selected.len() > 1)?;
     let mut contacts: Vec<[[Vertex; 2]; 2]> = data
         .original_edges
         .iter()
@@ -85,6 +191,129 @@ pub(super) fn fillet(
             contacts[k][usize::from(data.sides[k][0] != f)][end_index(k)] = point.clone();
         };
 
+        if chains {
+            if let Some(pair) = tangent_pair(&data, selected, v, incident) {
+                let mut shared: Vec<Vertex> = Vec::new();
+                let mut center = None;
+                for k in pair {
+                    let edge = &data.original_edges[k];
+                    let [a, b] = data.sides[k];
+                    let curve = edge.curve();
+                    let t = if end_index(k) == 0 {
+                        curve.range_tuple().0
+                    } else {
+                        curve.range_tuple().1
+                    };
+                    let section = RbfSurface::new(
+                        curve,
+                        shell[a].oriented_surface(),
+                        shell[b].oriented_surface(),
+                        radius,
+                    )
+                    .contact_circle(t)
+                    .ok_or_else(|| error(Code::BlendConstructionFailed).stage("chain_section"))?;
+                    if center.is_some_and(|c: Point3| !c.near(&section.center())) {
+                        return Err(error(Code::UnsupportedGeometry).stage("chain_section_center"));
+                    }
+                    center = Some(section.center());
+                    for (side, point) in [
+                        section.contact_point0().point,
+                        section.contact_point1().point,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let point = if let Some(p) = shared.iter().find(|p| p.point().near(&point))
+                        {
+                            p.clone()
+                        } else {
+                            let p = Vertex::new(point);
+                            shared.push(p.clone());
+                            p
+                        };
+                        contact(k, data.sides[k][side], &point);
+                    }
+                    ends[k][end_index(k)] = Some(End {
+                        center: section.center(),
+                        miter: None,
+                    });
+                }
+                if shared.len() != 2 {
+                    return Err(error(Code::UnsupportedGeometry).stage("chain_section_contacts"));
+                }
+                for &k in incident.iter().filter(|k| !pair.contains(k)) {
+                    let edge = &data.original_edges[k];
+                    let c = edge.curve();
+                    let p = shared
+                        .iter()
+                        .find(|p| {
+                            c.search_parameter(p.point(), None, 100).is_some_and(|t| {
+                                let (a, b) = c.range_tuple();
+                                a <= t && t <= b
+                            })
+                        })
+                        .ok_or_else(|| {
+                            error(Code::UnsupportedGeometry).stage("chain_support_seam")
+                        })?;
+                    for f in data.sides[k] {
+                        contact(k, f, p);
+                    }
+                }
+                continue;
+            }
+            if let Some(f) = faces.iter().copied().find(|&f| data.cylinders[f].is_some()) {
+                if chosen.len() == 2 {
+                    let miter = cylindrical_chain_miter(
+                        shell,
+                        &data,
+                        f,
+                        vertex,
+                        &chosen,
+                        radius,
+                        if inward_cylinders.contains(&f) {
+                            -1.
+                        } else {
+                            1.
+                        },
+                        tol,
+                    )
+                    .ok_or_else(|| {
+                        error(Code::UnsupportedGeometry).stage("chain_cylinder_miter")
+                    })?;
+                    let CylindricalMiter {
+                        edges: [curved, straight],
+                        faces: [cap, wall],
+                        points: [p, q],
+                        seam,
+                        center,
+                    } = miter;
+                    contact(curved, cap, &p);
+                    contact(curved, f, &q);
+                    contact(straight, cap, &p);
+                    contact(straight, wall, &q);
+                    for &k in incident.iter().filter(|k| !chosen.contains(k)) {
+                        for f in data.sides[k] {
+                            contact(k, f, &q);
+                        }
+                    }
+                    cache_arc(&mut shared_arcs, &seam);
+                    for k in [curved, straight] {
+                        let cross = if data.sides[k][0] == cap {
+                            seam.clone()
+                        } else {
+                            seam.inverse()
+                        };
+                        complex_ends.insert((k, end_index(k)), Wire::from(vec![cross]));
+                        ends[k][end_index(k)] = Some(End {
+                            center,
+                            miter: None,
+                        });
+                    }
+                    continue;
+                }
+                return Err(error(Code::UnsupportedTopology).stage("chain_cylinder_valence"));
+            }
+        }
         if let Some(f) = faces.iter().copied().find(|&f| {
             data.extrusion_supports[f] && chosen.iter().any(|&k| data.sides[k].contains(&f))
         }) {
@@ -1643,7 +1872,22 @@ pub(super) fn fillet(
             sphere_rim_surface(edge, sphere, plane, radius)
                 .ok_or_else(|| error(Code::OutsideNeighbour))?
         } else if let Some((origin, axis, _)) = rim {
-            Processor::new(RevolutedCurve::by_revolution(arc0[0].curve(), origin, axis)).into()
+            let section = if chains {
+                let rbf = RbfSurface::new(
+                    edge.curve(),
+                    shell[a].oriented_surface(),
+                    shell[b].oriented_surface(),
+                    radius,
+                );
+                let cc = rbf
+                    .contact_circle(edge.curve().range_tuple().0)
+                    .ok_or_else(|| error(Code::BlendConstructionFailed))?;
+                let c: NurbsCurve<Vector4> = cc.to_same_geometry();
+                Curve::NurbsCurve(c)
+            } else {
+                arc0[0].curve()
+            };
+            Processor::new(RevolutedCurve::by_revolution(section, origin, axis)).into()
         } else if complex {
             let direction = axis.normalize();
             let mut positions: Vec<_> = arc0
@@ -1685,7 +1929,12 @@ pub(super) fn fillet(
         let mut outward = n + m;
         if let Some((origin, axis, _)) = cylinder {
             let delta = surface.subs(sample.0, sample.1) - origin;
-            outward += (delta - axis * delta.dot(axis)).normalize();
+            let orientation = if [a, b].iter().any(|f| inward_cylinders.contains(f)) {
+                -1.
+            } else {
+                1.
+            };
+            outward += orientation * (delta - axis * delta.dot(axis)).normalize();
         }
         if let Some((origin, _)) = sphere {
             outward += (surface.subs(sample.0, sample.1) - origin).normalize();
@@ -1823,6 +2072,138 @@ pub(super) fn fillet(
     }
     Ok(result)
 }
+fn tangent_pair(
+    data: &super::planar::Neighborhood,
+    selected: &HashSet<EdgeID>,
+    v: usize,
+    incident: &[usize],
+) -> Option<[usize; 2]> {
+    let chosen: Vec<_> = incident
+        .iter()
+        .copied()
+        .filter(|&k| selected.contains(&data.original_edges[k].id()))
+        .collect();
+    let [a, b] = chosen[..] else { return None };
+    let vertex = &data.vertices[v];
+    let away = |k: usize| {
+        let e = &data.original_edges[k];
+        if e.front() == vertex {
+            e.clone()
+        } else {
+            e.inverse()
+        }
+    };
+    let wire: Wire = vec![away(a).inverse(), away(b)].into();
+    super::along_wire::is_tangent_continuous(&wire, false).then_some([a, b])
+}
+
+struct CylindricalMiter {
+    edges: [usize; 2],
+    faces: [usize; 2],
+    points: [Vertex; 2],
+    seam: Edge,
+    center: Point3,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cylindrical_chain_miter(
+    shell: &Shell,
+    data: &super::planar::Neighborhood,
+    f: usize,
+    vertex: &Vertex,
+    chosen: &[usize],
+    radius: f64,
+    orientation: f64,
+    tol: f64,
+) -> Option<CylindricalMiter> {
+    let curved = *chosen.iter().find(|&&k| data.sides[k].contains(&f))?;
+    let straight = *chosen.iter().find(|&&k| k != curved)?;
+    let cap = *data.sides[curved].iter().find(|&&j| j != f)?;
+    let wall = *data.sides[straight].iter().find(|&&j| j != cap)?;
+    if !data.sides[straight].contains(&cap)
+        || !matches!(data.original_edges[straight].curve(), Curve::Line(_))
+    {
+        return None;
+    }
+    let (n, d) = data.planes[cap]?;
+    let (m, e) = data.planes[wall]?;
+    let edge = &data.original_edges[straight];
+    let [a, b] = data.sides[straight];
+    if data.planes[a]?
+        .0
+        .cross(data.planes[b]?.0)
+        .dot((edge.back().point() - edge.front().point()).normalize())
+        <= TOLERANCE
+    {
+        return None;
+    }
+    let (origin, axis, outer) = data.cylinders[f]?;
+    if n.cross(axis).magnitude() > TOLERANCE
+        || m.dot(axis).abs() > TOLERANCE
+        || (e - m.dot(origin.to_vec())).abs() > TOLERANCE
+        || outer <= 2. * radius
+    {
+        return None;
+    }
+    let radial = vertex.point() - origin - axis * (vertex.point() - origin).dot(axis);
+    let lateral = radial - m * radial.dot(m);
+    if lateral.so_small() {
+        return None;
+    }
+    let lateral = lateral.normalize();
+    let base = origin + axis * ((d - radius - n.dot(origin.to_vec())) / n.dot(axis));
+    // At cap inset t the wall section is m·(p-origin)=-t and the
+    // cylindrical section has radius R-orientation*t. Their intersection
+    // supplies the exact branch witness for the cylinder/torus miter.
+    let point = |theta: f64| {
+        let inset = radius * (1. - theta.cos());
+        let rho = outer - orientation * inset;
+        base - m * inset + lateral * (rho * rho - inset * inset).sqrt() + n * (radius * theta.sin())
+    };
+    let p = Vertex::new(point(std::f64::consts::FRAC_PI_2));
+    let q = Vertex::new(point(0.));
+    let edge = &data.original_edges[curved];
+    let [a, b] = data.sides[curved];
+    let cc = RbfSurface::new(
+        edge.curve(),
+        shell[a].oriented_surface(),
+        shell[b].oriented_surface(),
+        radius,
+    )
+    .contact_circle(edge.curve().range_tuple().0)?;
+    if (n.dot(cc.center().to_vec()) - d + radius).abs() > TOLERANCE {
+        return None;
+    }
+    let section: NurbsCurve<Vector4> = cc.to_same_geometry();
+    let torus: Surface = Processor::new(RevolutedCurve::by_revolution(
+        Curve::NurbsCurve(section),
+        origin,
+        axis,
+    ))
+    .into();
+    let edge = &data.original_edges[straight];
+    let center = edge.front().point() - radius * (n + m);
+    let section = circle(
+        &Vertex::new(center + radius * n),
+        &Vertex::new(center + radius * m),
+        center,
+    );
+    let cylinder: Surface =
+        ExtrudedCurve::by_extrusion(section.curve(), edge.back().point() - edge.front().point())
+            .into();
+    let guide = (0..=64)
+        .map(|i| point(std::f64::consts::FRAC_PI_2 * (1. - i as f64 / 64.)))
+        .collect();
+    let seam = guided_intersection(&p, &q, &torus, &cylinder, (guide, true), [n, lateral], tol)?;
+    Some(CylindricalMiter {
+        edges: [curved, straight],
+        faces: [cap, wall],
+        points: [p, q],
+        seam,
+        center,
+    })
+}
+
 /// The common point of three planes `n · p = d`.
 fn solve(planes: [(Vector3, f64); 3]) -> Option<Point3> {
     let [(a, d), (b, e), (c, f)] = planes;
