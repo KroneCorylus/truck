@@ -222,3 +222,46 @@ fn reversed_curve_divisions_keep_parameters_and_points_together() {
         assert_near!(arc3.subs(t), p);
     }
 }
+
+#[test]
+fn inverted_conic_repeated_cuts_keep_parent_parameters() {
+    let circle = TrimmedCurve::new(UnitCircle::<Point3>::new(), (0.4, 5.7));
+    let original = Processor::with_transform(
+        circle,
+        Matrix4::from_translation(Vector3::new(2., -3., 1.))
+            * Matrix4::from_nonuniform_scale(2., 3., 1.),
+    )
+    .inverse();
+    let mut first = original;
+    let mut rest = first.cut(1.3);
+    let last = rest.cut(4.2);
+    for (piece, expected) in [(first, (0.4, 1.3)), (rest, (1.3, 4.2)), (last, (4.2, 5.7))] {
+        assert_near!(piece.range_tuple().0, expected.0);
+        assert_near!(piece.range_tuple().1, expected.1);
+        assert_near!(piece.front(), original.subs(expected.0));
+        assert_near!(piece.back(), original.subs(expected.1));
+        let inverse = piece.inverse();
+        assert_near!(inverse.front(), piece.back());
+        assert_near!(inverse.back(), piece.front());
+        let (params, points) = piece.parameter_division(expected, 0.01);
+        assert_near!(params[0], expected.0);
+        assert_near!(*params.last().unwrap(), expected.1);
+        for (t, point) in params.into_iter().zip(points) {
+            assert_near!(point, original.subs(t));
+            for hint in [
+                SPHint1D::None,
+                SPHint1D::Parameter(t),
+                SPHint1D::Range(expected.0, expected.1),
+            ] {
+                assert_near!(piece.search_parameter(point, hint, 100).unwrap(), t);
+                assert_near!(piece.search_nearest_parameter(point, hint, 100).unwrap(), t);
+            }
+        }
+        for i in 0..=10 {
+            let t = expected.0 + (expected.1 - expected.0) * i as f64 / 10.;
+            assert_near!(piece.subs(t), original.subs(t));
+            assert_near!(piece.der(t), original.der(t));
+            assert_near!(piece.der2(t), original.der2(t));
+        }
+    }
+}

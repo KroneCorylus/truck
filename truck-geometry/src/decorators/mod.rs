@@ -158,7 +158,12 @@ pub struct Processor<E, T> {
     entity: E,
     transform: T,
     orientation: bool,
+    // Translation from entity parameters to curve parameters; surfaces leave this zero.
+    #[serde(default, skip_serializing_if = "is_zero_parameter_shift")]
+    parameter_shift: f64,
 }
+
+fn is_zero_parameter_shift(shift: &f64) -> bool { *shift == 0.0 }
 
 /// The composited maps
 ///

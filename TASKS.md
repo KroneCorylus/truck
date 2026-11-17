@@ -177,9 +177,10 @@ accuracy, STEP, modeling or performance failure.
 
 ### T. Tooling
 
-1. `examples/replay_occt_blend.rs` overwrites the multi-edge error from
-   `try_fillet_solid_edges_with_radii` with the along-wire fallback's "not tangent
-   continuous". Report both. Unblocks B3 triage.
+1. `replay_occt_blend` example test
+   `tilted_cap_distance_tests::horizontal_two_distance_requests_preserve_independent_material`
+   fails on `master` (mesh volume differs from its baseline by more than 1e-12; it also
+   fails on `67ade685`). Find which commit broke it and whether the test or the code is wrong.
 2. The parked finite-facet mesher rewrite is on branch `f5-extrusion-candidate`
    (`6df3e1d7`). It changes existing replay meshes; revisit only as its own mesher change.
 3. Original-scale F5 replay takes 11.4 s and 1.7 GB; it needs a benchmark median before any
@@ -192,11 +193,6 @@ accuracy, STEP, modeling or performance failure.
   not closed and oriented). Reproducer: bore Ø6.8 blind 5, thread major Ø8, pitch 2, depth
   0.6, 45° flank, groove flat 0.4, countersink Ø10 / 90°. App test and change:
   `../PiezaCAD/WIP-DOCS/a1-countersunk-entry.patch` (blocks app A1).
-- **Cutting an inverted `Processor` renumbers its parameters.** `Processor::cut` maps `t`
-  through the entity's current range when the orientation is reversed, so each piece of an
-  inverted `Conic` gets a new parameterization. Callers that cut one edge several times at
-  precomputed parameters (the app knurl's `split_rim`) then fail. Fix the `Cut` contract and
-  add a test that cuts an inverted conic twice.
 - **Offsets for shell and thicken.** Typed offsets of spline surfaces, curved thickening and
   general concave shelling (plane-plane concave joins already work). Blocks app surfacing
   (app C6).

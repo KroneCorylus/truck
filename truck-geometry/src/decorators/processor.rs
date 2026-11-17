@@ -9,6 +9,7 @@ impl<E, T: One> Processor<E, T> {
             entity,
             transform: T::one(),
             orientation: true,
+            parameter_shift: 0.0,
         }
     }
 
@@ -19,6 +20,7 @@ impl<E, T: One> Processor<E, T> {
             entity,
             transform,
             orientation: true,
+            parameter_shift: 0.0,
         }
     }
 
@@ -49,6 +51,7 @@ impl<E, T: One> Processor<E, T> {
             entity: f(self.entity),
             transform: self.transform,
             orientation: self.orientation,
+            parameter_shift: self.parameter_shift,
         }
     }
 
@@ -60,6 +63,7 @@ impl<E, T: One> Processor<E, T> {
             entity: f(&self.entity),
             transform: self.transform,
             orientation: self.orientation,
+            parameter_shift: self.parameter_shift,
         }
     }
 
@@ -84,6 +88,7 @@ impl<E: Clone, T: Clone> Invertible for Processor<E, T> {
             entity: self.entity.clone(),
             transform: self.transform.clone(),
             orientation: !self.orientation,
+            parameter_shift: self.parameter_shift,
         }
     }
 }
@@ -91,10 +96,27 @@ impl<E: Clone, T: Clone> Invertible for Processor<E, T> {
 impl<C: BoundedCurve, T> Processor<C, T> {
     #[inline(always)]
     fn get_curve_parameter(&self, t: f64) -> f64 {
-        let (t0, t1) = self.range_tuple();
+        let (t0, t1) = self.entity.range_tuple();
         match self.orientation {
-            true => t,
-            false => t0 + t1 - t,
+            true => t - self.parameter_shift,
+            false => t0 + t1 + self.parameter_shift - t,
+        }
+    }
+    fn curve_parameter(&self, t: f64) -> f64 {
+        match self.orientation {
+            true => t + self.parameter_shift,
+            false => self.get_curve_parameter(t),
+        }
+    }
+
+    fn curve_entity_hint(&self, hint: SPHint1D) -> SPHint1D {
+        match hint {
+            SPHint1D::Parameter(t) => SPHint1D::Parameter(self.get_curve_parameter(t)),
+            SPHint1D::Range(a, b) => {
+                let (a, b) = (self.get_curve_parameter(a), self.get_curve_parameter(b));
+                SPHint1D::Range(a.min(b), a.max(b))
+            }
+            SPHint1D::None => SPHint1D::None,
         }
     }
 }
@@ -138,7 +160,11 @@ where
         self.transform.transform_vector(self.entity.der2(t))
     }
     #[inline(always)]
-    fn parameter_range(&self) -> ParameterRange { self.entity.parameter_range() }
+    fn parameter_range(&self) -> ParameterRange {
+        let shift = |bound: Bound<f64>| bound.map(|t| t + self.parameter_shift);
+        let (a, b) = self.entity.parameter_range();
+        (shift(a), shift(b))
+    }
     #[inline(always)]
     fn period(&self) -> Option<f64> { self.entity.period() }
 }
@@ -160,15 +186,20 @@ where
     T: Transform<C::Point> + Clone,
 {
     fn cut(&mut self, t: f64) -> Self {
-        let t = self.get_curve_parameter(t);
-        let mut entity = self.entity.cut(t);
+        let (start, _) = self.range_tuple();
+        let entity_t = self.get_curve_parameter(t);
+        let mut entity = self.entity.cut(entity_t);
+        let mut parameter_shift = self.parameter_shift;
         if !self.orientation {
             std::mem::swap(&mut entity, &mut self.entity);
+            self.parameter_shift = start - self.entity.range_tuple().0;
+            parameter_shift = t - entity.range_tuple().0;
         }
         Self {
             entity,
             transform: self.transform.clone(),
             orientation: self.orientation,
+            parameter_shift,
         }
     }
 }
@@ -332,6 +363,7 @@ where
             entity: self.entity.clone(),
             transform: trans * self.transform,
             orientation: self.orientation,
+            parameter_shift: self.parameter_shift,
         }
     }
 }
@@ -360,7 +392,10 @@ where C: ParameterDivision1D<Point = Point2> + BoundedCurve<Point = Point2>
     fn parameter_division(&self, range: (f64, f64), tol: f64) -> (Vec<f64>, Vec<Self::Point>) {
         let a = self.transform;
         let range = match self.orientation {
-            true => range,
+            true => (
+                self.get_curve_parameter(range.0),
+                self.get_curve_parameter(range.1),
+            ),
             false => (
                 self.get_curve_parameter(range.1),
                 self.get_curve_parameter(range.0),
@@ -373,10 +408,10 @@ where C: ParameterDivision1D<Point = Point2> + BoundedCurve<Point = Point2>
         points
             .iter_mut()
             .for_each(|pt| *pt = a.transform_point(*pt));
+        params
+            .iter_mut()
+            .for_each(|t| *t = self.curve_parameter(*t));
         if !self.orientation {
-            params
-                .iter_mut()
-                .for_each(|t| *t = self.get_curve_parameter(*t));
             params.reverse();
             points.reverse();
         }
@@ -391,7 +426,10 @@ where C: ParameterDivision1D<Point = Point3> + BoundedCurve<Point = Point3>
     fn parameter_division(&self, range: (f64, f64), tol: f64) -> (Vec<f64>, Vec<Self::Point>) {
         let a = self.transform;
         let range = match self.orientation {
-            true => range,
+            true => (
+                self.get_curve_parameter(range.0),
+                self.get_curve_parameter(range.1),
+            ),
             false => (
                 self.get_curve_parameter(range.1),
                 self.get_curve_parameter(range.0),
@@ -404,10 +442,10 @@ where C: ParameterDivision1D<Point = Point3> + BoundedCurve<Point = Point3>
         points
             .iter_mut()
             .for_each(|pt| *pt = a.transform_point(*pt));
+        params
+            .iter_mut()
+            .for_each(|t| *t = self.curve_parameter(*t));
         if !self.orientation {
-            params
-                .iter_mut()
-                .for_each(|t| *t = self.get_curve_parameter(*t));
             params.reverse();
             points.reverse();
         }
@@ -502,10 +540,11 @@ where
         trials: usize,
     ) -> Option<f64> {
         let inv = self.transform.inverse_transform().unwrap();
+        let hint = self.curve_entity_hint(hint.into());
         let t = self
             .entity
             .search_parameter(inv.transform_point(point), hint, trials)?;
-        Some(self.get_curve_parameter(t))
+        Some(self.curve_parameter(t))
     }
 }
 
@@ -561,10 +600,11 @@ where
         trials: usize,
     ) -> Option<f64> {
         let inv = self.transform.inverse_transform().unwrap();
+        let hint = self.curve_entity_hint(hint.into());
         let hint =
             self.entity
                 .search_nearest_parameter(inv.transform_point(point), hint, trials)?;
-        let hint = self.get_curve_parameter(hint);
+        let hint = self.curve_parameter(hint);
         let (t0, t1) = self.range_tuple();
         algo::curve::search_nearest_parameter(self, point, hint, trials).map(|t| t.clamp(t0, t1))
     }
@@ -608,6 +648,7 @@ where
             entity,
             transform,
             orientation,
+            ..
         } = self;
         let mut u = entity.to_same_geometry();
         u.transform_by(*transform);

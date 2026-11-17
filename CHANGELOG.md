@@ -6,6 +6,9 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Preserve parent parameters when cutting inverted `Processor` curves repeatedly;
+  retain both multi-edge and along-wire fallback diagnostics in blend replay JSON.
+
 - Chamfer planar rims bounded by perpendicular planes and coaxial convex cylinders exactly,
   with planar strips, conical corners and circular contacts, before trying the fitted
   tangent-chain path. Their STEP output is fully analytic and passes OCCT exact checks.

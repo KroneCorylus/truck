@@ -1225,6 +1225,7 @@ fn replay_task(
         .unwrap_or_default();
     let before = serde_json::to_string(&input.compress()).map_err(|e| e.to_string())?;
     let selection = task["selection"].as_array().ok_or("Missing selection")?;
+    let mut attempt_errors = Vec::new();
     let (ids, result) = if task["operation"] == "chamfer" {
         stage.set("physical-selection");
         let selected = match chamfer_selection(&input, selection, schema == 2) {
@@ -1361,14 +1362,16 @@ fn replay_task(
         let ids: Vec<_> = edges.iter().map(|e| e.id()).collect();
         let equal = selected.iter().all(|&(_, r)| r == radius);
         stage.set("blend");
-        let result = try_fillet_solid_edges_with_radii(&input, &selected, TOL).or_else(|error| {
-            if equal {
-                if let Some(wire) = as_wire(&edges) {
-                    return try_fillet_solid_along_wire(&input, &wire, radius, TOL);
-                }
-            }
-            Err(error)
-        });
+        let result = fillet_with_fallback(
+            try_fillet_solid_edges_with_radii(&input, &selected, TOL),
+            || {
+                equal
+                    .then(|| as_wire(&edges))
+                    .flatten()
+                    .map(|wire| try_fillet_solid_along_wire(&input, &wire, radius, TOL))
+            },
+            &mut attempt_errors,
+        );
         (ids, result)
     };
     let unchanged =
@@ -1377,7 +1380,7 @@ fn replay_task(
         Ok(result) => result,
         Err(error) => {
             return Ok(
-                json!({"status":"operation-failed","code":format!("{:?}",error.code),"error":error.to_string(),"input_unchanged":unchanged,"selected_edges":ids.len()}),
+                json!({"status":"operation-failed","code":format!("{:?}",error.code),"error":error.to_string(),"input_unchanged":unchanged,"selected_edges":ids.len(),"attempt_errors":attempt_errors}),
             )
         }
     };
@@ -1401,8 +1404,24 @@ fn replay_task(
         json!({"status":"operation-succeeded","input_unchanged":unchanged,
         "geometry_consistent":result.solid.is_geometric_consistent(),
         "mesh_closed":mesh.shell_condition()==ShellCondition::Closed,
-        "mesh_volume":mesh.volume(),"step_prepared":prepared.is_some(),"selected_edges":ids.len()}),
+        "mesh_volume":mesh.volume(),"step_prepared":prepared.is_some(),"selected_edges":ids.len(),"attempt_errors":attempt_errors}),
     )
+}
+
+fn fillet_with_fallback<T>(
+    first: Result<T, truck_base::diagnostics::Diagnostic>,
+    fallback: impl FnOnce() -> Option<Result<T, truck_base::diagnostics::Diagnostic>>,
+    errors: &mut Vec<Value>,
+) -> Result<T, truck_base::diagnostics::Diagnostic> {
+    first.or_else(|error| {
+        errors.push(json!({"attempt":"multi-edge", "code":format!("{:?}", error.code), "error":error.to_string()}));
+        match fallback() {
+            Some(result) => result.inspect_err(|error| {
+                errors.push(json!({"attempt":"along-wire", "code":format!("{:?}", error.code), "error":error.to_string()}));
+            }),
+            None => Err(error),
+        }
+    })
 }
 
 fn main() {
@@ -1428,6 +1447,42 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fillet_replay_keeps_both_attempt_errors() {
+        use truck_base::diagnostics::{Code, Diagnostic};
+        let first = Diagnostic::new(Code::UnsupportedGeometry, "replay", "first attempt");
+        let fallback = Diagnostic::new(Code::InvalidParameter, "replay", "not tangent continuous");
+        let mut errors = Vec::new();
+        let result = fillet_with_fallback::<()>(Err(first), || Some(Err(fallback)), &mut errors);
+        assert_eq!(result.unwrap_err().code, Code::InvalidParameter);
+        let report: Value = serde_json::from_str(&serde_json::to_string(&errors).unwrap()).unwrap();
+        assert_eq!(report.as_array().unwrap().len(), 2);
+        assert_eq!(report[0]["attempt"], "multi-edge");
+        assert_eq!(report[0]["code"], "UnsupportedGeometry");
+        assert!(report[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("first attempt"));
+        assert_eq!(report[1]["attempt"], "along-wire");
+        assert_eq!(report[1]["code"], "InvalidParameter");
+        assert!(report[1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("not tangent continuous"));
+        let mut errors = Vec::new();
+        assert!(
+            fillet_with_fallback(Ok(()), || panic!("unexpected fallback"), &mut errors).is_ok()
+        );
+        assert!(errors.is_empty());
+        let first = Diagnostic::new(Code::UnsupportedGeometry, "replay", "first attempt");
+        assert!(fillet_with_fallback::<()>(Err(first), || None, &mut errors).is_err());
+        assert_eq!(errors.len(), 1);
+        let first = Diagnostic::new(Code::UnsupportedGeometry, "replay", "first attempt");
+        errors.clear();
+        assert!(fillet_with_fallback(Err(first), || Some(Ok(())), &mut errors).is_ok());
+        assert_eq!(errors.len(), 1);
+    }
 
     #[test]
     fn physical_selection_accepts_split_edges_and_ignores_order() {
@@ -5299,5 +5354,54 @@ mod extrusion_corner_tests {
             }
             std::fs::remove_dir_all(directory).unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod replay_error_tests {
+    use super::*;
+
+    #[test]
+    fn failed_multi_edge_replay_reports_first_and_fallback_errors() {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../target/replay-error-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let prefix = directory.join("001");
+        let prefix = prefix.to_str().unwrap();
+        std::fs::write(
+            format!("{prefix}.input.step"),
+            include_str!("../tests/fixtures/fillet-contours/box.step"),
+        )
+        .unwrap();
+        let input = import(&format!("{prefix}.input.step")).unwrap();
+        let edges: Vec<_> = input.boundaries()[0][0].boundaries()[0]
+            .iter()
+            .take(2)
+            .cloned()
+            .collect();
+        let selection: Vec<_> = edges
+            .iter()
+            .map(|edge| {
+                let a = edge.front().point();
+                let b = edge.back().point();
+                json!({"radius":1000., "points":[[a.x,a.y,a.z],[b.x,b.y,b.z]]})
+            })
+            .collect();
+        let task = json!({"operation":"fillet", "selection":selection});
+        let report = replay_task(prefix, &Cell::new("start"), &task, 1, TOL, None).unwrap();
+        assert_eq!(report["status"], "operation-failed", "{report}");
+        assert_eq!(report["input_unchanged"], true, "{report}");
+        assert_eq!(
+            report["attempt_errors"].as_array().map(Vec::len),
+            Some(2),
+            "{report}"
+        );
+        assert_eq!(report["attempt_errors"][0]["attempt"], "multi-edge");
+        assert_eq!(report["attempt_errors"][1]["attempt"], "along-wire");
+        assert_eq!(report["attempt_errors"][1]["code"], report["code"]);
+        assert_eq!(report["attempt_errors"][1]["error"], report["error"]);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }
