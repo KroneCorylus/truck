@@ -187,6 +187,11 @@ accuracy, STEP, modeling or performance failure.
 
 ## Other kernel work
 
+- **Thread cutter through a countersunk bore.** Subtracting the app's modeled thread cutter
+  from a bore whose rim meets a coaxial cone returns `TRUCK_INVALID_OUTPUT_TOPOLOGY` (shell
+  not closed and oriented). Reproducer: bore Ø6.8 blind 5, thread major Ø8, pitch 2, depth
+  0.6, 45° flank, groove flat 0.4, countersink Ø10 / 90°. App test and change:
+  `../PiezaCAD/WIP-DOCS/a1-countersunk-entry.patch` (blocks app A1).
 - **Cutting an inverted `Processor` renumbers its parameters.** `Processor::cut` maps `t`
   through the entity's current range when the orientation is reversed, so each piece of an
   inverted `Conic` gets a new parameterization. Callers that cut one edge several times at
