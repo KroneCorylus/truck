@@ -127,8 +127,8 @@ Classification: [notes/discrepancies.txt](audits/fillet-chamfer/notes/discrepanc
 
 ### H. Capability families
 
-Eleven families are implemented with tests (F01, C01, C02, G01, J01, J03, N05, W03, W05,
-W07, W09). The rest, with the next concrete case to try:
+Fourteen families are implemented with tests (F01, C01, C02, G01, J01, J03, N05, W03, W05,
+W07, W09, and app sketch blends S01–S03). The rest, with the next concrete case to try:
 
 | ID | Family | Status | Next case |
 | --- | --- | --- | --- |
@@ -168,9 +168,6 @@ W07, W09). The rest, with the next concrete case to try:
 | W04 | Stable references after topology edits | partial | Upstream edit after a face splits or disappears |
 | W06 | Actionable failures and recovery | partial | One invalid selection inside a valid operation |
 | W08 | Face-driven rolling ball, stopping faces | unverified | Face-pair fixture with an explicit stopping face |
-| S01 | 2D line/arc fillets (app) | partial | Line-line, line-arc, arc-arc, both sides, oversized radii on trimmed segments |
-| S02 | 2D general curves (app) | unverified | All `fillet2d` fixtures; underlying-curve versus trimmed-edge solutions |
-| S03 | 2D chamfers (app) | unverified | Line-line sketch chamfers by setbacks or angle, then edit and remove |
 
 F05 (fillet section representation) is reference only: act on it only after an observed
 accuracy, STEP, modeling or performance failure.
