@@ -198,6 +198,11 @@ accuracy, STEP, modeling or performance failure.
   not) stops at `partial_tangent_domain`; a bore rim plus four outer edges stops at
   `intersect_straight_blends`. Fillets of the same selections already work. Inputs and
   diagnostics: `target/mixed-chamfer-selection-20261117/`.
+- **Near-contact booleans.** Intersecting two boxes that are nearly touching (faces within a
+  small gap, as when an assembly drag approaches contact) can fail with
+  `TRUCK_FACE_DIVISION_FAILED` instead of returning an empty or thin result. The app's
+  stop-at-contact regression in `../PiezaCAD/cad-core/tests/` exercises it; extract the
+  operands into a kernel regression.
 - **Shell partition limits.** `try_split_shell`, `try_split_shell_by_plane` and
   `try_trim_shell` do not handle coincident split regions, and every target component must
   be reached by the cutter (uncut disconnected components and cavity boundaries are not
