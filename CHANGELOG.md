@@ -6,6 +6,9 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Capture the app notch tangent-chain junction as a required-success regression with an
+  independent section-volume oracle; the whole-selection constructor remains unsupported.
+
 - Preserve transverse cuts along crease edges and refine their endpoints before splitting
   either operand, closing modeled thread cuts at countersunk bore rims.
 

@@ -31,3 +31,7 @@ WIP/
 !truck-shapeops/tests/contact-bored-block.json
 !truck-shapeops/tests/contact-revolved-sphere.json
 !truck-shapeops/tests/fixtures/thread-entry-cone.json
+
+# App notch fillet junction regression.
+!truck-shapeops/tests/tangent-chain-notch.json
+!truck-shapeops/tests/tangent-chain-notch-selection.json
