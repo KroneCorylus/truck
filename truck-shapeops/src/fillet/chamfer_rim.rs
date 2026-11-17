@@ -7,6 +7,27 @@ use truck_modeling::*;
 // When an inset consumes a corner, its cone ends at an apex and the two neighbouring
 // planar chamfers meet along a new straight ridge below it.
 pub(super) fn chamfer(shell: &Shell, wire: &Wire, d0: f64, d1: f64, tol: f64) -> Option<Shell> {
+    construct(shell, wire, d0, d1, tol, false)
+}
+
+pub(super) fn chamfer_selection(
+    shell: &Shell,
+    wire: &Wire,
+    d0: f64,
+    d1: f64,
+    tol: f64,
+) -> Option<Shell> {
+    construct(shell, wire, d0, d1, tol, true)
+}
+
+fn construct(
+    shell: &Shell,
+    wire: &Wire,
+    d0: f64,
+    d1: f64,
+    tol: f64,
+    planar_corners: bool,
+) -> Option<Shell> {
     if wire.len() < 3 {
         return None;
     }
@@ -23,7 +44,7 @@ pub(super) fn chamfer(shell: &Shell, wire: &Wire, d0: f64, d1: f64, tol: f64) ->
         (wire.inverse(), d1, d0)
     };
     let closed = wire.is_cyclic();
-    if !super::along_wire::is_tangent_continuous(&wire, closed) {
+    if !planar_corners && !super::along_wire::is_tangent_continuous(&wire, closed) {
         return None;
     }
     let n = wire.len();
@@ -80,6 +101,9 @@ pub(super) fn chamfer(shell: &Shell, wire: &Wire, d0: f64, d1: f64, tol: f64) ->
         .iter()
         .map(|c| c.is_some_and(|(_, r)| inset >= r || inset.near(&r)))
         .collect();
+    if planar_corners && collapsed.iter().any(|&collapsed| collapsed) {
+        return None;
+    }
     let mut cap_vertices: Vec<_> = (0..nv)
         .map(|i| {
             let point = if i < n {
@@ -90,6 +114,31 @@ pub(super) fn chamfer(shell: &Shell, wire: &Wire, d0: f64, d1: f64, tol: f64) ->
             Vertex::new(point)
         })
         .collect();
+    if planar_corners {
+        for (i, vertex) in cap_vertices.iter_mut().enumerate() {
+            if !closed && (i == 0 || i == n) {
+                continue;
+            }
+            let previous = (i + n - 1) % n;
+            let next = i % n;
+            let (a, b) = (direction(previous, true), direction(next, false));
+            if (a - b).magnitude() <= TOLERANCE {
+                continue;
+            }
+            if corners[previous].is_some() || corners[next].is_some() {
+                return None;
+            }
+            // Two planar strips meet along the section from their offset-line
+            // intersection to the shared wall contact, just as tangent strips do.
+            *vertex = Vertex::new(intersection(
+                shifted(previous),
+                a,
+                shifted(next),
+                b,
+                normal,
+            )?);
+        }
+    }
     let mut apexes = vec![None; n];
     for i in 0..n {
         let Some((center, radius)) = corners[i] else {
@@ -147,9 +196,10 @@ pub(super) fn chamfer(shell: &Shell, wire: &Wire, d0: f64, d1: f64, tol: f64) ->
                 normal,
             )?;
             cap_vertices[j] = Vertex::new(point);
+            let remainder = replacements.get(&adjacent.id()).unwrap_or(&adjacent);
             replacements.insert(
                 adjacent.id(),
-                trim(&adjacent, &points[j], &cap_vertices[j])?,
+                trim(remainder, &points[j], &cap_vertices[j])?,
             );
         }
     }

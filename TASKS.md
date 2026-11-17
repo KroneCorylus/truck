@@ -192,12 +192,6 @@ accuracy, STEP, modeling or performance failure.
   boolean's face division for the inner shell); non-isoparametric cone/torus trims; dropping
   a fillet that collapses under the shell thickness, as Onshape does (today it returns
   `NoOffset` / `OffsetRadiusNotPositive`). Blocks curved Fill/Boundary in app C6.
-- **Whole-selection chamfers with tangent chains.** The app now sends mixed straight/curved
-  selections to one kernel call and falls back to sequential groups when it fails. Chamfers
-  still fail as one call: a rounded box's tangent chain plus a straight edge (connected or
-  not) stops at `partial_tangent_domain`; a bore rim plus four outer edges stops at
-  `intersect_straight_blends`. Fillets of the same selections already work. Inputs and
-  diagnostics: `target/mixed-chamfer-selection-20261117/`.
 - **Near-contact booleans.** Intersecting two boxes that are nearly touching (faces within a
   small gap, as when an assembly drag approaches contact) can fail with
   `TRUCK_FACE_DIVISION_FAILED` instead of returning an empty or thin result. The app's

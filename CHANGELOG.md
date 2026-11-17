@@ -6,6 +6,11 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Construct whole chamfer selections with tangent line–arc–line chains and planar
+  rim junctions using shared sections. Build disconnected wires independently within
+  the same call, preserving the generated-bevel trim guard and corner preferences.
+  Compose both open-end trims when they reach the same retained rim edge.
+
 - Cache the unchanged ruled-NURBS presearch grid across immutable surface clones and
   discard it before mutation. Batch first/second rational surface derivatives without
   repeating homogeneous partials. Reject noncoincident face pairs before projecting
