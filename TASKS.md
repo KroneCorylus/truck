@@ -192,6 +192,10 @@ accuracy, STEP, modeling or performance failure.
   boolean's face division for the inner shell); non-isoparametric cone/torus trims; dropping
   a fillet that collapses under the shell thickness, as Onshape does (today it returns
   `NoOffset` / `OffsetRadiusNotPositive`). Blocks curved Fill/Boundary in app C6.
+- **Chamfer fallback cases.** Two selections still fail as one call, so the app chamfers
+  them sequentially: unequal partial rims whose cap setbacks conflict
+  (`target/chamfer-fallback-20261117/box-top-junction-unequal.json`) and complete concave
+  notch rims (`workflow-notch-both.json`).
 - **Near-contact booleans.** Intersecting two boxes that are nearly touching (faces within a
   small gap, as when an assembly drag approaches contact) can fail with
   `TRUCK_FACE_DIVISION_FAILED` instead of returning an empty or thin result. The app's
