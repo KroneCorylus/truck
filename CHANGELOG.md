@@ -6,6 +6,11 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Stitch coincident curved Boolean faces using exact boundary curves and a continuous
+  periodic support chart, independent of seam placement and boundary tessellation.
+  Respect opposite face normals when ordering cuts. Coaxial same-radius bores can
+  overlap partially or extend through an annular boss without leaving an open shell.
+
 - Skip periodic-seam projection for faces without two boundary wires or a periodic
   support direction. General booleans retain untouched operand faces, edges and vertices
   through intersection-curve conversion, avoiding repeated source-surface searches in

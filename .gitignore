@@ -35,3 +35,5 @@ WIP/
 # App notch fillet junction regression.
 !truck-shapeops/tests/tangent-chain-notch.json
 !truck-shapeops/tests/tangent-chain-notch-selection.json
+
+!truck-shapeops/tests/fixtures/annular-boss-bore.json

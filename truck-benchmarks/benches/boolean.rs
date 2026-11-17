@@ -93,3 +93,20 @@ fn intersect_nurbs_cylinders(bencher: Bencher, tol: f64) {
     check_solid(&run());
     bencher.bench(run);
 }
+
+#[divan::bench(sample_count = 20, sample_size = 1)]
+fn annular_boss_bore(bencher: Bencher) {
+    let operands: [CompressedSolid; 2] = serde_json::from_str(include_str!(
+        "../../truck-shapeops/tests/fixtures/annular-boss-bore.json"
+    ))
+    .unwrap();
+    let [target, tool] = operands.map(|solid| Solid::extract(solid).unwrap());
+    let run = || {
+        truck_shapeops::try_subtract_with_effect(black_box(&target), black_box(&tool), TOL)
+            .expect("annular boss bore")
+    };
+    let result = run();
+    assert!(result.removed_material);
+    check_volume(&result.solid, 22728. + 528. * std::f64::consts::PI);
+    bencher.bench(run);
+}
