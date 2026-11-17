@@ -287,3 +287,139 @@ fn native_sphere_offset_preserves_chart_and_rejects_fold() {
         );
     }
 }
+
+#[test]
+fn torus_offset_rejects_axis_crossing() {
+    let vertex = builder::vertex(Point3::new(4., 0., 0.));
+    let meridian: Wire = builder::rsweep(
+        &vertex,
+        Point3::new(3., 0., 0.),
+        Vector3::unit_y(),
+        Rad(7.),
+        2,
+    );
+    let shell: Shell = builder::rsweep(&meridian, Point3::origin(), Vector3::unit_z(), Rad(7.), 2);
+    for face in shell.iter() {
+        let original = face.oriented_surface();
+        for surface in [original.clone(), original.inverse()] {
+            let (_, outward) = surface.elementary().unwrap();
+            let sign = if outward { 1. } else { -1. };
+            for d in [2., 2.1] {
+                assert_eq!(
+                    surface.offset(sign * d).unwrap_err(),
+                    Error::OffsetRadiusNotPositive
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn analytic_revolutions_offset_under_similarities() {
+    let line = Curve::Line(Line(Point3::new(2., 0., 0.), Point3::new(4., 0., 4.)));
+    let cone: Surface = Processor::new(RevolutedCurve::by_revolution(
+        line,
+        Point3::origin(),
+        Vector3::unit_z(),
+    ))
+    .into();
+    let meridian: Wire = builder::rsweep(
+        &builder::vertex(Point3::new(5., 0., 0.)),
+        Point3::new(4., 0., 0.),
+        Vector3::unit_y(),
+        Rad(PI / 2.),
+        2,
+    );
+    let torus: Surface = Processor::new(RevolutedCurve::by_revolution(
+        meridian[0].curve(),
+        Point3::origin(),
+        Vector3::unit_z(),
+    ))
+    .into();
+    for original in [cone, torus] {
+        for scale in [0.5, 2.] {
+            for mirror in [1., -1.] {
+                let transform = Matrix4::from_translation(Vector3::new(13., -7., 23.))
+                    * Matrix4::from_axis_angle(Vector3::new(1., 2., 3.).normalize(), Rad(0.73))
+                    * Matrix4::from_nonuniform_scale(scale * mirror, scale, scale);
+                let surface = original.transformed(transform);
+                for surface in [surface.clone(), surface.inverse()] {
+                    for d in [-0.1, 0.2] {
+                        let moved = surface.offset(d).unwrap();
+                        let (u, v) = surface.try_range_tuple();
+                        let (u, v) = (u.unwrap(), v.unwrap());
+                        for a in [0.1, 0.5, 0.9] {
+                            let (u, v) = (u.0 + (u.1 - u.0) * a, v.0 + (v.1 - v.0) * a);
+                            assert!(
+                                moved
+                                    .subs(u, v)
+                                    .distance(surface.subs(u, v) + surface.normal(u, v) * d)
+                                    < 1e-9
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn extruded_line_offsets_exactly() {
+    let surface: Surface = ExtrudedCurve::by_extrusion(
+        Curve::Line(Line(Point3::new(1., 2., 3.), Point3::new(4., 2., 5.))),
+        Vector3::new(0., 3., 1.),
+    )
+    .into();
+    for surface in [surface.clone(), surface.inverse()] {
+        for d in [-0.2, 0.3] {
+            let moved = surface.offset(d).unwrap();
+            for (u, v) in [(0., 0.), (0.3, 0.7), (1., 1.)] {
+                assert!(
+                    moved
+                        .subs(u, v)
+                        .distance(surface.subs(u, v) + surface.normal(u, v) * d)
+                        < 1e-12
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn trimmed_inverted_generators_retain_their_parameter_chart() {
+    let curve: Wire = builder::rsweep(
+        &builder::vertex(Point3::new(5., 0., 0.)),
+        Point3::new(4., 0., 0.),
+        Vector3::unit_y(),
+        Rad(PI / 2.),
+        1,
+    );
+    let mut generator = curve[0].curve().inverse();
+    let mut tail = generator.cut(0.2);
+    tail.cut(1.1);
+    for surface in [
+        Surface::Extruded(ExtrudedCurve::by_extrusion(
+            tail.clone(),
+            Vector3::unit_y() * 3.,
+        )),
+        Surface::RevolutedCurve(Processor::new(RevolutedCurve::by_revolution(
+            tail,
+            Point3::origin(),
+            Vector3::unit_z(),
+        ))),
+    ] {
+        let moved = surface.offset(0.2).unwrap();
+        let (u, v) = surface.try_range_tuple();
+        let (u, v) = (u.unwrap(), v.unwrap());
+        for a in [0., 0.3, 0.9, 1.] {
+            let (u, v) = (u.0 + (u.1 - u.0) * a, v.0 + (v.1 - v.0) * a);
+            assert!(
+                moved
+                    .subs(u, v)
+                    .distance(surface.subs(u, v) + surface.normal(u, v) * 0.2)
+                    < 1e-12
+            );
+        }
+    }
+}

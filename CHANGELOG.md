@@ -6,6 +6,18 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Extend exact normal thickening to cone and ring-torus patches bounded by meridian lines
+  and round isoparametric circles. Preserve signed distances, orientation, shared seams
+  and exact ruled walls; reject apex/axis folds with `NoOffset` and
+  `OffsetRadiusNotPositive`. General non-isoparametric cone/torus boundaries remain unsupported.
+- Preserve exact spherical/toroidal seams and sphere/cylinder tangent equators when shelling,
+  including hemispherical-ended cylinders and hollow tori. Keep the planar replacement path
+  and face history API. General concave curved joins and topology-changing offset trimming
+  remain unsupported; collapsed fillets are rejected rather than removed.
+- Extend `Surface::offset` to extruded lines and analytic revolutions under similarities,
+  including reflections. Reject torus offsets reaching the axis (horn/spindle), as well
+  as collapsed tube radii. Existing APIs and diagnostic codes remain unchanged.
+
 - Add `try_split_shell`, `try_split_shell_by_plane`, and `try_trim_shell`, reusing
   Boolean face division for open surface partitions and inside/outside trimming.
   Closed target shells receive cutter caps and must close on both sides. Return

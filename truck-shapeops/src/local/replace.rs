@@ -232,6 +232,14 @@ pub(super) fn replace_surfaces_impl(
     solid: &Solid,
     replacements: &[(FaceID, Surface)],
 ) -> Result<Solid, Failure> {
+    replace_surfaces_with_curves(solid, replacements, &HashMap::default())
+}
+
+pub(super) fn replace_surfaces_with_curves(
+    solid: &Solid,
+    replacements: &[(FaceID, Surface)],
+    contact_curves: &HashMap<EdgeID, Curve>,
+) -> Result<Solid, Failure> {
     let Incidence {
         faces,
         index,
@@ -296,7 +304,9 @@ pub(super) fn replace_surfaces_impl(
         )
     };
     for &i in &touched_faces {
-        if !supported(&effective(i)) {
+        if !supported(&effective(i))
+            && (contact_curves.is_empty() || effective(i).elementary().is_none())
+        {
             // reported against a replaced face next to it, or the first one
             let next_to = faces[i]
                 .edge_iter()
@@ -328,6 +338,10 @@ pub(super) fn replace_surfaces_impl(
         };
         if !new_surface.contains_key(&f0) && !new_surface.contains_key(&f1) {
             new_curves.insert(edge.id(), edge.curve());
+            continue;
+        }
+        if let Some(curve) = contact_curves.get(&edge.id()) {
+            new_curves.insert(edge.id(), curve.clone());
             continue;
         }
         let (s0, s1) = (effective(f0), effective(f1));
@@ -402,7 +416,7 @@ pub(super) fn replace_surfaces_impl(
             .iter()
             .flat_map(|e| faces_of_edge[&e.id()].iter().copied())
             .collect();
-        if faces_here.len() != 3 || edges.len() != 3 {
+        if (faces_here.len() != 3 || edges.len() != 3) && contact_curves.is_empty() {
             return Err(Failure::new(
                 unsupported(replaced_at(&edges[0])),
                 Code::UnsupportedTopology,
@@ -467,6 +481,20 @@ pub(super) fn replace_surfaces_impl(
         };
         // a vertex that does not move stays the same object, bit for bit
         let point = c0.subs(t0);
+        if !contact_curves.is_empty()
+            && edges.iter().any(|edge| {
+                let curve = &new_curves[&edge.id()];
+                curve
+                    .search_nearest_parameter(point, None, 100)
+                    .is_none_or(|t| !curve.subs(t).near(&point))
+            })
+        {
+            return Err(Failure::new(
+                unsupported(replaced_at(&edges[0])),
+                Code::IntersectionFailed,
+                "find_vertex",
+            ));
+        }
         let new = match point.near(&vertex.point()) {
             true => vertex.clone(),
             false => Vertex::new(point),

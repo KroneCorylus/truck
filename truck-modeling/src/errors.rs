@@ -55,7 +55,7 @@ pub enum Error {
     OffsetRadiusNotPositive,
     /// a surface that has no offset of its own kind.
     /// cf. [`Surface::offset`](../enum.Surface.html#method.offset)
-    #[error("the surface has no offset of its own kind: only planes, extruded circles and revolved lines and circles under rigid transforms do.")]
+    #[error("the surface has no offset of its own kind: supported analytic surfaces require planes, spheres, extruded lines/circles or revolved lines/circles under similarity transforms.")]
     NoTypedOffset,
 }
 

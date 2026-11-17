@@ -139,12 +139,20 @@ TRUCK_WASM_PKG=/tmp/truck-wasm-pkg/truck_js.js node --test truck-js/tests/diagno
 ```
 
 `local::try_thicken_between(shell, lower, upper)` takes finite signed distances with
-`lower < upper`. All faces must share a planar, cylindrical or spherical support and
-normal orientation. General splines and joins between different supports return
-`TRUCK_UNSUPPORTED_GEOMETRY`. A collapsed cylindrical or spherical radius returns
-`TRUCK_NO_OFFSET` at `offset_surface`, with the input face index and cause
-`TRUCK_MODELING_OFFSET_RADIUS_NOT_POSITIVE`. This is an analytic fold test for those
-supports, not a general curvature bound for splines.
+`lower < upper`. All faces must share a planar, cylindrical, conical, spherical or
+ring-toroidal support and normal orientation. Cone and torus boundaries must be exact
+isoparametric lines or round circles. General splines, other curved trim curves and joins
+between different supports return `TRUCK_UNSUPPORTED_GEOMETRY`. A collapsed radius,
+a conical generator crossing its axis, a cone patch touching its apex, or a torus reaching
+its axis (horn/spindle) returns `TRUCK_NO_OFFSET` at `offset_surface`, with the input face
+index and cause `TRUCK_MODELING_OFFSET_RADIUS_NOT_POSITIVE`. Torus rejection is conservative
+on the whole support, including when a trimmed outer patch avoids the axis. These are
+analytic fold tests, not a general curvature bound for splines.
+
+Shelling retains exact sphere/sphere and isoparametric torus/torus seams and tangent
+sphere/cylinder equators. Other concave curved joins still return `TRUCK_CONCAVE_EDGE`;
+topology-changing trim reconstruction is unsupported. An inside fillet whose radius
+collapses is rejected with the same `TRUCK_NO_OFFSET` cause instead of being dropped.
 
 ## Scope and interpretation
 

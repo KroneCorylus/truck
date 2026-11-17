@@ -807,24 +807,23 @@ impl Surface {
     /// Exact rational ruled cylinder patches become native extruded circular arcs.
     /// A negative `distance` moves the surface against its normal.
     /// # Failures
-    /// - [`Error::OffsetRadiusNotPositive`] when a radius would vanish or turn over
+    /// - [`Error::OffsetRadiusNotPositive`] when a radius would vanish or turn over,
+    ///   a conical generator crosses its axis, or a torus reaches its axis (horn/spindle)
     /// - [`Error::NoTypedOffset`] for a spline surface other than an exact rational ruled
     ///   cylinder, an extruded or revolved curve that is
     ///   not a line or round circle in the right position, or a revolved surface under a
-    ///   transform that is not a rigid motion
+    ///   transform that is not a similarity
     pub fn offset(&self, distance: f64) -> Result<Surface> {
         let no_typed_offset = errors::Error::NoTypedOffset;
         let not_positive = errors::Error::OffsetRadiusNotPositive;
         // the transform of a conic with its radius scaled
         let scaled = |conic: &Processor<TrimmedCurve<UnitCircle<Point3>>, Matrix4>, k: f64| {
-            let mut transform = *conic.transform();
-            transform[0] *= k;
-            transform[1] *= k;
-            let mut scaled = Processor::with_transform(*conic.entity(), transform);
-            if !conic.orientation() {
-                scaled.invert();
-            }
-            scaled
+            let center = conic.transform().w.to_point();
+            conic.transformed(
+                Matrix4::from_translation(center.to_vec())
+                    * Matrix4::from_scale(k)
+                    * Matrix4::from_translation(-center.to_vec()),
+            )
         };
         match self {
             Surface::Plane(plane) => {
@@ -902,6 +901,13 @@ impl Surface {
                 Ok(cylinder)
             }
             Surface::Extruded(extruded) => {
+                if matches!(extruded.entity_curve(), Curve::Line(_)) {
+                    let normal = self.normal(0.5, 0.5);
+                    if !normal.is_finite() {
+                        return Err(no_typed_offset);
+                    }
+                    return Ok(self.transformed(Matrix4::from_translation(normal * distance)));
+                }
                 let (Curve::Conic(conic), Some((Elementary::Cylinder { .. }, _))) =
                     (extruded.entity_curve(), self.elementary())
                 else {
@@ -921,20 +927,19 @@ impl Surface {
             }
             Surface::RevolutedCurve(processor) => {
                 let transform = *processor.transform();
-                let distance = if processor.orientation() {
-                    distance
-                } else {
-                    -distance
-                };
                 let columns = [0, 1, 2].map(|i| transform[i].truncate());
-                let rigid = columns.iter().all(|c| c.magnitude().near(&1.0))
-                    && columns[0].dot(columns[1]).so_small()
-                    && columns[1].dot(columns[2]).so_small()
-                    && columns[2].dot(columns[0]).so_small()
-                    && columns[0].cross(columns[1]).dot(columns[2]) > 0.0;
-                if !rigid {
+                let scale = columns[0].magnitude();
+                let similarity = scale.is_finite()
+                    && scale > 0.
+                    && columns.iter().all(|c| c.magnitude().near(&scale))
+                    && [(0, 1), (1, 2), (2, 0)]
+                        .iter()
+                        .all(|&(i, j)| (columns[i].dot(columns[j]) / (scale * scale)).so_small());
+                if !similarity {
                     return Err(no_typed_offset);
                 }
+                let sign = if processor.orientation() { 1. } else { -1. };
+                let distance = distance * sign * transform.determinant().signum() / scale;
                 let revolved = processor.entity();
                 let (origin, axis) = (revolved.origin(), revolved.axis());
                 let (u0, u1) = revolved.entity_curve().range_tuple();
@@ -965,7 +970,13 @@ impl Surface {
                             .dot(conic.subs(u0) - center)
                             .signum();
                         let new_radius = radius + sign * distance;
-                        if new_radius <= TOLERANCE {
+                        if new_radius <= TOLERANCE
+                            || matches!(
+                                revolved_elementary(revolved),
+                                Some(Elementary::Torus { major, .. })
+                                    if new_radius >= major - TOLERANCE
+                            )
+                        {
                             return Err(not_positive);
                         }
                         Curve::Conic(scaled(conic, new_radius / radius))

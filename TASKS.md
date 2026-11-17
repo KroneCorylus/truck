@@ -184,12 +184,14 @@ accuracy, STEP, modeling or performance failure.
 
 ## Other kernel work
 
-- **Offsets for shell and thicken.** `local::try_thicken_between` thickens connected patches
-  on one planar, cylindrical or spherical support (including rational cylinders) and rejects
-  radius collapse. Still missing: general NURBS offsets with a certified error bound and
-  curvature-fold detection; cone and torus thickening; joins between different curved
-  supports; general concave shelling of curved solids (acceptance: a filleted box shelled
-  from its top, a cylinder with a hemispherical cap). Blocks the rest of app C6.
+- **Offsets for shell and thicken.** Thicken covers one planar, cylindrical, spherical,
+  conical or ring-torus support; Shell handles plane-plane joins, spherical/toroidal seams and
+  tangent sphere-cylinder equators (filleted box, capped cylinder, cone frustum). Still
+  missing: general NURBS offsets with a certified error bound and curvature-fold detection;
+  general concave curved joins and fillet offsets against arbitrary neighbours (needs the
+  boolean's face division for the inner shell); non-isoparametric cone/torus trims; dropping
+  a fillet that collapses under the shell thickness, as Onshape does (today it returns
+  `NoOffset` / `OffsetRadiusNotPositive`). Blocks curved Fill/Boundary in app C6.
 - **Shell partition limits.** `try_split_shell`, `try_split_shell_by_plane` and
   `try_trim_shell` do not handle coincident split regions, and every target component must
   be reached by the cutter (uncut disconnected components and cavity boundaries are not

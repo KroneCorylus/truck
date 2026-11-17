@@ -2,7 +2,7 @@
 
 use super::{locate_failure, Failure};
 use super::{replace::Incidence, LocalOpError};
-use rustc_hash::FxHashSet as HashSet;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::result::Result;
 use truck_base::diagnostics::{Code, Diagnostic};
 use truck_geometry::prelude::*;
@@ -26,8 +26,10 @@ pub struct ShellResult {
 /// removed the cavity is a second, inner shell of the result. The input is not modified.
 ///
 /// This operation takes positive thickness. Concave joins involving a plane are rebuilt by
-/// intersecting their offsets; joins between curved faces still need a transition. Faces must be planes,
-/// cylinders or cones as `replace_surfaces` accepts, meeting three at every vertex. Faces that
+/// intersecting their offsets. Spherical seams, toroidal isoparametric seams and tangent
+/// equators between a sphere and an equal-radius coaxial cylinder retain exact contacts.
+/// Other joins between curved faces still need a transition. The transverse replacement path
+/// accepts planes, cylinders and cones meeting three at each vertex. Faces that
 /// were not neighbours and come to interfere are not checked; a wall thinner than the solid's
 /// features is the caller's to avoid.
 /// Openings can separate the result into multiple closed boundaries. Use
@@ -182,7 +184,9 @@ fn shell_direction(
             Ok((face.id(), surface))
         })
         .collect::<Result<Vec<_>, Failure>>()?;
-    let cavity = super::replace::replace_surfaces_impl(solid, &replacements)?;
+    let distance = if outward { thickness } else { -thickness };
+    let contacts = shell_contacts(&faces, &faces_of_edge, &opened, distance);
+    let cavity = super::replace::replace_surfaces_with_curves(solid, &replacements, &contacts)?;
     let cavity_faces: Vec<&Face> = cavity.face_iter().collect();
     for (source, offset) in faces.iter().zip(&cavity_faces) {
         if let Surface::Plane(plane) = offset.oriented_surface() {
@@ -273,9 +277,98 @@ fn shell_direction(
     })
 }
 
+// Tangent analytic contacts survive a normal offset. Preserve their exact curve rather
+// than asking the transverse intersection solver to recover a zero-angle intersection.
+fn shell_contacts(
+    faces: &[Face],
+    across: &HashMap<EdgeID, Vec<usize>>,
+    opened: &HashSet<usize>,
+    distance: f64,
+) -> HashMap<EdgeID, Curve> {
+    let mut curves = HashMap::default();
+    for (i, face) in faces.iter().enumerate() {
+        if opened.contains(&i)
+            || !matches!(
+                face.surface().elementary(),
+                Some((Elementary::Sphere { .. } | Elementary::Torus { .. }, _))
+            )
+        {
+            continue;
+        }
+        for edge in face.edge_iter() {
+            let [a, b] = across[&edge.id()][..] else {
+                continue;
+            };
+            let j = if a == i { b } else { a };
+            if opened.contains(&j) || curves.contains_key(&edge.id()) {
+                continue;
+            }
+            let (Some((support, out)), Some((other, other_out))) = (
+                face.oriented_surface().elementary(),
+                faces[j].oriented_surface().elementary(),
+            ) else {
+                continue;
+            };
+            if out != other_out {
+                continue;
+            }
+            let d = if out { distance } else { -distance };
+            let curve = edge.curve();
+            let mapped = match (support, other) {
+                (
+                    Elementary::Sphere { center, radius },
+                    Elementary::Sphere {
+                        center: p,
+                        radius: r,
+                    },
+                ) if center.near(&p) && radius.near(&r) => Some(curve.transformed(
+                    Matrix4::from_translation(center.to_vec())
+                        * Matrix4::from_scale((radius + d) / radius)
+                        * Matrix4::from_translation(-center.to_vec()),
+                )),
+                (
+                    Elementary::Sphere { center, radius },
+                    Elementary::Cylinder {
+                        origin,
+                        axis,
+                        radius: r,
+                    },
+                ) if radius.near(&r)
+                    && super::intersect::radial(center, origin, axis).so_small() =>
+                {
+                    let Curve::Conic(ref conic) = curve else {
+                        continue;
+                    };
+                    let transform = conic.transform();
+                    if !transform.w.to_point().near(&center)
+                        || !transform.x.truncate().dot(axis).so_small()
+                        || !transform.y.truncate().dot(axis).so_small()
+                    {
+                        continue;
+                    }
+                    Some(curve.transformed(
+                        Matrix4::from_translation(center.to_vec())
+                            * Matrix4::from_scale((radius + d) / radius)
+                            * Matrix4::from_translation(-center.to_vec()),
+                    ))
+                }
+                (Elementary::Torus { .. }, _) if same_curved_support(support, other) => {
+                    curved_curve(support, d, &curve)
+                }
+                _ => None,
+            };
+            if let Some(curve) = mapped {
+                curves.insert(edge.id(), curve);
+            }
+        }
+    }
+    curves
+}
+
 /// Thickens a connected open `shell` by positive `thickness` along its oriented normals.
 /// Equivalent to [`try_thicken_between`] with distances `0` and `thickness`.
-/// Faces must share one planar, cylindrical or spherical support and normal orientation.
+/// Faces must share one planar, cylindrical, conical, spherical or toroidal support and normal orientation.
+/// Cone and torus boundaries must be isoparametric lines or round circles.
 /// Rational cylinder patches recognized by [`Surface::elementary`] are supported exactly.
 /// Side walls are exact extrusions or rational ruled surfaces along every free boundary.
 /// Bent joins, general splines and non-rational boundary curves on curved supports are
@@ -384,6 +477,185 @@ fn normal_map(face: &Face, distance: f64) -> Result<Matrix4, Failure> {
     })
 }
 
+fn curved_point(support: Elementary, distance: f64, point: Point3) -> Point3 {
+    let radial = |origin: Point3, axis: Vector3| {
+        let v = point - origin;
+        v - axis * v.dot(axis)
+    };
+    let normal = match support {
+        Elementary::Cone {
+            apex,
+            axis,
+            half_angle,
+        } => radial(apex, axis).normalize() * half_angle.0.cos() - axis * half_angle.0.sin(),
+        Elementary::Torus {
+            center,
+            axis,
+            major,
+            minor,
+        } => (point - (center + radial(center, axis).normalize() * major)) / minor,
+        _ => unreachable!(),
+    };
+    point + normal * distance
+}
+
+// Only isoparametric lines and circles have an exact affine normal map on these supports.
+fn curved_curve(support: Elementary, distance: f64, curve: &Curve) -> Option<Curve> {
+    if let (Elementary::Cone { apex, axis, .. }, Curve::Line(Line(p, q))) = (support, curve) {
+        let radial = |p: Point3| {
+            let v = p - apex;
+            v - axis * v.dot(axis)
+        };
+        let (a, b) = (radial(*p), radial(*q));
+        if a.cross(b).so_small() && a.dot(b) > 0. {
+            return Some(
+                Line(
+                    curved_point(support, distance, *p),
+                    curved_point(support, distance, *q),
+                )
+                .into(),
+            );
+        }
+        return None;
+    }
+    let Curve::Conic(conic) = curve else {
+        return None;
+    };
+    let matrix = *conic.transform();
+    let (x, y) = (matrix.x.truncate(), matrix.y.truncate());
+    let radius = x.magnitude();
+    if !radius.near(&y.magnitude()) || !(x.dot(y) / (radius * radius)).so_small() {
+        return None;
+    }
+    let normal = x.cross(y).normalize();
+    let center = matrix.w.to_point();
+    let (scale, moved_center) = match support {
+        Elementary::Cone {
+            apex,
+            axis,
+            half_angle,
+        } => {
+            let v = center - apex;
+            if !normal.cross(axis).so_small() || !(v - axis * v.dot(axis)).so_small() {
+                return None;
+            }
+            (
+                (radius + distance * half_angle.0.cos()) / radius,
+                center - axis * (distance * half_angle.0.sin()),
+            )
+        }
+        Elementary::Torus {
+            center: origin,
+            axis,
+            major,
+            minor,
+        } => {
+            let v = center - origin;
+            let k = (minor + distance) / minor;
+            if normal.cross(axis).so_small() && (v - axis * v.dot(axis)).so_small() {
+                (
+                    (major + (radius - major) * k) / radius,
+                    origin + axis * (v.dot(axis) * k),
+                )
+            } else if normal.dot(axis).so_small()
+                && v.dot(axis).so_small()
+                && v.magnitude().near(&major)
+                && v.dot(normal).so_small()
+                && radius.near(&minor)
+            {
+                (k, center)
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    Some(curve.transformed(
+        Matrix4::from_translation(moved_center.to_vec())
+            * Matrix4::from_scale(scale)
+            * Matrix4::from_translation(-center.to_vec()),
+    ))
+}
+
+fn same_curved_support(a: Elementary, b: Elementary) -> bool {
+    match (a, b) {
+        (
+            Elementary::Cone {
+                apex: p,
+                axis: a,
+                half_angle: h,
+            },
+            Elementary::Cone {
+                apex: q,
+                axis: b,
+                half_angle: k,
+            },
+        ) => p.near(&q) && a.near(&b) && h.0.near(&k.0),
+        (
+            Elementary::Torus {
+                center: p,
+                axis: a,
+                major: r,
+                minor: s,
+            },
+            Elementary::Torus {
+                center: q,
+                axis: b,
+                major: t,
+                minor: u,
+            },
+        ) => p.near(&q) && a.cross(b).so_small() && r.near(&t) && s.near(&u),
+        _ => false,
+    }
+}
+
+fn curved_offset_shell(shell: &Shell, distance: f64) -> Result<Shell, Failure> {
+    let first = &shell[0];
+    let (support, outward) = first.oriented_surface().elementary().unwrap();
+    let d = if outward { distance } else { -distance };
+    for face in shell {
+        let surface = face.oriented_surface();
+        if !surface
+            .elementary()
+            .is_some_and(|(s, o)| same_curved_support(support, s) && o == outward)
+        {
+            return Err(LocalOpError::Unsupported { face: face.id() }.into());
+        }
+        if let Elementary::Cone { apex, axis, .. } = support {
+            if face
+                .vertex_iter()
+                .any(|v| super::intersect::radial(v.point(), apex, axis).magnitude() <= TOLERANCE)
+            {
+                return Err(Failure::new(
+                    LocalOpError::NoOffset { face: face.id() },
+                    Code::NoOffset,
+                    "offset_surface",
+                )
+                .source(errors::Error::OffsetRadiusNotPositive));
+            }
+        }
+        surface.offset(distance).map_err(|e| {
+            Failure::new(
+                LocalOpError::NoOffset { face: face.id() },
+                Code::NoOffset,
+                "offset_surface",
+            )
+            .source(e)
+        })?;
+    }
+    shell
+        .try_mapped(
+            |p| Some(curved_point(support, d, *p)),
+            |c| curved_curve(support, d, c),
+            |s| {
+                let (_, o) = s.elementary()?;
+                s.offset(if o == outward { distance } else { -distance })
+                    .ok()
+            },
+        )
+        .ok_or_else(|| LocalOpError::Unsupported { face: first.id() }.into())
+}
+
 fn thicken_between_impl(shell: &Shell, lower: f64, upper: f64) -> Result<Solid, Failure> {
     let Some(first) = shell.iter().next() else {
         return Err(LocalOpError::NotInward.into());
@@ -397,19 +669,35 @@ fn thicken_between_impl(shell: &Shell, lower: f64, upper: f64) -> Result<Solid, 
             "validate_input",
         ));
     }
-    let (low, high) = (normal_map(first, lower)?, normal_map(first, upper)?);
-    for face in shell.iter().skip(1) {
-        if !normal_map(face, lower)?.near(&low) || !normal_map(face, upper)?.near(&high) {
-            return Err(LocalOpError::Unsupported { face: face.id() }.into());
+    let curved = matches!(
+        first.surface().elementary(),
+        Some((Elementary::Cone { .. } | Elementary::Torus { .. }, _))
+    );
+    let mut planar_shift = Vector3::zero();
+    let (bottom, top) = if curved {
+        (
+            curved_offset_shell(shell, lower)?,
+            curved_offset_shell(shell, upper)?,
+        )
+    } else {
+        let (low, high) = (normal_map(first, lower)?, normal_map(first, upper)?);
+        for face in shell.iter().skip(1) {
+            if !normal_map(face, lower)?.near(&low) || !normal_map(face, upper)?.near(&high) {
+                return Err(LocalOpError::Unsupported { face: face.id() }.into());
+            }
         }
-    }
+        planar_shift = high.w.truncate() - low.w.truncate();
+        (
+            builder::transformed(shell, low),
+            builder::transformed(shell, high),
+        )
+    };
     let unsupported = LocalOpError::Unsupported { face: first.id() };
-    let bottom = builder::transformed(shell, low);
     if matches!(
         first.surface().elementary(),
         Some((Elementary::Plane(_), _))
     ) {
-        let shift = high.w.truncate() - low.w.truncate();
+        let shift = planar_shift;
         let solids: Vec<Result<Solid, truck_topology::errors::Error>> =
             builder::tsweep(&bottom, shift);
         return match <[_; 1]>::try_from(solids) {
@@ -423,7 +711,6 @@ fn thicken_between_impl(shell: &Shell, lower: f64, upper: f64) -> Result<Solid, 
             _ => Err(unsupported.into()),
         };
     }
-    let top = builder::transformed(shell, high);
     let mut result: Shell = bottom.iter().map(Face::inverse).collect();
     let bottom_loops = bottom.extract_boundaries();
     let top_loops = top.extract_boundaries();
