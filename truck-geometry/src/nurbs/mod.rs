@@ -1,4 +1,5 @@
 use crate::{prelude::*, *};
+use std::sync::{Arc, OnceLock};
 use truck_base::cgmath64::control_point::ControlPoint;
 
 /// knot vector
@@ -169,8 +170,44 @@ pub struct BSplineSurface<P> {
 pub struct NurbsCurve<V>(BSplineCurve<V>);
 
 /// NURBS surface
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize, SelfSameGeometry)]
-pub struct NurbsSurface<V>(BSplineSurface<V>);
+#[derive(Clone, Debug, Serialize, Deserialize, SelfSameGeometry)]
+#[serde(
+    transparent,
+    bound(deserialize = "BSplineSurface<V>: Deserialize<'de>")
+)]
+pub struct NurbsSurface<V>(
+    BSplineSurface<V>,
+    // Shared by immutable clones; every mutable surface entry point clears its copy.
+    #[serde(skip)] OnceLock<Arc<Option<RuledSearch<V>>>>,
+);
+
+impl<V: PartialEq> PartialEq for NurbsSurface<V> {
+    fn eq(&self, other: &Self) -> bool { self.0 == other.0 }
+}
+
+#[derive(Debug)]
+struct RuledSearch<V> {
+    axis: algo::surface::LinearAxis,
+    samples: Vec<[V; 2]>,
+}
+
+impl<V: Copy> RuledSearch<V> {
+    fn search<Q>(
+        &self,
+        point: Q,
+        range: ((f64, f64), (f64, f64)),
+        project: impl Fn(V) -> Q,
+    ) -> Option<(f64, f64)>
+    where
+        Q: EuclideanSpace<Scalar = f64> + MetricSpace<Metric = f64>,
+        Q::Diff: InnerSpace<Scalar = f64>,
+    {
+        let mut samples = self.samples.iter();
+        algo::surface::presearch_rulings(point, range, self.samples.len() - 1, self.axis, |_| {
+            samples.next().unwrap().map(&project)
+        })
+    }
+}
 
 mod bspcurve;
 mod bspsurface;
@@ -266,6 +303,15 @@ where
     Q::Diff: InnerSpace<Scalar = f64>,
     V: VectorSpace<Scalar = f64>,
 {
+    prepare_ruled(surface, range, axis, to_vec)?.search(point, range, project)
+}
+
+fn prepare_ruled<P: Copy, V: VectorSpace<Scalar = f64>>(
+    surface: &BSplineSurface<P>,
+    range: ((f64, f64), (f64, f64)),
+    axis: algo::surface::LinearAxis,
+    to_vec: impl Fn(P) -> V,
+) -> Option<RuledSearch<V>> {
     use algo::surface::LinearAxis;
     let points = &surface.control_points;
     let (knots, linear_knots, linear_range) = match axis {
@@ -301,19 +347,19 @@ where
         .windows(2)
         .filter(|w| w[0] < w[1] && w[1] > nonlinear_range.0 && w[0] < nonlinear_range.1)
         .count();
-    algo::surface::presearch_rulings(
-        point,
-        range,
-        PRESEARCH_DIVISION.max((spans + 1) * degree),
-        axis,
-        |t| {
+    let division = PRESEARCH_DIVISION.max((spans + 1) * degree);
+    let samples = (0..=division)
+        .map(|i| {
+            let t = i as f64 / division as f64;
+            let t = nonlinear_range.0 * (1.0 - t) + nonlinear_range.1 * t;
             let basis = knots.bspline_basis_functions(degree, 0, t);
             let mut sum = [V::zero(); 2];
             for (pair, b) in coefficients[basis.base..].iter().zip(basis.as_slice()) {
                 sum[0] = sum[0] + pair[0] * *b;
                 sum[1] = sum[1] + pair[1] * *b;
             }
-            sum.map(&project)
-        },
-    )
+            sum
+        })
+        .collect();
+    Some(RuledSearch { axis, samples })
 }

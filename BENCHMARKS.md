@@ -344,3 +344,10 @@ checks closed geometry and an analytic bore-and-groove volume outside the timer;
 the timer includes subtraction and source-surface searches for faces whose identities
 were not retained, reproducing the application naming workload. It uses four bores
 of radius 3.4, groove depth 0.6 and pitch 1.25, with cutters extending beyond both caps.
+
+`rebuild::thread_surface_search` performs 32 unhinted point inversions on one native
+thread flank, including an exact on-surface residual check. The surface's lazy seed
+cache is warmed by preflight, as in repeated Boolean and source-matching searches.
+`rebuild::thread_surface_derivatives` evaluates 32 second-order derivative batches
+on the same kind of flank; preflight requires exact equality with independent partial
+calculations. Both use five samples and one batch per sample.

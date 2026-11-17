@@ -133,3 +133,69 @@ fn threaded_plate_face_matching(bencher: Bencher) {
     );
     bencher.bench(run);
 }
+
+#[divan::bench(sample_count = 5, sample_size = 1)]
+fn thread_surface_search(bencher: Bencher) {
+    let tool = thread_groove(ThreadGroove {
+        origin: Point3::origin(),
+        axis: Vector3::unit_z(),
+        radius: 4.,
+        depth: 0.4,
+        pitch: 1.25,
+        length: 5.,
+        internal: false,
+        left_handed: false,
+    })
+    .unwrap();
+    let surface = tool
+        .face_iter()
+        .map(|face| face.surface())
+        .find(|surface| matches!(surface, Surface::NurbsSurface(_)))
+        .unwrap();
+    let points: Vec<_> = (0..32).map(|i| surface.subs(i as f64 / 31., 0.4)).collect();
+    let run = || {
+        for &point in &points {
+            let (u, v) = black_box(&surface)
+                .search_parameter(black_box(point), None, 100)
+                .unwrap();
+            assert_near!(surface.subs(u, v), point);
+            black_box((u, v));
+        }
+    };
+    run();
+    bencher.bench(run);
+}
+
+#[divan::bench(sample_count = 5, sample_size = 1)]
+fn thread_surface_derivatives(bencher: Bencher) {
+    let tool = thread_groove(ThreadGroove {
+        origin: Point3::origin(),
+        axis: Vector3::unit_z(),
+        radius: 4.,
+        depth: 0.4,
+        pitch: 1.25,
+        length: 5.,
+        internal: false,
+        left_handed: false,
+    })
+    .unwrap();
+    let surface = tool
+        .face_iter()
+        .map(|face| face.surface())
+        .find(|surface| matches!(surface, Surface::NurbsSurface(_)))
+        .unwrap();
+    for i in 0..32 {
+        let u = i as f64 / 31.;
+        let derivatives = surface.ders(2, u, 0.4);
+        for m in 0..=2 {
+            for n in 0..=2 - m {
+                assert_eq!(derivatives[m][n], surface.der_mn(m, n, u, 0.4));
+            }
+        }
+    }
+    bencher.bench(|| {
+        for i in 0..32 {
+            black_box(surface.ders(2, black_box(i as f64 / 31.), black_box(0.4)));
+        }
+    });
+}

@@ -6,6 +6,16 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Cache the unchanged ruled-NURBS presearch grid across immutable surface clones and
+  discard it before mutation. Batch first/second rational surface derivatives without
+  repeating homogeneous partials. Reject noncoincident face pairs before projecting
+  onto their own support. Search seeds, Newton solves, topology and serialized geometry
+  are unchanged.
+- Breaking: `NurbsSurface<V>` now requires `V: Send + Sync` for both its `Send` and
+  `Sync` auto traits, instead of the respective single bound, because clones share
+  lazy search data. Use thread-safe control points. The app's `Vector4<f64>` surfaces
+  already meet both bounds and need no call-site changes.
+
 - Stitch coincident curved Boolean faces using exact boundary curves and a continuous
   periodic support chart, independent of seam placement and boundary tessellation.
   Respect opposite face normals when ordering cuts. Coaxial same-radius bores can

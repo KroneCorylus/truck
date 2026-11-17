@@ -69,10 +69,13 @@ where
     S: ParametricSurface3D + SearchNearestParameter<D2, Point = Point3>,
 {
     let sense = |p: Point3, own: &S, other: &S| -> Option<bool> {
-        let (u0, v0) = parameter(own, p, None)?;
         let (u1, v1) = parameter(other, p, None)?;
+        if !other.subs(u1, v1).near(&p) {
+            return None;
+        }
+        let (u0, v0) = parameter(own, p, None)?;
         let (n0, n1) = (own.normal(u0, v0), other.normal(u1, v1));
-        (other.subs(u1, v1).near(&p) && n0.cross(n1).so_small()).then(|| n0.dot(n1) > 0.0)
+        n0.cross(n1).so_small().then(|| n0.dot(n1) > 0.0)
     };
     let mut senses = polygon0
         .positions()
@@ -630,5 +633,68 @@ fn mark_overlap<C>(
     for w in wires {
         a.poly[a.index][w].status = overlap;
         a.geom[a.index][w].status = overlap;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    #[derive(Clone, Debug)]
+    struct CountedPlane {
+        plane: Plane,
+        nearest: Arc<AtomicUsize>,
+    }
+
+    impl ParametricSurface for CountedPlane {
+        type Point = Point3;
+        type Vector = Vector3;
+        fn subs(&self, u: f64, v: f64) -> Point3 { self.plane.subs(u, v) }
+        fn uder(&self, u: f64, v: f64) -> Vector3 { self.plane.uder(u, v) }
+        fn vder(&self, u: f64, v: f64) -> Vector3 { self.plane.vder(u, v) }
+        fn uuder(&self, u: f64, v: f64) -> Vector3 { self.plane.uuder(u, v) }
+        fn uvder(&self, u: f64, v: f64) -> Vector3 { self.plane.uvder(u, v) }
+        fn vvder(&self, u: f64, v: f64) -> Vector3 { self.plane.vvder(u, v) }
+        fn der_mn(&self, m: usize, n: usize, u: f64, v: f64) -> Vector3 {
+            self.plane.der_mn(m, n, u, v)
+        }
+    }
+    impl ParametricSurface3D for CountedPlane {}
+    impl SearchNearestParameter<D2> for CountedPlane {
+        type Point = Point3;
+        fn search_nearest_parameter<H: Into<SPHint2D>>(
+            &self,
+            point: Point3,
+            hint: H,
+            trials: usize,
+        ) -> Option<(f64, f64)> {
+            self.nearest.fetch_add(1, Ordering::Relaxed);
+            self.plane.search_nearest_parameter(point, hint, trials)
+        }
+    }
+
+    #[test]
+    fn noncoincident_pairs_skip_own_surface_projection() {
+        let own = CountedPlane {
+            plane: Plane::xy(),
+            nearest: Arc::default(),
+        };
+        let other = CountedPlane {
+            plane: Plane::xy().transformed(Matrix4::from_translation(Vector3::unit_z())),
+            nearest: Arc::default(),
+        };
+        let mesh = PolygonMesh::new(
+            StandardAttributes {
+                positions: vec![Point3::new(0.2, 0.3, 0.)],
+                ..Default::default()
+            },
+            Faces::default(),
+        );
+        assert_eq!(coincidence(&own, &mesh, &other, &mesh), None);
+        assert_eq!(own.nearest.load(Ordering::Relaxed), 0);
+        assert_eq!(other.nearest.load(Ordering::Relaxed), 1);
     }
 }

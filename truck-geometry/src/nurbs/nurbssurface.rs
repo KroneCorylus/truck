@@ -4,14 +4,19 @@ use algo::surface::{SsnpVector, SspVector};
 impl<V> NurbsSurface<V> {
     /// constructor
     #[inline(always)]
-    pub const fn new(bspsurface: BSplineSurface<V>) -> Self { NurbsSurface(bspsurface) }
+    pub const fn new(bspsurface: BSplineSurface<V>) -> Self {
+        NurbsSurface(bspsurface, OnceLock::new())
+    }
 
     /// Returns the nurbs surface before rationalized
     #[inline(always)]
     pub const fn non_rationalized(&self) -> &BSplineSurface<V> { &self.0 }
     /// Returns the nurbs surface before rationalized
     #[inline(always)]
-    pub fn non_rationalized_mut(&mut self) -> &mut BSplineSurface<V> { &mut self.0 }
+    pub fn non_rationalized_mut(&mut self) -> &mut BSplineSurface<V> {
+        self.1.take();
+        &mut self.0
+    }
 
     /// Returns the nurbs surface before rationalized
     #[inline(always)]
@@ -48,6 +53,7 @@ impl<V> NurbsSurface<V> {
     /// Apply the given transformation to all control points.
     #[inline(always)]
     pub fn transform_control_points<F: FnMut(&mut V)>(&mut self, f: F) {
+        self.1.take();
         self.0.transform_control_points(f)
     }
 
@@ -102,12 +108,14 @@ impl<V> NurbsSurface<V> {
     /// Returns the mutable reference of the control point corresponding to index `(idx0, idx1)`.
     #[inline(always)]
     pub fn control_point_mut(&mut self, idx0: usize, idx1: usize) -> &mut V {
+        self.1.take();
         &mut self.0.control_points[idx0][idx1]
     }
 
     /// Returns the iterator on all control points
     #[inline(always)]
     pub fn control_points_mut(&mut self) -> impl Iterator<Item = &mut V> {
+        self.1.take();
         self.0.control_points.iter_mut().flatten()
     }
     /// Returns the degrees of B-spline surface
@@ -166,6 +174,7 @@ impl<V> NurbsSurface<V> {
     /// Swaps two parameters.
     pub fn swap_axes(&mut self) -> &mut Self
     where V: Clone {
+        self.1.take();
         self.0.swap_axes();
         self
     }
@@ -216,7 +225,7 @@ impl<V: Homogeneous<Scalar = f64>> NurbsSurface<V> {
                     .collect::<Vec<_>>())
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(Self(BSplineSurface::new_unchecked(
+        Ok(Self::new(BSplineSurface::new_unchecked(
             knot_vecs,
             control_points,
         )))
@@ -321,12 +330,14 @@ impl<V: Homogeneous<Scalar = f64> + ControlPoint<f64, Diff = V> + Tolerance> Nur
     /// Adds a knot `x` of the first parameter `u`, and do not change `self` as a surface.
     #[inline(always)]
     pub fn add_uknot(&mut self, x: f64) -> &mut Self {
+        self.1.take();
         self.0.add_uknot(x);
         self
     }
     /// Adds a knot `x` of the first parameter `u`, and do not change `self` as a surface.
     #[inline(always)]
     pub fn add_vknot(&mut self, x: f64) -> &mut Self {
+        self.1.take();
         self.0.add_vknot(x);
         self
     }
@@ -334,6 +345,7 @@ impl<V: Homogeneous<Scalar = f64> + ControlPoint<f64, Diff = V> + Tolerance> Nur
     /// If the knot cannot be removed, returns [`Error::CannotRemoveKnot`].
     #[inline(always)]
     pub fn try_remove_uknot(&mut self, idx: usize) -> Result<&mut Self> {
+        self.1.take();
         match self.0.try_remove_uknot(idx) {
             Ok(_) => Ok(self),
             Err(error) => Err(error),
@@ -343,6 +355,7 @@ impl<V: Homogeneous<Scalar = f64> + ControlPoint<f64, Diff = V> + Tolerance> Nur
     /// If cannot remove the knot, do not change `self` and return `self`.
     #[inline(always)]
     pub fn remove_uknot(&mut self, idx: usize) -> &mut Self {
+        self.1.take();
         self.0.remove_uknot(idx);
         self
     }
@@ -350,6 +363,7 @@ impl<V: Homogeneous<Scalar = f64> + ControlPoint<f64, Diff = V> + Tolerance> Nur
     /// If the knot cannot be removed, returns [`Error::CannotRemoveKnot`].
     #[inline(always)]
     pub fn try_remove_vknot(&mut self, idx: usize) -> Result<&mut Self> {
+        self.1.take();
         match self.0.try_remove_vknot(idx) {
             Ok(_) => Ok(self),
             Err(error) => Err(error),
@@ -359,51 +373,64 @@ impl<V: Homogeneous<Scalar = f64> + ControlPoint<f64, Diff = V> + Tolerance> Nur
     /// If cannot remove the knot, do not change `self` and return `self`.
     #[inline(always)]
     pub fn remove_vknot(&mut self, idx: usize) -> &mut Self {
+        self.1.take();
         self.0.remove_vknot(idx);
         self
     }
     /// Elevates the udegree.
     #[inline(always)]
     pub fn elevate_udegree(&mut self) -> &mut Self {
+        self.1.take();
         self.0.elevate_udegree();
         self
     }
     /// Elevates the vdegree.
     #[inline(always)]
     pub fn elevate_vdegree(&mut self) -> &mut Self {
+        self.1.take();
         self.0.elevate_vdegree();
         self
     }
     /// Aligns the udegree with the same degrees.
     #[inline(always)]
     pub fn syncro_uvdegrees(&mut self) -> &mut Self {
+        self.1.take();
         self.0.syncro_uvdegrees();
         self
     }
     /// Makes the uknot vector and the vknot vector the same knot vector.
     #[inline(always)]
     pub fn syncro_uvknots(&mut self) -> &mut Self {
+        self.1.take();
         self.0.syncro_uvknots();
         self
     }
 
     /// Cuts the surface into two surfaces at the parameter `u`
     #[inline(always)]
-    pub fn ucut(&mut self, u: f64) -> Self { Self::new(self.0.ucut(u)) }
+    pub fn ucut(&mut self, u: f64) -> Self {
+        self.1.take();
+        Self::new(self.0.ucut(u))
+    }
 
     /// Cuts the surface into two surfaces at the parameter `v`
     #[inline(always)]
-    pub fn vcut(&mut self, v: f64) -> Self { Self::new(self.0.vcut(v)) }
+    pub fn vcut(&mut self, v: f64) -> Self {
+        self.1.take();
+        Self::new(self.0.vcut(v))
+    }
 
     /// Normalizes the knot vectors
     #[inline(always)]
     pub fn knot_normalize(&mut self) -> &mut Self {
+        self.1.take();
         self.0.knot_normalize();
         self
     }
     /// Translates the knot vectors.
     #[inline(always)]
     pub fn knot_translate(&mut self, x: f64, y: f64) -> &mut Self {
+        self.1.take();
         self.0.knot_translate(x, y);
         self
     }
@@ -411,6 +438,7 @@ impl<V: Homogeneous<Scalar = f64> + ControlPoint<f64, Diff = V> + Tolerance> Nur
     /// Removes knots in order from the back
     #[inline(always)]
     pub fn optimize(&mut self) -> &mut Self {
+        self.1.take();
         self.0.optimize();
         self
     }
@@ -510,13 +538,26 @@ where
     <V::Point as EuclideanSpace>::Diff: InnerSpace<Scalar = f64>,
 {
     fn presearch(&self, point: V::Point, range: ((f64, f64), (f64, f64))) -> (f64, f64) {
-        match self.affine_axis() {
-            Some(axis) => presearch_ruled(&self.0, point, range, axis, |p| p, V::to_point)
-                .unwrap_or_else(|| {
-                    algo::surface::presearch(self, point, range, PRESEARCH_DIVISION)
-                }),
-            None => algo::surface::presearch(self, point, range, PRESEARCH_DIVISION),
-        }
+        let prepared;
+        let search = if range == self.range_tuple() {
+            self.1
+                .get_or_init(|| {
+                    Arc::new(
+                        self.affine_axis()
+                            .and_then(|axis| prepare_ruled(&self.0, range, axis, |p| p)),
+                    )
+                })
+                .as_ref()
+                .as_ref()
+        } else {
+            prepared = self
+                .affine_axis()
+                .and_then(|axis| prepare_ruled(&self.0, range, axis, |p| p));
+            prepared.as_ref()
+        };
+        search
+            .and_then(|search| search.search(point, range, V::to_point))
+            .unwrap_or_else(|| algo::surface::presearch(self, point, range, PRESEARCH_DIVISION))
     }
 }
 
@@ -580,7 +621,10 @@ where V::Point: Bounded<Scalar = f64>
 
 impl<V: Clone> Invertible for NurbsSurface<V> {
     #[inline(always)]
-    fn invert(&mut self) { self.swap_axes(); }
+    fn invert(&mut self) {
+        self.1.take();
+        self.swap_axes();
+    }
     #[inline(always)]
     fn inverse(&self) -> Self {
         let mut surface = self.clone();
@@ -607,6 +651,31 @@ impl<V: Homogeneous<Scalar = f64> + ControlPoint<f64, Diff = V>> ParametricSurfa
                 .collect::<Vec<Vec<_>>>();
             multi_rat_der(&ders)
         }
+    }
+    fn ders(&self, max_order: usize, u: f64, v: f64) -> SurfaceDers<Self::Vector> {
+        let mut result = SurfaceDers::new(max_order);
+        if max_order <= 2 {
+            // Newton needs the same homogeneous partials in several rational derivatives.
+            let mut raw = [[V::zero(); 3]; 3];
+            for (m, row) in raw.iter_mut().enumerate().take(max_order + 1) {
+                for (n, value) in row.iter_mut().enumerate().take(max_order - m + 1) {
+                    *value = self.0.der_mn(m, n, u, v);
+                }
+            }
+            for m in 0..=max_order {
+                for n in 0..=max_order - m {
+                    let rows = raw.each_ref().map(|row| &row[..=n]);
+                    result[m][n] = multi_rat_der(&rows[..=m]);
+                }
+            }
+        } else {
+            for m in 0..=max_order {
+                for n in 0..=max_order - m {
+                    result[m][n] = self.der_mn(m, n, u, v);
+                }
+            }
+        }
+        result
     }
     #[inline(always)]
     fn subs(&self, u: f64, v: f64) -> V::Point { self.0.subs(u, v).to_point() }
@@ -780,6 +849,7 @@ where M: Copy + std::ops::Mul<V, Output = V>
 {
     #[inline(always)]
     fn transform_by(&mut self, trans: M) {
+        self.1.take();
         self.0
             .control_points
             .iter_mut()
@@ -838,7 +908,7 @@ impl<V: Homogeneous<Scalar = f64>> From<BSplineSurface<V::Point>> for NurbsSurfa
             .into_iter()
             .map(|vec| vec.into_iter().map(|p| V::from_point(p)).collect())
             .collect();
-        Self(BSplineSurface {
+        Self::new(BSplineSurface {
             knot_vecs: bsp.knot_vecs,
             control_points,
         })
@@ -924,4 +994,141 @@ fn test_include3d() {
     assert!(surface.include(&curve));
     *curve.control_point_mut(1) += Vector4::new(0.0, 0.0, 0.00001, 0.0);
     assert!(!surface.include(&curve));
+}
+
+#[cfg(test)]
+mod ruled_search_cache_tests {
+    use super::*;
+
+    fn ribbon() -> NurbsSurface<Vector4> {
+        let w = 0.5_f64.sqrt();
+        let lower = BSplineCurve::new(
+            KnotVec::bezier_knot(2),
+            vec![
+                Vector4::new(1., 0., 0., 1.),
+                Vector4::new(w, w, 0.2 * w, w),
+                Vector4::new(0., 1., 0.4, 1.),
+            ],
+        );
+        let mut upper = lower.clone();
+        upper.control_points_mut().for_each(|p| p.z += 0.7 * p.w);
+        NurbsSurface::new(BSplineSurface::homotopy(lower, upper))
+    }
+
+    fn check(surface: &NurbsSurface<Vector4>) {
+        let range = surface.range_tuple();
+        let axis = surface.affine_axis().unwrap();
+        for u in [0., 0.13, 0.5, 0.97, 1.] {
+            for v in [0., 0.4, 1.] {
+                let point = surface.subs(u, v);
+                for query in [point, point + surface.normal(u, v) * 0.1] {
+                    let expected =
+                        presearch_ruled(&surface.0, query, range, axis, |p| p, Vector4::to_point)
+                            .unwrap();
+                    assert_eq!(surface.presearch(query, range), expected);
+                    assert_eq!(
+                        surface.search_parameter(query, None, 100),
+                        algo::surface::search_parameter(surface, query, expected, 100),
+                    );
+                    assert_eq!(
+                        surface.search_nearest_parameter(query, None, 100),
+                        algo::surface::search_nearest_parameter(surface, query, expected, 100),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ruled_samples_are_reused_and_shared_without_changing_searches() {
+        let surface = ribbon();
+        assert!(surface.1.get().is_none());
+        check(&surface);
+        let prepared = surface.1.get().unwrap().clone();
+        check(&surface);
+        let cloned = surface.clone();
+        assert!(Arc::ptr_eq(&prepared, cloned.1.get().unwrap()));
+        assert!(Arc::ptr_eq(&prepared, surface.1.get().unwrap()));
+        let fresh = NurbsSurface::new(surface.0.clone());
+        assert_eq!(surface, fresh);
+        let range = ((0.1, 0.8), (0.2, 0.9));
+        let point = surface.subs(0.3, 0.4);
+        assert_eq!(
+            surface.presearch(point, range),
+            presearch_ruled(
+                &surface.0,
+                point,
+                range,
+                surface.affine_axis().unwrap(),
+                |p| p,
+                Vector4::to_point
+            )
+            .unwrap()
+        );
+        assert!(Arc::ptr_eq(&prepared, surface.1.get().unwrap()));
+    }
+
+    #[test]
+    fn batched_rational_partials_are_identical_to_independent_evaluations() {
+        let ruled = ribbon();
+        let mut rational = ruled.clone();
+        *rational.control_point_mut(1, 1) *= 0.7;
+        for surface in [ruled, rational] {
+            for u in [-0.1, 0., 0.13, 0.5, 1., 1.1] {
+                for v in [-0.2, 0., 0.4, 1., 1.2] {
+                    for order in 0..=4 {
+                        let derivatives = surface.ders(order, u, v);
+                        for m in 0..=order {
+                            for n in 0..=order - m {
+                                assert_eq!(derivatives[m][n], surface.der_mn(m, n, u, v));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_mutable_entry_invalidates_ruled_samples() {
+        let surface = ribbon();
+        check(&surface);
+        macro_rules! mutation {
+            ($name:ident $(, $arg:expr)*) => {{
+                let mut changed = surface.clone();
+                let _ = changed.$name($($arg),*);
+                assert!(changed.1.get().is_none(), stringify!($name));
+                assert!(surface.1.get().is_some());
+                let fresh = SelfSurface::new(changed.0.clone());
+                let point = changed.subs(0.3, 0.4);
+                assert_eq!(changed.search_parameter(point, None, 100), fresh.search_parameter(point, None, 100));
+            }};
+        }
+        type SelfSurface = NurbsSurface<Vector4>;
+        mutation!(non_rationalized_mut);
+        mutation!(transform_control_points, |p| *p *= 2.);
+        mutation!(control_point_mut, 0, 0);
+        mutation!(control_points_mut);
+        mutation!(swap_axes);
+        mutation!(add_uknot, 0.3);
+        mutation!(add_vknot, 0.3);
+        mutation!(try_remove_uknot, 0);
+        mutation!(try_remove_vknot, 0);
+        mutation!(remove_uknot, 0);
+        mutation!(remove_vknot, 0);
+        mutation!(elevate_udegree);
+        mutation!(elevate_vdegree);
+        mutation!(syncro_uvdegrees);
+        mutation!(syncro_uvknots);
+        mutation!(ucut, 0.6);
+        mutation!(vcut, 0.6);
+        mutation!(knot_normalize);
+        mutation!(knot_translate, 0.1, 0.2);
+        mutation!(optimize);
+        mutation!(invert);
+        mutation!(
+            transform_by,
+            Matrix4::from_translation(Vector3::new(2., 3., 4.))
+        );
+    }
 }
