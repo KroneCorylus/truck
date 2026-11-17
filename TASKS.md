@@ -192,6 +192,11 @@ accuracy, STEP, modeling or performance failure.
   boolean's face division for the inner shell); non-isoparametric cone/torus trims; dropping
   a fillet that collapses under the shell thickness, as Onshape does (today it returns
   `NoOffset` / `OffsetRadiusNotPositive`). Blocks curved Fill/Boundary in app C6.
+- **Bore through an annular boss.** Removing a through-hole cylinder from a housing whose
+  annular boss is coaxial with it (coincident cylindrical faces) returns
+  `TRUCK_INVALID_OUTPUT_TOPOLOGY` (shell not oriented and closed) from `subtract_with_effect`.
+  App reproducer: `target/boss-bore-topology-20261117/minimal.json` (with `document.json`
+  and `error.txt`).
 - **Shell partition limits.** `try_split_shell`, `try_split_shell_by_plane` and
   `try_trim_shell` do not handle coincident split regions, and every target component must
   be reached by the cutter (uncut disconnected components and cavity boundaries are not
