@@ -268,6 +268,10 @@ where
         surface,
         ..
     } = &faces[face_index];
+    // A divisor joins two open wires along a periodic support direction.
+    if boundaries.len() < 2 || (surface.u_period().is_none() && surface.v_period().is_none()) {
+        return None;
+    }
     let param_boundaries = create_param_boundaries(boundaries, surface, poly_edges, sp)?;
     let (mut open, mut closed) = (Vec::new(), Vec::new());
     boundaries
@@ -1134,6 +1138,50 @@ fn nearest_correction(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn impossible_periodic_divisors_do_not_project_boundaries() {
+        let mut shell = Shell::<Point3, PCurve<Line<Point2>, Plane>, Plane> {
+            vertices: vec![],
+            edges: vec![],
+            faces: vec![Face {
+                surface: plane(),
+                orientation: true,
+                boundaries: vec![
+                    vec![EdgeIndex {
+                        index: 0,
+                        orientation: true
+                    }];
+                    2
+                ],
+            }],
+        };
+        let polys = [PolylineCurve(vec![
+            Point3::new(1., 0., 0.),
+            Point3::new(0., 1., 0.),
+            Point3::new(1., 0., 0.),
+        ])];
+        let project = |_: &Plane, _: Point3, _: Option<(f64, f64)>| -> Option<(f64, f64)> {
+            panic!("a nonperiodic support cannot have a periodic divisor")
+        };
+        assert!(non_closed_wires_in_param_divisor(0, &mut shell, &polys, project).is_none());
+        let mut shell = Shell::<Point3, PCurve<Line<Point2>, Sphere>, Sphere> {
+            vertices: vec![],
+            edges: vec![],
+            faces: vec![Face {
+                surface: Sphere::new(Point3::origin(), 1.),
+                orientation: true,
+                boundaries: vec![vec![EdgeIndex {
+                    index: 0,
+                    orientation: true,
+                }]],
+            }],
+        };
+        let project = |_: &Sphere, _: Point3, _: Option<(f64, f64)>| -> Option<(f64, f64)> {
+            panic!("a single wire cannot supply two open boundaries")
+        };
+        assert!(non_closed_wires_in_param_divisor(0, &mut shell, &polys, project).is_none());
+    }
 
     fn polar_excursion(pole: Point3) -> Shell<Point3, (), Sphere> {
         Shell {

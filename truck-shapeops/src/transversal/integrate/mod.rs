@@ -69,31 +69,113 @@ type AltCurveFace<C, S> =
 fn altshell_to_shell<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     altshell: &AltCurveShell<C, S>,
 ) -> Result<Shell<Point3, C, S>, Diagnostic> {
-    let mut failure = None;
-    let result = altshell.try_mapped(
-        |p| Some(*p),
-        |c| match c {
-            Alternative::FirstType(c) => Some(c.clone()),
-            Alternative::SecondType(ic) => {
-                let leader = match try_smooth_leader(ic) {
-                    Ok(leader) => leader,
-                    Err(error) => {
-                        failure = Some(error);
-                        return None;
-                    }
-                };
-                Some(
-                    IntersectionCurve::new(ic.surface0().clone(), ic.surface1().clone(), leader)
-                        .into(),
-                )
+    convert_shell(altshell, OriginalTopology::default(), &HashMap::default())
+}
+
+type AltEdgeID<C, S> = EdgeID<Alternative<C, IntersectionCurve<PolylineCurve<Point3>, S, S>>>;
+
+struct OriginalTopology<C, S> {
+    vertices: HashMap<VertexID<Point3>, Vertex<Point3>>,
+    edges: HashMap<AltEdgeID<C, S>, Edge<Point3, C>>,
+    faces: HashMap<FaceID<S>, Face<Point3, C, S>>,
+}
+
+impl<C, S> Default for OriginalTopology<C, S> {
+    fn default() -> Self {
+        Self {
+            vertices: HashMap::default(),
+            edges: HashMap::default(),
+            faces: HashMap::default(),
+        }
+    }
+}
+
+impl<C, S> OriginalTopology<C, S> {
+    fn insert(&mut self, original: &Shell<Point3, C, S>, mapped: &AltCurveShell<C, S>) {
+        for (original, mapped) in original.iter().zip(mapped) {
+            self.faces.insert(original.id(), original.clone());
+            for (a, b) in original
+                .absolute_boundaries()
+                .iter()
+                .flatten()
+                .zip(mapped.absolute_boundaries().iter().flatten())
+            {
+                self.edges.insert(b.id(), a.absolute_clone());
+                self.vertices
+                    .insert(b.absolute_front().id(), a.absolute_front().clone());
+                self.vertices
+                    .insert(b.absolute_back().id(), a.absolute_back().clone());
             }
-        },
-        |s| Some(s.clone()),
-    );
-    result.ok_or_else(|| {
-        failure
-            .unwrap_or_else(|| Diagnostic::new(Code::CurveFittingFailed, "boolean", "fit_curves"))
-    })
+        }
+    }
+}
+
+fn convert_shell<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+    altshell: &AltCurveShell<C, S>,
+    mut original: OriginalTopology<C, S>,
+    sources: &HashMap<FaceID<S>, FaceID<S>>,
+) -> Result<Shell<Point3, C, S>, Diagnostic> {
+    altshell
+        .iter()
+        .map(|face| {
+            let wires = face
+                .absolute_boundaries()
+                .iter()
+                .map(|wire| {
+                    wire.iter()
+                        .map(|edge| {
+                            let mapped = if let Some(mapped) = original.edges.get(&edge.id()) {
+                                mapped.clone()
+                            } else {
+                                let ends = [edge.absolute_front(), edge.absolute_back()].map(|v| {
+                                    original
+                                        .vertices
+                                        .entry(v.id())
+                                        .or_insert_with(|| Vertex::new(v.point()))
+                                        .clone()
+                                });
+                                let curve = match edge.curve() {
+                                    Alternative::FirstType(curve) => curve,
+                                    Alternative::SecondType(ic) => {
+                                        let leader = try_smooth_leader(&ic)?;
+                                        IntersectionCurve::new(
+                                            ic.surface0().clone(),
+                                            ic.surface1().clone(),
+                                            leader,
+                                        )
+                                        .into()
+                                    }
+                                };
+                                let mapped = Edge::debug_new(&ends[0], &ends[1], curve);
+                                original.edges.insert(edge.id(), mapped.clone());
+                                mapped
+                            };
+                            Ok(if edge.orientation() {
+                                mapped
+                            } else {
+                                mapped.inverse()
+                            })
+                        })
+                        .collect::<Result<Wire<_, _>, Diagnostic>>()
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if let Some(source) = sources
+                .get(&face.id())
+                .and_then(|id| original.faces.get(id))
+            {
+                if source.absolute_boundaries() == &wires
+                    && source.orientation() == face.orientation()
+                {
+                    return Ok(source.clone());
+                }
+            }
+            let mut mapped = Face::debug_new(wires, face.surface());
+            if !face.orientation() {
+                mapped.invert();
+            }
+            Ok(mapped)
+        })
+        .collect()
 }
 
 /// A cubic B-spline through the exact intersection points at the vertices of the leading
@@ -207,6 +289,7 @@ type AltClassification<C, S> = faces_classification::FacesClassification<
 struct DividedBoundaries<C, S> {
     classes: [AltClassification<C, S>; 2],
     sources: HashMap<FaceID<S>, FaceID<S>>,
+    original: OriginalTopology<C, S>,
 }
 
 fn divide_boundaries<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
@@ -214,7 +297,6 @@ fn divide_boundaries<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     poly_shells: [&Shell<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>; 2],
     tol: f64,
     divide_cutter: bool,
-    record_sources: bool,
 ) -> Result<DividedBoundaries<C, S>, Diagnostic> {
     let [shell0, shell1] = shells;
     let [poly_shell0, poly_shell1] = poly_shells;
@@ -222,6 +304,9 @@ fn divide_boundaries<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         shell0.mapped(|x| *x, |c| Alternative::FirstType(c.clone()), Clone::clone);
     let altshell1: AltCurveShell<C, S> =
         shell1.mapped(|x| *x, |c| Alternative::FirstType(c.clone()), Clone::clone);
+    let mut original = OriginalTopology::default();
+    original.insert(shell0, &altshell0);
+    original.insert(shell1, &altshell1);
     let start = profile::now();
     let quadruple =
         loops_store::try_create_loops_stores(&altshell0, poly_shell0, &altshell1, poly_shell1, tol);
@@ -235,9 +320,7 @@ fn divide_boundaries<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     let start = profile::now();
     let mut sources = HashMap::default();
     let mut cls0 = divide_face::try_divide_faces(&altshell0, &loops_store0, tol, |id, i| {
-        if record_sources {
-            sources.insert(id, shell0[i].id());
-        }
+        sources.insert(id, shell0[i].id());
     })
     .map_err(|e| e.operand(0))?;
     if !crosses_seam {
@@ -245,9 +328,7 @@ fn divide_boundaries<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     }
     let mut cls1 = if divide_cutter {
         divide_face::try_divide_faces(&altshell1, &loops_store1, tol, |id, i| {
-            if record_sources {
-                sources.insert(id, shell1[i].id());
-            }
+            sources.insert(id, shell1[i].id());
         })
         .map_err(|e| e.operand(1))?
     } else {
@@ -260,6 +341,7 @@ fn divide_boundaries<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     Ok(DividedBoundaries {
         classes: [cls0, cls1],
         sources,
+        original,
     })
 }
 
@@ -285,7 +367,8 @@ fn process_boundaries<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     let DividedBoundaries {
         classes: [cls0, cls1],
         sources,
-    } = divide_boundaries(shells, poly_shells, tol, true, history.is_some())?;
+        original,
+    } = divide_boundaries(shells, poly_shells, tol, true)?;
     let start = profile::now();
     let [mut and0, mut or0, unknown0] = cls0.and_or_unknown();
     let outside0 = or0.len();
@@ -310,7 +393,12 @@ fn process_boundaries<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         or0
     };
     let start = profile::now();
-    let converted = altshell_to_shell(&shell)?;
+    let mut original = original;
+    // Blend history records a replacement for every surviving operand face.
+    if history.is_some() {
+        original.faces.clear();
+    }
+    let converted = convert_shell(&shell, original, &sources)?;
     if let Some(history) = history {
         history.extend(
             shell

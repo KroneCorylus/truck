@@ -15,6 +15,7 @@ truck-modeling = { path = "../truck-modeling" }
 truck-shapeops = { path = "../truck-shapeops", default-features = false }
 truck-meshalgo = { path = "../truck-meshalgo" }
 truck-stepio = { path = "../truck-stepio" }
+truck-topology = { path = "../truck-topology" }
 truck-hlr = { path = "../truck-hlr" }
 
 [[bench]]

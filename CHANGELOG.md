@@ -6,6 +6,11 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Skip periodic-seam projection for faces without two boundary wires or a periodic
+  support direction. General booleans retain untouched operand faces, edges and vertices
+  through intersection-curve conversion, avoiding repeated source-surface searches in
+  the app. Geometry, intersection fitting, public signatures and diagnostic codes are unchanged.
+
 - Extend exact normal thickening to cone and ring-torus patches bounded by meridian lines
   and round isoparametric circles. Preserve signed distances, orientation, shared seams
   and exact ruled walls; reject apex/axis folds with `NoOffset` and

@@ -203,6 +203,10 @@ accuracy, STEP, modeling or performance failure.
   assigned to a side).
 - **Sweep corners on curved or closed paths.** Open line-only paths get bisector miters;
   curved and closed paths with corners still return `PathNotSmooth`.
+- **Rebuild hot spots after 2026-11-17** (nut import 19.9 s → 1.2 s, threaded plate
+  2.1 s → 1.7 s): trimmed-face source matching (NURBS parameter searches), intersection-curve
+  fitting, and re-meshing operands on every boolean (item 2 below). Profile notes:
+  `target/rebuild-performance-20261117/summary.txt`.
 - **Boolean performance** (through-holes already use the analytic path in
   `transversal/integrate/through_hole.rs`). Measure each with `truck-benchmarks` first:
   1. Exact `Line`/`Conic` cut edges for elementary surface pairs in general booleans, instead

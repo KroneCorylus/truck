@@ -3,6 +3,7 @@ mod fixtures;
 mod local;
 mod modeling;
 mod projection;
+mod rebuild;
 mod step;
 mod tessellation;
 

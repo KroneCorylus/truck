@@ -291,3 +291,35 @@ fn tangent_rod_in_equal_width_slot() {
     let result = subtract(&slotted, &rod, TOL).expect("rod in slot");
     assert_solid(&result, 48.0 - 2.0 * PI, &[3], TOL);
 }
+
+#[test]
+fn untouched_boolean_faces_keep_their_topology() {
+    let stock = cuboid(Point3::origin(), Point3::new(10., 10., 10.));
+    let before = serde_json::to_string(&stock.compress()).unwrap();
+    let tool = cuboid(Point3::new(9., 9., 9.), Point3::new(11., 11., 11.));
+    let result = truck_shapeops::try_subtract(&stock, &tool, TOL).unwrap();
+    assert_solid(&result, 999., &[0], TOL);
+    let untouched: Vec<_> = stock
+        .face_iter()
+        .filter(|face| (0..3).any(|axis| face.vertex_iter().all(|v| v.point()[axis] == 0.)))
+        .collect();
+    assert_eq!(untouched.len(), 3);
+    for face in untouched {
+        let retained = result
+            .face_iter()
+            .find(|f| f.id() == face.id())
+            .expect("untouched face identity");
+        assert_eq!(retained, face);
+        assert_eq!(retained.absolute_boundaries(), face.absolute_boundaries());
+    }
+    assert_eq!(serde_json::to_string(&stock.compress()).unwrap(), before);
+    let tool = builder::translated(&tool, Vector3::new(-10., 0., 0.));
+    let second = truck_shapeops::try_subtract(&result, &tool, TOL).unwrap();
+    assert_solid(&second, 998., &[0], TOL);
+    for face in result.face_iter().filter(|face| {
+        face.vertex_iter()
+            .all(|v| v.point().y == 0. || v.point().z == 0.)
+    }) {
+        assert!(second.face_iter().any(|f| f == face));
+    }
+}

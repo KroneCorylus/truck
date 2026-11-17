@@ -212,6 +212,7 @@ samples. Other cases use Divan's adaptive sample size and default sample count.
 | `local` | Draft, shell | 1 or 4 side faces; open-top box with 0.2 wall thickness |
 | `tessellation` | Triangulate | Cylinder tolerance sweep; plates with 1, 10, 30, 100 holes |
 | `tessellation` | Convert mesh to polygon | Already tessellated plates |
+| `rebuild` | Closed-face healing and threaded-plate subtraction with face-source matching | Cubic nonperiodic swept patch; four internal M8-sized threads in a 100 × 100 × 3 plate |
 | `step` | Export, parse, convert, full import | In-memory STEP of plates with 1, 10, 30 holes |
 | `projection` | Hidden-line projection | Isometric view of plates with 1, 10, 30 holes |
 
@@ -336,3 +337,10 @@ What these measurements established:
 - STEP parsing dominates import and has not been optimized.
 - Bulk CDT construction was tried and did not speed up sequential subtraction or plate
   tessellation.
+
+The `rebuild` cases use five samples and one operation per sample. The healing case
+checks that the complete compressed patch is unchanged. The threaded-plate case
+checks closed geometry and an analytic bore-and-groove volume outside the timer;
+the timer includes subtraction and source-surface searches for faces whose identities
+were not retained, reproducing the application naming workload. It uses four bores
+of radius 3.4, groove depth 0.6 and pitch 1.25, with cutters extending beyond both caps.

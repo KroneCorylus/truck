@@ -146,12 +146,12 @@ fn split<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     let DividedBoundaries {
         classes: [cls0, cls1],
         sources,
+        ..
     } = divide_boundaries(
         [shell, cutter],
         [&poly0, &poly1],
         tol,
         shell.shell_condition() == ShellCondition::Closed,
-        true,
     )
     .map_err(|e| {
         if e.stage == "divide_faces"
@@ -236,7 +236,8 @@ fn trim<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     let DividedBoundaries {
         classes: [cls0, _],
         sources,
-    } = divide_boundaries([shell, &cutter], [&poly0, &poly1], tol, false, true)?;
+        ..
+    } = divide_boundaries([shell, &cutter], [&poly0, &poly1], tol, false)?;
     let [mut inside, mut outside, unknown] = cls0.trimmed_shells();
     classify_unknown(
         unknown,
