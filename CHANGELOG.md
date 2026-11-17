@@ -6,6 +6,9 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Preserve transverse cuts along crease edges and refine their endpoints before splitting
+  either operand, closing modeled thread cuts at countersunk bore rims.
+
 - Preserve parent parameters when cutting inverted `Processor` curves repeatedly;
   retain both multi-edge and along-wire fallback diagnostics in blend replay JSON.
 

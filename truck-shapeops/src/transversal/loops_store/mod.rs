@@ -692,15 +692,27 @@ where
                             pieces
                         })
                         .filter(|(polyline, _)| {
-                            // A smooth seam is internal to the shell. Its cut must divide the other
-                            // face; ordinary outer boundaries still use the contact/coincidence path.
+                            // A boundary cuts the other face when both adjacent supports cross it
+                            // in the same direction. Opposite directions only touch it.
                             let on0 = runs_along_boundary(polyline, &boundaries0[face_index0]);
                             let on1 = runs_along_boundary(polyline, &boundaries1[face_index1]);
                             !(on0 && on1)
                                 && (!on0
-                                    || smooth_seam(polyline, face_index0, geom_shell0, poly_shell0))
+                                    || crosses_boundary(
+                                        polyline,
+                                        face_index0,
+                                        geom_shell0,
+                                        poly_shell0,
+                                        &surface1,
+                                    ))
                                 && (!on1
-                                    || smooth_seam(polyline, face_index1, geom_shell1, poly_shell1))
+                                    || crosses_boundary(
+                                        polyline,
+                                        face_index1,
+                                        geom_shell1,
+                                        poly_shell1,
+                                        &surface0,
+                                    ))
                         })
                         .try_for_each(|(polyline, intersection_curve)| {
                             let on0 = runs_along_boundary(&polyline, &boundaries0[face_index0]);
@@ -733,6 +745,29 @@ where
                                 let gv0 = Vertex::new(polyline.front());
                                 let gv1 = Vertex::new(polyline.back());
                                 for (pv, gv) in [(&pv0, &gv0), (&pv1, &gv1)] {
+                                    // Solve the transverse boundary first: projecting the rim onto
+                                    // a face containing it cannot locate the endpoint along the rim.
+                                    if on0 {
+                                        if let Some((w, e, _)) = poly_loops_store1[face_index1]
+                                            .search_parameter(pv.point())
+                                        {
+                                            projected_parameter(
+                                                &geom_loops_store1[face_index1][w][e].curve(),
+                                                &surface0,
+                                                gv,
+                                            )?;
+                                        }
+                                    } else if on1 {
+                                        if let Some((w, e, _)) = poly_loops_store0[face_index0]
+                                            .search_parameter(pv.point())
+                                        {
+                                            projected_parameter(
+                                                &geom_loops_store0[face_index0][w][e].curve(),
+                                                &surface1,
+                                                gv,
+                                            )?;
+                                        }
+                                    }
                                     let mut pemap = HashMap::default();
                                     let mut gemap = HashMap::default();
                                     insert_intersection_vertex(
@@ -959,11 +994,12 @@ fn boundary_pair<C: Clone>(
     })
 }
 
-fn smooth_seam<C, S>(
+fn crosses_boundary<C, S>(
     curve: &PolylineCurve,
     index: usize,
     geom: &Shell<Point3, C, S>,
     poly: &Shell<Point3, PolylineCurve, Option<PolygonMesh>>,
+    other: &S,
 ) -> bool
 where
     S: ParametricSurface3D + SearchNearestParameter<D2, Point = Point3>,
@@ -984,9 +1020,17 @@ where
     let Some(own) = normal(&geom[index]) else {
         return false;
     };
+    let Some((u, v)) = other.search_nearest_parameter(point, None, 100) else {
+        return false;
+    };
+    let other_normal = other.normal(u, v);
+    let own_tangent = own.cross(other_normal);
     geom.iter().enumerate().any(|(i, face)| {
         i != index
             && face.edge_iter().any(|e| e.id() == edge)
-            && normal(face).is_some_and(|n| own.near(&n))
+            && normal(face).is_some_and(|n| {
+                let tangent = n.cross(other_normal);
+                !own_tangent.so_small() && !tangent.so_small() && own_tangent.dot(tangent) > 0.0
+            })
     })
 }

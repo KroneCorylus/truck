@@ -185,11 +185,6 @@ accuracy, STEP, modeling or performance failure.
 
 ## Other kernel work
 
-- **Thread cutter through a countersunk bore.** Subtracting the app's modeled thread cutter
-  from a bore whose rim meets a coaxial cone returns `TRUCK_INVALID_OUTPUT_TOPOLOGY` (shell
-  not closed and oriented). Reproducer: bore Ø6.8 blind 5, thread major Ø8, pitch 2, depth
-  0.6, 45° flank, groove flat 0.4, countersink Ø10 / 90°. App test and change:
-  `../PiezaCAD/WIP-DOCS/a1-countersunk-entry.patch` (blocks app A1).
 - **Offsets for shell and thicken.** Typed offsets of spline surfaces, curved thickening and
   general concave shelling (plane-plane concave joins already work). Blocks app surfacing
   (app C6).
