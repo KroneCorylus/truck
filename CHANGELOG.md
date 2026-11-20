@@ -6,6 +6,10 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Chamfer edge selections now construct unequal partial tangent rims with conflicting cap
+  setbacks and complete concave notch rims in one call. Tangent sections precede planar
+  bevel intersections, retaining source-face distance ordering across replaced edges.
+
 - Preserve near-contact Boolean gaps and thin overlaps instead of snapping them into
   coincident faces or degenerate loops. Use one roundoff allowance for coincident planar
   supports and their boundary stitching; confirm sampled crossings on the exact curves,

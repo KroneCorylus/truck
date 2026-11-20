@@ -192,10 +192,6 @@ accuracy, STEP, modeling or performance failure.
   boolean's face division for the inner shell); non-isoparametric cone/torus trims; dropping
   a fillet that collapses under the shell thickness, as Onshape does (today it returns
   `NoOffset` / `OffsetRadiusNotPositive`). Blocks curved Fill/Boundary in app C6.
-- **Chamfer fallback cases.** Two selections still fail as one call, so the app chamfers
-  them sequentially: unequal partial rims whose cap setbacks conflict
-  (`target/chamfer-fallback-20261117/box-top-junction-unequal.json`) and complete concave
-  notch rims (`workflow-notch-both.json`).
 - **Shell partition limits.** `try_split_shell`, `try_split_shell_by_plane` and
   `try_trim_shell` do not handle coincident split regions, and every target component must
   be reached by the cutter (uncut disconnected components and cavity boundaries are not
