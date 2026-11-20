@@ -3,6 +3,9 @@ use thiserror::Error;
 /// Modeling errors
 #[derive(Debug, PartialEq, Eq, Error)]
 pub enum Error {
+    /// An unsupported or inconsistent G0 Fill boundary.
+    #[error("Fill: {0}")]
+    InvalidFill(&'static str),
     /// Sweep tolerance must be finite and at least the kernel coincidence tolerance.
     #[error("sweep tolerance must be finite and at least 1e-6")]
     InvalidSweepTolerance,
@@ -85,6 +88,7 @@ impl Error {
     /// Stable external error code. Display messages are not a machine-readable contract.
     pub fn code(&self) -> &'static str {
         match self {
+            Self::InvalidFill(..) => "TRUCK_MODELING_INVALID_FILL",
             Self::InvalidSweepTolerance => "TRUCK_MODELING_INVALID_SWEEP_TOLERANCE",
             Self::FixedSweepFold(..) => "TRUCK_MODELING_FIXED_SWEEP_FOLD",
             Self::FromTopology(error) => error.code(),

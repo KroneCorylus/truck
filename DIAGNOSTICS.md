@@ -250,3 +250,10 @@ caps, using the closed cutter's nesting and orientation; an empty side is succes
 Coincident trim regions belong to the inside result once, independent of target
 orientation. Uncut disconnected components are rejected by Split rather than
 classified against an extension of a finite cutter.
+
+`builder::try_fill` reports `TRUCK_MODELING_INVALID_FILL` for unsupported side
+counts (only three or four), invalid tolerances, inconsistent/collapsed boundary
+geometry, curves without an exact NURBS form, non-positive rational weights, or
+a singular interior detected by sampling. Topological wire errors keep their
+topology codes. Fill preserves G0 boundaries; it does not certify injectivity or
+repair self-intersecting input.

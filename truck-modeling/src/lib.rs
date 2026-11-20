@@ -101,6 +101,7 @@ pub type Result<T> = std::result::Result<T, errors::Error>;
 /// the building model utility API
 pub mod builder;
 mod closed_sweep;
+mod curved_fill;
 /// declare errors
 pub mod errors;
 mod geom_impls;
