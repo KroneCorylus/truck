@@ -9,7 +9,7 @@ use truck_geometry::prelude::*;
 use truck_topology::*;
 pub use crate::curved_fill::try_fill;
 pub use crate::tangent_fill::try_fill_with_tangency;
-pub use crate::boundary::try_boundary;
+pub use crate::boundary::{try_boundary, try_boundary_with_tangency};
 
 const PI: Rad<f64> = Rad(std::f64::consts::PI);
 type Vertex = truck_topology::Vertex<Point3>;

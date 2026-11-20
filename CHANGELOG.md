@@ -6,6 +6,16 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Replace Boundary's creased Coons-span network with a smooth Gordon NURBS surface:
+  C1 cubic section skins minus the intersection-grid interpolant. Exact polynomial
+  reparameterization and positive smooth homogeneous scaling reconcile nonuniform
+  crossings and rational weights while retaining all network curves. A 2×2 network
+  remains Fill's Coons patch. Add `builder::try_boundary_with_tangency`, accepting
+  four optional adjacent support surfaces in first-U/last-V/last-U/first-V order.
+  Reuse Fill's adaptive cross fields with local Hermite strips that vanish on all
+  interior curves. Incompatible network tangents/supports, singular surfaces and
+  invalid weights return `TRUCK_MODELING_INVALID_BOUNDARY`. G2 remains out of scope.
+
 - Add `builder::try_fill_with_tangency`: per-edge Position or adjacent-surface G1
   conditions on three/four-sided Fill. Homogeneous Hermite-Coons cross fields use
   shared corner twists, preserve exact boundary curves and edge IDs, and refine

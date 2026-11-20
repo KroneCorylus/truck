@@ -15,13 +15,33 @@ pub fn try_fill_with_tangency(
     tolerance: f64,
     angular_tolerance: f64,
 ) -> Result<Face> {
+    let base = builder::try_fill(wire, tolerance)?;
+    constrain(
+        base,
+        supports,
+        tolerance,
+        angular_tolerance,
+        &[0.0, 1.0],
+        &[0.0, 1.0],
+    )
+}
+
+pub(super) fn constrain(
+    base: Face,
+    supports: &[Option<Surface>],
+    tolerance: f64,
+    angular_tolerance: f64,
+    un: &[f64],
+    vn: &[f64],
+) -> Result<Face> {
+    let boundaries = base.boundaries();
+    let wire = &boundaries[0];
     if supports.len() != wire.len() {
         return Err(InvalidFill("one boundary condition is required per edge"));
     }
     if !angular_tolerance.is_finite() || angular_tolerance <= 0.0 || angular_tolerance > 0.1 {
         return Err(InvalidFill("angular tolerance must be in (0, 0.1] radians"));
     }
-    let base = builder::try_fill(wire, tolerance)?;
     if supports.iter().all(Option::is_none) {
         return Ok(base);
     }
@@ -90,6 +110,21 @@ pub fn try_fill_with_tangency(
         let w = original.non_rationalized().subs(u, v).w;
         Ok((-n * n.dot(d) * w).extend(0.0))
     };
+    for side in 0usize..4 {
+        let nodes = if side.is_multiple_of(2) { un } else { vn };
+        for &t in &nodes[1..nodes.len() - 1] {
+            let (u, v) = parameters(side, t);
+            let scale = original
+                .uder(u, v)
+                .magnitude()
+                .max(original.vder(u, v).magnitude());
+            if field(side, t)?.magnitude() > tolerance * scale.max(1.0) {
+                return Err(InvalidFill(
+                    "tangent support is incompatible with an interior network curve",
+                ));
+            }
+        }
+    }
     let derivative = |side: usize, t: f64| -> Result<Vector4> {
         let a = (t - 1e-5).max(0.0);
         let b = (t + 1e-5).min(1.0);
@@ -117,14 +152,16 @@ pub fn try_fill_with_tangency(
                     original.non_rationalized().vknot_vec()
                 };
                 let mut breaks = knots.iter().copied().collect::<Vec<_>>();
+                let nodes = if side.is_multiple_of(2) { un } else { vn };
+                breaks.extend_from_slice(nodes);
                 breaks.extend((0..=divisions).map(|i| i as f64 / divisions as f64));
                 breaks.sort_by(f64::total_cmp);
                 breaks.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
                 let mut result: Option<Field> = None;
                 for pair in breaks.windows(2) {
                     let (a, b) = (pair[0], pair[1]);
-                    let value = |t| {
-                        if t == 0.0 || t == 1.0 {
+                    let value = |t: f64| {
+                        if nodes.iter().any(|n| (t - n).abs() < 1e-12) {
                             Ok(Vector4::zero())
                         } else {
                             field(side, t)
@@ -144,8 +181,7 @@ pub fn try_fill_with_tangency(
                         }
                     };
                     let (p, q) = (value(a)?, value(b)?);
-                    let mut knots = KnotVec::bezier_knot(3);
-                    knots.transform(b - a, a);
+                    let knots = boundary::span_knots(3, a, b);
                     let span = Field::new(
                         knots,
                         vec![
@@ -164,7 +200,7 @@ pub fn try_fill_with_tangency(
                 result.ok_or(InvalidFill("empty cross-boundary field"))
             })
             .collect::<Result<Vec<_>>>()?;
-        let surface = corrected(original.non_rationalized().clone(), fields, twists);
+        let surface = corrected(original.non_rationalized().clone(), fields, twists, un, vn);
         let mut valid = true;
         for side in 0..wire.len() {
             let knots = if side.is_multiple_of(2) {
@@ -227,26 +263,29 @@ fn corrected(
     mut base: BSplineSurface<Vector4>,
     fields: Vec<Field>,
     twists: [[Vector4; 2]; 2],
+    un: &[f64],
+    vn: &[f64],
 ) -> NurbsSurface<Vector4> {
-    let basis = |end: bool| {
-        Field::new(
-            KnotVec::bezier_knot(3),
-            if end {
-                vec![
-                    Vector4::zero(),
-                    Vector4::zero(),
-                    Vector4::new(-1.0 / 3.0, 0.0, 0.0, 0.0),
-                    Vector4::zero(),
-                ]
+    let basis = |nodes: &[f64], end: bool| {
+        let mut result: Option<Field> = None;
+        for (i, pair) in nodes.windows(2).enumerate() {
+            let h = pair[1] - pair[0];
+            let mut points = vec![Vector4::zero(); 4];
+            if !end && i == 0 {
+                points[1].x = h / 3.0;
+            }
+            if end && i == nodes.len() - 2 {
+                points[2].x = -h / 3.0;
+            }
+            let knots = boundary::span_knots(3, pair[0], pair[1]);
+            let c = Field::new(knots, points);
+            result = Some(if let Some(r) = result {
+                r.concat(&c)
             } else {
-                vec![
-                    Vector4::zero(),
-                    Vector4::new(1.0 / 3.0, 0.0, 0.0, 0.0),
-                    Vector4::zero(),
-                    Vector4::zero(),
-                ]
-            },
-        )
+                c
+            });
+        }
+        result.unwrap()
     };
     let template = |u: bool| {
         Field::new(
@@ -269,15 +308,15 @@ fn corrected(
         template(true),
         fields[0].clone(),
         fields[2].clone(),
-        basis(false),
-        basis(true),
+        basis(un, false),
+        basis(un, true),
     ];
     let mut vs = vec![
         template(false),
         fields[3].clone(),
         fields[1].clone(),
-        basis(false),
-        basis(true),
+        basis(vn, false),
+        basis(vn, true),
     ];
     let align = |curves: &mut Vec<Field>| {
         let mut template = curves[0].clone();
