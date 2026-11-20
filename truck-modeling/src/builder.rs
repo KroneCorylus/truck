@@ -1170,8 +1170,7 @@ fn path_segments(path: &Wire<Curve>) -> Result<(Vec<Segment>, bool)> {
         let (prev, next) = (&path[k - 1], &path[k % n]);
         let (end, start) = (tangents[k - 1].1, tangents[k % n].0);
         let smooth = end.cross(start).so_small() && end.dot(start) > 0.0;
-        let miter = !closed
-            && segments.iter().all(|s| matches!(s, Segment::Line(_)))
+        let miter = segments.iter().all(|s| matches!(s, Segment::Line(_)))
             && matches!(
                 (&segments[k - 1], &segments[k % n]),
                 (Segment::Line(_), Segment::Line(_))
@@ -1217,14 +1216,14 @@ fn sweep_wire(
     tol: f64,
     start: Point3,
 ) -> Result<SweptWire> {
-    if !closed
-        && segments.iter().all(|s| matches!(s, Segment::Line(_)))
-        && segments.windows(2).any(|pair| match pair {
-            [Segment::Line(a), Segment::Line(b)] => !a.cross(*b).so_small(),
-            _ => false,
-        })
+    if segments.iter().all(|s| matches!(s, Segment::Line(_)))
+        && (closed
+            || segments.windows(2).any(|pair| match pair {
+                [Segment::Line(a), Segment::Line(b)] => !a.cross(*b).so_small(),
+                _ => false,
+            }))
     {
-        return sweep_polyline(profile, segments, start);
+        return sweep_polyline(profile, segments, start, closed);
     }
     let mut faces = Vec::new();
     let mut wire = profile.clone();
@@ -1327,10 +1326,33 @@ fn sweep_wire(
     })
 }
 
+fn miter_section(
+    profile: &Wire<Curve>,
+    origin: Point3,
+    axis: Vector3,
+    direction: Vector3,
+) -> Wire<Curve> {
+    let normal = (axis + direction).normalize();
+    let transverse = normal - axis * normal.dot(axis);
+    let shear = Matrix4::from_cols(
+        (Vector3::unit_x() - axis * transverse.x / normal.dot(axis)).extend(0.),
+        (Vector3::unit_y() - axis * transverse.y / normal.dot(axis)).extend(0.),
+        (Vector3::unit_z() - axis * transverse.z / normal.dot(axis)).extend(0.),
+        Vector4::unit_w(),
+    );
+    moved(
+        profile,
+        Matrix4::from_translation(origin.to_vec())
+            * shear
+            * Matrix4::from_translation(-origin.to_vec()),
+    )
+}
+
 fn sweep_polyline(
     profile: &Wire<Curve>,
     segments: &[Segment],
     mut origin: Point3,
+    closed: bool,
 ) -> Result<SweptWire> {
     let vectors: Vec<_> = segments
         .iter()
@@ -1339,7 +1361,17 @@ fn sweep_polyline(
             _ => unreachable!(),
         })
         .collect();
-    let mut wire = profile.clone();
+    let initial = if closed {
+        miter_section(
+            profile,
+            origin,
+            vectors[0].normalize(),
+            vectors[vectors.len() - 1].normalize(),
+        )
+    } else {
+        profile.clone()
+    };
+    let mut wire = initial.clone();
     let mut perpendicular = profile.clone();
     let mut faces = Vec::new();
     let mut total = Matrix4::identity();
@@ -1350,22 +1382,9 @@ fn sweep_polyline(
         perpendicular = moved(&perpendicular, translate);
         total = translate * total;
         let mut next = perpendicular.clone();
-        if let Some(following) = vectors.get(k + 1) {
+        if let Some(following) = vectors.get(k + 1).or_else(|| closed.then_some(&vectors[0])) {
             let direction = following.normalize();
-            let normal = (axis + direction).normalize();
-            let transverse = normal - axis * normal.dot(axis);
-            let shear = Matrix4::from_cols(
-                (Vector3::unit_x() - axis * transverse.x / normal.dot(axis)).extend(0.),
-                (Vector3::unit_y() - axis * transverse.y / normal.dot(axis)).extend(0.),
-                (Vector3::unit_z() - axis * transverse.z / normal.dot(axis)).extend(0.),
-                Vector4::unit_w(),
-            );
-            next = moved(
-                &perpendicular,
-                Matrix4::from_translation(origin.to_vec())
-                    * shear
-                    * Matrix4::from_translation(-origin.to_vec()),
-            );
+            next = miter_section(&perpendicular, origin, axis, direction);
             let cross = axis.cross(direction);
             if !cross.so_small() {
                 let rotation = Matrix4::from_translation(origin.to_vec())
@@ -1377,6 +1396,16 @@ fn sweep_polyline(
                 perpendicular = moved(&perpendicular, rotation);
                 total = rotation * total;
             }
+        }
+        if closed && k + 1 == vectors.len() {
+            if !next
+                .vertex_iter()
+                .zip(initial.vertex_iter())
+                .all(|(v, w)| v.point().near(&w.point()))
+            {
+                return Err(Error::ClosedPathNotPlanar);
+            }
+            next = initial.clone();
         }
         let controls = |wire: &Wire<Curve>| -> Result<Vec<Point3>> {
             wire.iter()
@@ -1434,19 +1463,19 @@ fn sweep_polyline(
 }
 
 /// Sweeps `profile` along `path`, carrying it rigidly with the path's tangent. Each line of the
-/// path translates it, open polyline corners use a shared bisector miter, and each circular arc revolves it about the arc's axis, so lines give
+/// path translates it, open and closed polyline corners use a shared bisector miter, and each circular arc revolves it about the arc's axis, so lines give
 /// `Surface::Extruded` faces and arcs `Surface::RevolutedCurve` faces, all exact. Any other path
 /// edge is followed by rotation-minimising frames at its parameter division at `tol`, the
 /// profile is copied to each frame and [`try_loft_shell`] skins through the copies, one NURBS face
 /// per profile edge; this is the only place `tol` enters. The path must be continuous and tangent
-/// continuous at its vertices except for open polyline corners, and the profile is taken to sit
+/// continuous at its vertices except for polyline corners, and the profile is taken to sit
 /// at its start. Consecutive segments
 /// share the moved profile, so the result is one shell with one face per profile edge and path
 /// edge, in path order. A closed path closes the shell onto the profile itself, which it must
 /// bring back to where it started: planar closed paths do. A closed path of a single spline edge
 /// is a closed loft and rejected as such.
 /// # Failures
-/// - [`Error::PathNotSmooth`] naming a gap, reversal, or unsupported curved/closed-path corner
+/// - [`Error::PathNotSmooth`] naming a gap, reversal, or unsupported curved-path corner
 /// - [`Error::PathTooTight`] naming a collapsed polyline miter, an arc whose axis the profile reaches, or a spline whose
 ///   radius of curvature at a division point is less than the profile's reach from the path
 /// - [`Error::ClosedPathNotPlanar`] when the profile does not return to its start

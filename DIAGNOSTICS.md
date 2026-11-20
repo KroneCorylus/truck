@@ -5,6 +5,11 @@ operations also have a form without `try_` that returns `Option` and discards th
 diagnostic. The modeling, topology, geometry, drafting and mesh error enums expose `code()`.
 Import `truck_base::diagnostics::CodedError` for a common error-code interface.
 
+`try_sweep_along_wire` reports the zero-based path vertex of a failing corner in
+`context.selection_index` and in its message. Extension, frame closure, intersection,
+sewing and output validation failures retain their stage; run construction retains
+its modeling error as the cause.
+
 ## Rust
 
 ```rust

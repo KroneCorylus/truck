@@ -1191,7 +1191,7 @@ pub(crate) fn radial(p: Point3, origin: Point3, axis: Vector3) -> Vector3 {
 }
 
 /// The centre, radius and unit normal of a round conic, `None` for an ellipse.
-pub(crate) fn round_circle(
+pub fn round_circle(
     conic: &Processor<TrimmedCurve<UnitCircle<Point3>>, Matrix4>,
 ) -> Option<(Point3, f64, Vector3)> {
     let transform = *conic.transform();

@@ -1,3 +1,5 @@
+mod sweep;
+pub use sweep::{try_sweep_along_wire, SweepFace, SweepResult};
 mod partition;
 pub use partition::{
     try_split_shell, try_split_shell_by_plane, try_trim_shell, FaceOrigin, ShellPartition,
@@ -282,7 +284,17 @@ pub(crate) fn try_smooth_leader<S: ShapeOpsSurface>(
     for w in points.windows(2) {
         chord.push(chord[chord.len() - 1] + w[0].distance(w[1]));
     }
-    let degree = 3.min(n - 1);
+    let singular_end = [t0, t1].into_iter().any(|t| {
+        ic.search_triple(t, 100).is_some_and(|(_, a, b)| {
+            ic.surface0()
+                .normal(a.x, a.y)
+                .cross(ic.surface1().normal(b.x, b.y))
+                .so_small()
+        })
+    });
+    // A cubic leader can overshoot a tangent crossing and put its projection plane
+    // beyond both supports. Chord planes stay between the verified branch samples.
+    let degree = if singular_end { 1 } else { 3.min(n - 1) };
     let mut knots = vec![chord[0]; degree + 1];
     knots.extend((1..n - degree).map(|j| chord[j..j + degree].iter().sum::<f64>() / degree as f64));
     knots.extend(vec![chord[n - 1]; degree + 1]);

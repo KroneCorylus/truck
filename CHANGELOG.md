@@ -6,6 +6,16 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Sweep closed polylines with exact bisector miters, including the closing corner.
+  Add `truck_shapeops::try_sweep_along_wire` for non-tangent paths: extend
+  smooth runs on their own curves and trim at their shared surface intersections;
+  symmetric sections keep planar bisector cuts. `SweepResult` records profile/path
+  face ancestry through subdivisions and trims. Invalid extensions and trims name
+  the failing corner. `truck_modeling::geometry::round_circle` is now public.
+  Keep tangent-crossing intersection guides within their verified samples.
+  Line/arc and symmetric closed arc corners are covered; spline-corner trimming
+  remains limited by the existing intersection/face-division machinery.
+
 - Reuse ruled B-spline surface search grids for the full domain and knot-span
   retries across immutable clones. Mutation invalidates the changed surface's
   grids; restricted-range sampling, seed order, Newton solves, serialization and

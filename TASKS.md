@@ -195,8 +195,10 @@ accuracy, STEP, modeling or performance failure.
   `try_trim_shell` do not handle coincident split regions, and every target component must
   be reached by the cutter (uncut disconnected components and cavity boundaries are not
   assigned to a side).
-- **Sweep corners on curved or closed paths.** Open line-only paths get bisector miters;
-  curved and closed paths with corners still return `PathNotSmooth`.
+- **Sweep corners at splines.** `try_sweep_along_wire` miters line corners, trims line/arc and
+  arc/arc corners on extended runs, and closes closed paths. A corner where a spline run
+  meets another run fails in `intersect_faces`; reproducer test in
+  `target/sweep-corners-20261120/spline_corner_test.rs`.
 - **Rebuild hot spots.** All corpus parts rebuild under the app's 1 s target: threaded plate
   0.93 s, nut 0.85 s, coupler 0.57 s, stud 0.31 s. Generated analytic bore walls still use
   geometric source matching instead of exact ancestry. Notes:

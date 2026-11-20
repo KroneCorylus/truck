@@ -31,6 +31,13 @@
 //! 11.3 s and face division from 71.1 s to 3.8 s; face pairing remains about 15 ms. Whole-shell
 //! meshes are retained because inside/outside ray classification needs the remote faces too.
 //!
+//! ## Path sweeps
+//!
+//! [`try_sweep_along_wire`] sweeps smooth runs on their original curves and trims
+//! non-tangent corners by their extended surface intersections. Line-only paths use
+//! exact planar bisector miters; symmetric curved sections also retain planar miters.
+//! [`SweepResult`] retains input profile/path indices on every trimmed face.
+//!
 //! ## Shell partitions
 //!
 //! [`try_split_shell`] partitions open or closed shells with a trimmed open cutter;
@@ -88,8 +95,8 @@ mod transversal;
 pub use transversal::{
     and, or, solid_components, subtract, subtract_with_effect, try_and, try_and_with_history,
     try_or, try_or_with_history, try_solid_components, try_split_shell, try_split_shell_by_plane,
-    try_subtract, try_subtract_with_effect, try_trim_shell, FaceOrigin, ShapeOpsCurve,
-    ShapeOpsSurface, ShellPartition, SubtractionResult,
+    try_subtract, try_subtract_with_effect, try_sweep_along_wire, try_trim_shell, FaceOrigin,
+    ShapeOpsCurve, ShapeOpsSurface, ShellPartition, SubtractionResult, SweepFace, SweepResult,
 };
 mod alternative;
 pub mod local;
