@@ -5,7 +5,7 @@ mod draft;
 mod intersect;
 mod replace;
 mod shell;
-pub use delete::{delete_face, try_delete_face};
+pub use delete::{delete_face, delete_faces, try_delete_face, try_delete_faces};
 pub use draft::{draft, try_draft};
 pub(crate) use intersect::extend_conic;
 pub use intersect::{intersect_surfaces, parameter_domain, try_intersect_surfaces, Domain};

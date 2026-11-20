@@ -18,8 +18,8 @@ use truck_modeling::*;
 /// a fillet or chamfer of one edge removed and the sharp edge restored. The input is not
 /// modified; the result shares with it whatever did not change.
 ///
-/// This first version takes a face with four edges whose neighbours are all planes, with
-/// exactly three faces at each of its vertices; anything else is [`LocalOpError::Unsupported`].
+/// Complete inner loops on planar neighbours can also be removed (for example a hole wall).
+/// Otherwise the face must have four edges, planar neighbours and three faces per vertex.
 /// The pair of neighbours that meets is the first of the two opposite pairs whose planes
 /// intersect; when neither does, [`LocalOpError::NoIntersection`] names one of them.
 /// # Examples
@@ -51,17 +51,130 @@ use truck_modeling::*;
 /// assert!(sharp.vertex_iter().any(|v| v.point().near(&Point3::new(2.0, 0.0, 1.0))));
 /// ```
 pub fn delete_face(solid: &Solid, face: FaceID) -> Result<Solid, LocalOpError<Surface>> {
-    delete_face_impl(solid, face).map_err(|e| e.legacy)
+    delete_faces(solid, &[face])
 }
 
 /// Diagnostic variant of [`delete_face`], with input-relative locations and retained causes.
 pub fn try_delete_face(solid: &Solid, face: FaceID) -> Result<Solid, Diagnostic> {
     super::validate_solid(solid, "delete_face")?;
-    delete_face_impl(solid, face)
+    delete_faces_impl(solid, &[face])
         .map_err(|e| locate_failure(solid.face_iter(), &[face], "delete_face", e))
 }
 
-pub(super) fn delete_face_impl(solid: &Solid, face: FaceID) -> Result<Solid, Failure> {
+/// Removes a selection together, filling complete inner loops of retained planar faces.
+/// Select all walls of a through hole, walls and bottom of a blind hole, or sides and top
+/// of a boss. Partial loops, outer loops and nonplanar neighbours are unsupported by this
+/// trim-only healing. Otherwise four-edged fillet/chamfer faces are healed in selection order.
+/// Retained faces keep their input order (with selected faces omitted), unchanged surfaces,
+/// and topology IDs wherever no reconstruction is necessary. Empty selections are a no-op.
+pub fn delete_faces(solid: &Solid, faces: &[FaceID]) -> Result<Solid, LocalOpError<Surface>> {
+    delete_faces_impl(solid, faces).map_err(|e| e.legacy)
+}
+
+/// Diagnostic variant of [`delete_faces`], with locations relative to the original input.
+pub fn try_delete_faces(solid: &Solid, faces: &[FaceID]) -> Result<Solid, Diagnostic> {
+    super::validate_solid(solid, "delete_faces")?;
+    delete_faces_impl(solid, faces)
+        .map_err(|e| locate_failure(solid.face_iter(), faces, "delete_faces", e))
+}
+
+fn delete_faces_impl(solid: &Solid, selected: &[FaceID]) -> Result<Solid, Failure> {
+    let mut sources: Vec<_> = solid.face_iter().map(Face::id).collect();
+    for &face in selected {
+        if !sources.contains(&face) {
+            return Err(LocalOpError::UnknownFace { face }.into());
+        }
+    }
+    if selected.is_empty() {
+        return Ok(solid.clone());
+    }
+    if let Some(result) = delete_inner_loops(solid, selected) {
+        return result;
+    }
+    let mut current = solid.clone();
+    for &face in selected {
+        let Some(index) = sources.iter().position(|&id| id == face) else {
+            continue;
+        };
+        let id = current.face_iter().nth(index).unwrap().id();
+        current = delete_chamfer(&current, id)?;
+        sources.remove(index);
+    }
+    Ok(current)
+}
+
+fn delete_inner_loops(solid: &Solid, selected: &[FaceID]) -> Option<Result<Solid, Failure>> {
+    let edges: HashSet<_> = solid
+        .face_iter()
+        .filter(|f| selected.contains(&f.id()))
+        .flat_map(|f| f.edge_iter().map(|e| e.id()))
+        .collect();
+    let mut rebuilt = HashMap::default();
+    let mut dropped = HashSet::default();
+    for (index, face) in solid.face_iter().enumerate() {
+        if selected.contains(&face.id()) {
+            dropped.insert(index);
+            continue;
+        }
+        let loops = face.boundaries();
+        let touched: Vec<_> = loops
+            .iter()
+            .map(|w| w.iter().any(|e| edges.contains(&e.id())))
+            .collect();
+        if !touched.iter().any(|&t| t) {
+            continue;
+        }
+        let surface = face.oriented_surface();
+        if !matches!(surface, Surface::Plane(_)) {
+            return None;
+        }
+        let mut kept = Vec::new();
+        for (wire, &touch) in loops.iter().zip(&touched) {
+            if touch {
+                if !wire.iter().all(|e| edges.contains(&e.id())) {
+                    return None;
+                }
+                let polygon = super::parameter_polyline(&surface, wire, None)?;
+                // Only fill holes: removing an outer boundary would erase a retained face.
+                if super::signed_area(&polygon) >= 0.0 {
+                    return None;
+                }
+            } else {
+                kept.push(wire.clone());
+            }
+        }
+        if kept.is_empty() {
+            return None;
+        }
+        let healed = Face::try_new(kept, surface).map_err(|e| {
+            Failure::new(
+                LocalOpError::Unsupported { face: selected[0] },
+                Code::InvalidOutputTopology,
+                "validate_output",
+            )
+            .source(e)
+        });
+        match healed {
+            Ok(face) => {
+                rebuilt.insert(index, face);
+            }
+            Err(e) => return Some(Err(e)),
+        }
+    }
+    if rebuilt.is_empty() {
+        return None;
+    }
+    Some(rebuild_solid(solid, &rebuilt, &dropped).map_err(|e| {
+        Failure::new(
+            LocalOpError::Unsupported { face: selected[0] },
+            Code::InvalidOutputTopology,
+            "validate_output",
+        )
+        .source(e)
+    }))
+}
+
+fn delete_chamfer(solid: &Solid, face: FaceID) -> Result<Solid, Failure> {
     let Incidence {
         faces,
         index,

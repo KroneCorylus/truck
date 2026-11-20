@@ -6,6 +6,12 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Delete complete through-hole walls (including split cylinders), blind-hole walls and
+  bottoms, and boss sides and tops with `local::delete_faces` / `try_delete_faces`.
+  Healing fills complete inner loops on retained planar neighbours without changing
+  their surfaces; retained faces stay in input order for persistent naming. Single-face
+  deletion also fills inner loops, and existing fillet/chamfer healing is retained.
+
 - Expose exact Boolean split-face ancestry through `try_and_with_history`,
   `try_or_with_history` and subtraction results, preserving unchanged topology IDs.
   The app uses it to propagate names without geometric source matching. Analytic
