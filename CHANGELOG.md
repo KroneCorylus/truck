@@ -6,6 +6,11 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Inward shelling removes convex cylindrical fillets whose radius is at most the wall
+  thickness and their spherical corners when the exposed supports are planar. Surviving
+  offset supports meet at sharp cavity edges; the outer fillets and face ancestry stay
+  intact. Independent larger rounds retain their positive inner radii.
+
 - Delete complete through-hole walls (including split cylinders), blind-hole walls and
   bottoms, and boss sides and tops with `local::delete_faces` / `try_delete_faces`.
   Healing fills complete inner loops on retained planar neighbours without changing

@@ -28,6 +28,9 @@ pub struct ShellResult {
 /// This operation takes positive thickness. Concave joins involving a plane are rebuilt by
 /// intersecting their offsets. Spherical seams, toroidal isoparametric seams and tangent
 /// equators between a sphere and an equal-radius coaxial cylinder retain exact contacts.
+/// Convex cylindrical rounds with radius at most the inward thickness disappear, together
+/// with their spherical corner patches, when their surviving supports are planar. Those
+/// supports extend to sharp inner edges and corners; the outer rounds remain unchanged.
 /// Other joins between curved faces still need a transition. The transverse replacement path
 /// accepts planes, cylinders and cones meeting three at each vertex. Faces that
 /// were not neighbours and come to interfere are not checked; a wall thinner than the solid's
@@ -162,33 +165,89 @@ fn shell_direction(
         }
     }
 
-    // the cavity: every kept face offset inward, the openings left where they are
-    let replacements = faces
+    // Collapse only the cavity topology; the outer rounds remain unchanged.
+    let retained: Vec<_> = faces
+        .iter()
+        .enumerate()
+        .filter(|(i, face)| opened.contains(i) || !collapses(face, thickness, outward))
+        .map(|(i, _)| i)
+        .collect();
+    let reduced = if retained.len() == faces.len() {
+        solid.clone()
+    } else {
+        collapse_fillet_topology(solid, &faces, &faces_of_edge, &opened, thickness)?
+    };
+    let reduced_faces: Vec<_> = reduced.face_iter().cloned().collect();
+    let reduced_opened = retained
+        .iter()
+        .enumerate()
+        .filter_map(|(i, source)| opened.contains(source).then_some(i))
+        .collect();
+    let replacements = reduced_faces
         .iter()
         .enumerate()
         .map(|(i, face)| {
-            let surface = match opened.contains(&i) {
-                true => face.oriented_surface(),
-                false => face
+            let source = &faces[retained[i]];
+            let surface = if opened.contains(&retained[i]) {
+                source.oriented_surface()
+            } else {
+                source
                     .oriented_surface()
                     .offset(if outward { thickness } else { -thickness })
                     .map_err(|e| {
                         Failure::new(
-                            LocalOpError::NoOffset { face: face.id() },
+                            LocalOpError::NoOffset { face: source.id() },
                             Code::NoOffset,
                             "offset_surface",
                         )
                         .source(e)
-                    })?,
+                    })?
             };
             Ok((face.id(), surface))
         })
         .collect::<Result<Vec<_>, Failure>>()?;
     let distance = if outward { thickness } else { -thickness };
-    let contacts = shell_contacts(&faces, &faces_of_edge, &opened, distance);
-    let cavity = super::replace::replace_surfaces_with_curves(solid, &replacements, &contacts)?;
-    let cavity_faces: Vec<&Face> = cavity.face_iter().collect();
-    for (source, offset) in faces.iter().zip(&cavity_faces) {
+    let contacts = if retained.len() == faces.len() {
+        shell_contacts(&faces, &faces_of_edge, &opened, distance)
+    } else {
+        shell_contacts(
+            &reduced_faces,
+            &Incidence::new(&reduced).faces_of_edge,
+            &reduced_opened,
+            distance,
+        )
+    };
+    let cavity = super::replace::replace_surfaces_with_curves(&reduced, &replacements, &contacts)
+        .map_err(|mut error| {
+        let source = |id| {
+            reduced_faces
+                .iter()
+                .position(|face| face.id() == id)
+                .map_or(id, |i| faces[retained[i]].id())
+        };
+        match &mut error.legacy {
+            LocalOpError::UnknownFace { face }
+            | LocalOpError::Unsupported { face }
+            | LocalOpError::NoOffset { face } => *face = source(*face),
+            LocalOpError::OutsideNeighbour { face, neighbour }
+            | LocalOpError::NoIntersection { face, neighbour }
+            | LocalOpError::Concave { face, neighbour } => {
+                *face = source(*face);
+                *neighbour = source(*neighbour);
+            }
+            LocalOpError::NotInward => {}
+        }
+        for index in [
+            &mut error.diagnostic.context.face_index,
+            &mut error.diagnostic.context.related_index,
+        ] {
+            *index = index.and_then(|i| retained.get(i).copied());
+        }
+        error
+    })?;
+    let cavity_faces: HashMap<_, _> = retained.iter().copied().zip(cavity.face_iter()).collect();
+    for (&i, offset) in &cavity_faces {
+        let source = &faces[i];
         if let Surface::Plane(plane) = offset.oriented_surface() {
             if !crate::fillet::planar::valid_boundaries(
                 source,
@@ -209,14 +268,32 @@ fn shell_direction(
     let mut inner: Shell = Shell::new();
     let mut outer_faces = Vec::new();
     let mut inner_faces = Vec::new();
+    let mut joined_edges = HashMap::default();
+    let mut joined_vertices = HashMap::default();
     for (i, source) in faces.iter().enumerate() {
+        let Some(&offset) = cavity_faces.get(&i) else {
+            outer_faces.push((source.id(), source.id()));
+            outer.push(source.clone());
+            continue;
+        };
         let (face, cavity_face) = if outward {
-            (cavity_faces[i], source)
+            (offset, source)
         } else {
-            (source, cavity_faces[i])
+            (source, offset)
         };
         match opened.contains(&i) {
             true => {
+                if retained.len() != faces.len() {
+                    if let Some(pairs) = coincident_opening(face, cavity_face) {
+                        for (a, b) in pairs {
+                            joined_vertices.insert(b.front().id(), a.front().clone());
+                            joined_vertices.insert(b.back().id(), a.back().clone());
+                            let replacement = if b.orientation() { a } else { a.inverse() };
+                            joined_edges.insert(b.id(), Some(replacement));
+                        }
+                        continue;
+                    }
+                }
                 // Each boundary leaves a separate rim around the opening, including its holes.
                 for (index, (boundary, cavity_boundary)) in face
                     .boundaries()
@@ -249,6 +326,35 @@ fn shell_direction(
             }
         }
     }
+    // At r = thickness an opening rim can have zero width. Share its two boundaries
+    // directly instead of keeping a face with coincident trim loops.
+    if !joined_edges.is_empty() {
+        for edge in inner.edge_iter() {
+            if joined_edges.contains_key(&edge.id()) {
+                continue;
+            }
+            let (a, b) = (edge.absolute_front(), edge.absolute_back());
+            if joined_vertices.contains_key(&a.id()) || joined_vertices.contains_key(&b.id()) {
+                let a = joined_vertices.get(&a.id()).unwrap_or(a);
+                let b = joined_vertices.get(&b.id()).unwrap_or(b);
+                joined_edges.insert(edge.id(), Some(Edge::new(a, b, edge.curve())));
+            }
+        }
+        for (face, (output, _)) in inner.iter_mut().zip(&mut inner_faces) {
+            *face = super::replace::rebuild_face(face, &joined_edges, face.oriented_surface())
+                .map_err(|e| {
+                    Failure::new(
+                        LocalOpError::Unsupported {
+                            face: faces[0].id(),
+                        },
+                        Code::InvalidOutputTopology,
+                        "join_opening",
+                    )
+                    .source(e)
+                })?;
+            *output = face.id();
+        }
+    }
     let shells = match opened.is_empty() {
         true => outer
             .connected_components()
@@ -274,6 +380,211 @@ fn shell_direction(
         solid,
         outer_faces,
         inner_faces,
+    })
+}
+
+fn coincident_opening(outer: &Face, inner: &Face) -> Option<Vec<(Edge, Edge)>> {
+    let a = outer.boundaries();
+    let b = inner.boundaries();
+    if a.len() != b.len() {
+        return None;
+    }
+    let mut pairs = Vec::new();
+    for (a, b) in a.iter().zip(&b) {
+        if a.len() != b.len() {
+            return None;
+        }
+        for edge in b {
+            if !matches!(edge.curve(), Curve::Line(_)) {
+                return None;
+            }
+            let close = |p: Point3, q: Point3| {
+                p.distance(q)
+                    <= 64.
+                        * f64::EPSILON
+                        * (1. + p.to_vec().magnitude().max(q.to_vec().magnitude()))
+            };
+            let other = a.iter().find(|e| {
+                matches!(e.curve(), Curve::Line(_))
+                    && close(e.front().point(), edge.front().point())
+                    && close(e.back().point(), edge.back().point())
+            })?;
+            pairs.push((other.clone(), edge.clone()));
+        }
+    }
+    Some(pairs)
+}
+
+// Analytic recognition after a rigid transform can shift an equal radius by a few ulps.
+fn collapses(face: &Face, thickness: f64, outward: bool) -> bool {
+    !outward
+        && matches!(face.oriented_surface().elementary(),
+        Some((Elementary::Cylinder { radius, .. } | Elementary::Sphere { radius, .. }, true))
+            if radius - thickness <= 64. * f64::EPSILON * radius.max(thickness))
+}
+
+// A cylindrical round contracts across its end arcs, and a spherical corner to one
+// vertex. Only planar supports may be exposed by that contraction. The reduced solid
+// supplies incidence and intersection hints, not the final offset geometry.
+fn collapse_fillet_topology(
+    solid: &Solid,
+    faces: &[Face],
+    faces_of_edge: &HashMap<EdgeID, Vec<usize>>,
+    opened: &HashSet<usize>,
+    thickness: f64,
+) -> Result<Solid, Failure> {
+    let dropped: HashSet<_> = faces
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| (!opened.contains(&i) && collapses(f, thickness, false)).then_some(i))
+        .collect();
+    if dropped.is_empty() {
+        return Ok(solid.clone());
+    }
+    let mut vertices = Vec::new();
+    let mut index = HashMap::default();
+    for vertex in solid.vertex_iter() {
+        index.entry(vertex.id()).or_insert_with(|| {
+            let i = vertices.len();
+            vertices.push(vertex);
+            i
+        });
+    }
+    let mut groups: Vec<_> = (0..vertices.len()).collect();
+    for &i in &dropped {
+        let face = &faces[i];
+        let unsupported = || {
+            Failure::new(
+                LocalOpError::Unsupported { face: face.id() },
+                Code::UnsupportedGeometry,
+                "collapse_fillet",
+            )
+        };
+        let support = face.oriented_surface().elementary().unwrap().0;
+        let mut sides = HashSet::default();
+        for edge in face.edge_iter() {
+            let [a, b] = faces_of_edge[&edge.id()][..] else {
+                return Err(unsupported());
+            };
+            let j = if a == i { b } else { a };
+            let contract = match support {
+                Elementary::Cylinder { axis, .. } => {
+                    let curve = edge.oriented_curve();
+                    let (a, b) = curve.range_tuple();
+                    let along = curve.der((a + b) / 2.).normalize().cross(axis).so_small();
+                    if !dropped.contains(&j) {
+                        let Surface::Plane(plane) = faces[j].oriented_surface() else {
+                            return Err(unsupported());
+                        };
+                        if along {
+                            let point = curve.subs((a + b) / 2.);
+                            let surface = face.oriented_surface();
+                            let (u, v) = surface
+                                .search_nearest_parameter(point, None, 100)
+                                .ok_or_else(unsupported)?;
+                            if !surface
+                                .normal(u, v)
+                                .normalize()
+                                .near(&plane.normal().normalize())
+                            {
+                                return Err(unsupported());
+                            }
+                            sides.insert(j);
+                        }
+                    }
+                    !along
+                }
+                Elementary::Sphere { .. } => {
+                    if !dropped.contains(&j) {
+                        return Err(unsupported());
+                    }
+                    true
+                }
+                _ => return Err(unsupported()),
+            };
+            if contract {
+                let a = groups[index[&edge.front().id()]];
+                let b = groups[index[&edge.back().id()]];
+                for group in &mut groups {
+                    if *group == b {
+                        *group = a;
+                    }
+                }
+            }
+        }
+        if matches!(support, Elementary::Cylinder { .. }) && sides.len() != 2 {
+            return Err(unsupported());
+        }
+    }
+    let mut points = HashMap::default();
+    for (i, vertex) in vertices.iter().enumerate() {
+        let (sum, count) = points.entry(groups[i]).or_insert((Vector3::zero(), 0));
+        *sum += vertex.point().to_vec();
+        *count += 1;
+    }
+    let new_vertices: HashMap<_, _> = points
+        .into_iter()
+        .map(|(group, (sum, count))| (group, Vertex::new(Point3::from_vec(sum / count as f64))))
+        .collect();
+    let mut edges = HashMap::default();
+    let mut shared = HashMap::default();
+    let mut rebuilt = HashMap::default();
+    for (i, face) in faces
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !dropped.contains(i))
+    {
+        for edge in face.edge_iter() {
+            if edges.contains_key(&edge.id()) {
+                continue;
+            }
+            let (a, b) = (
+                groups[index[&edge.absolute_front().id()]],
+                groups[index[&edge.absolute_back().id()]],
+            );
+            if a == b {
+                edges.insert(edge.id(), None);
+                continue;
+            }
+            let (front, back) = (&new_vertices[&a], &new_vertices[&b]);
+            let touches = faces_of_edge[&edge.id()]
+                .iter()
+                .any(|i| dropped.contains(i));
+            let new = if touches {
+                let key = (a.min(b), a.max(b));
+                let shared = shared
+                    .entry(key)
+                    .or_insert_with(|| builder::line(front, back));
+                if shared.front() == front {
+                    shared.clone()
+                } else {
+                    shared.inverse()
+                }
+            } else {
+                Edge::new(front, back, edge.curve())
+            };
+            edges.insert(edge.id(), Some(new));
+        }
+        let new =
+            super::replace::rebuild_face(face, &edges, face.oriented_surface()).map_err(|e| {
+                Failure::new(
+                    LocalOpError::Unsupported { face: face.id() },
+                    Code::InvalidOutputTopology,
+                    "collapse_fillet",
+                )
+                .source(e)
+            })?;
+        rebuilt.insert(i, new);
+    }
+    super::replace::rebuild_solid(solid, &rebuilt, &dropped).map_err(|e| {
+        Failure::new(
+            LocalOpError::Unsupported {
+                face: faces[*dropped.iter().next().unwrap()].id(),
+            },
+            Code::InvalidOutputTopology,
+            "collapse_fillet",
+        )
+        .source(e)
     })
 }
 

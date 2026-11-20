@@ -189,9 +189,9 @@ accuracy, STEP, modeling or performance failure.
   tangent sphere-cylinder equators (filleted box, capped cylinder, cone frustum). Still
   missing: general NURBS offsets with a certified error bound and curvature-fold detection;
   general concave curved joins and fillet offsets against arbitrary neighbours (needs the
-  boolean's face division for the inner shell); non-isoparametric cone/torus trims; dropping
-  a fillet that collapses under the shell thickness, as Onshape does (today it returns
-  `NoOffset` / `OffsetRadiusNotPositive`). Blocks curved Fill/Boundary in app C6.
+  boolean's face division for the inner shell); non-isoparametric cone/torus trims. Convex
+  rounds with r ≤ t collapse when their surviving neighbours are planar; a collapse that
+  exposes curved neighbours is still unsupported. Blocks curved Fill/Boundary in app C6.
 - **Shell partition limits.** `try_split_shell`, `try_split_shell_by_plane` and
   `try_trim_shell` do not handle coincident split regions, and every target component must
   be reached by the cutter (uncut disconnected components and cavity boundaries are not

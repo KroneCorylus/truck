@@ -1,6 +1,5 @@
 mod common;
 use std::{f64::consts::PI, time::Instant};
-use truck_base::diagnostics::Code;
 use truck_modeling::*;
 use truck_shapeops::local::try_shell_with_history;
 
@@ -155,51 +154,52 @@ fn cone_frustum_shells_from_larger_end() {
 }
 
 #[test]
-fn collapsed_inside_fillet_is_rejected_explicitly() {
-    let cube = primitive::cuboid(BoundingBox::from_iter([
-        Point3::origin(),
-        Point3::new(10., 10., 10.),
-    ]));
-    let mut ids: Vec<_> = cube
-        .edge_iter()
-        .filter(|e| (e.front().point().z - e.back().point().z).abs() > 9.)
-        .map(|e| e.id())
-        .collect();
-    let mut seen = std::collections::HashSet::new();
-    ids.retain(|id| seen.insert(*id));
-    let solid = truck_shapeops::fillet::try_fillet_solid_edges(&cube, &ids, 1., 0.001)
-        .unwrap()
-        .solid;
-    let top = solid
-        .face_iter()
-        .find(|f| f.vertex_iter().all(|v| (v.point().z - 10.).abs() < 1e-8))
-        .unwrap()
-        .id();
-    for t in [1., 1.1] {
-        let err = try_shell_with_history(&solid, &[top], t, false).unwrap_err();
-        assert_eq!(err.code, Code::NoOffset);
-        assert_eq!(err.stage, "offset_surface");
-        assert_eq!(
-            err.cause.unwrap().code,
-            "TRUCK_MODELING_OFFSET_RADIUS_NOT_POSITIVE"
+fn collapsed_vertical_fillets_leave_sharp_inner_edges() {
+    for (a, b, height) in [(10., 10., 10.), (20., 30., 6.)] {
+        let cube = primitive::cuboid(BoundingBox::from_iter([
+            Point3::origin(),
+            Point3::new(a, b, height),
+        ]));
+        let mut ids: Vec<_> = cube
+            .edge_iter()
+            .filter(|e| (e.front().point().z - e.back().point().z).abs() > height - 1.)
+            .map(|e| e.id())
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        ids.retain(|id| seen.insert(*id));
+        let solid = truck_shapeops::fillet::try_fillet_solid_edges(&cube, &ids, 1., 0.001)
+            .unwrap()
+            .solid;
+        let top = solid
+            .face_iter()
+            .find(|f| f.vertex_iter().all(|v| (v.point().z - height).abs() < 1e-8))
+            .unwrap()
+            .id();
+        for t in [1., 1.1, 2.] {
+            let result = try_shell_with_history(&solid, &[top], t, false).unwrap();
+            assert!(result.solid.is_geometric_consistent());
+            assert_eq!(result.inner_faces.len(), 5);
+            common::assert_solid(
+                &result.solid,
+                (a * b - 4. * (1. - PI / 4.)) * height - (a - 2. * t) * (b - 2. * t) * (height - t),
+                &[0],
+                0.001,
+            );
+        }
+        let k = 1. - PI / 4.;
+        let area = a * b - 4. * k;
+        let perimeter = 2. * (a + b) - 8. * k;
+        let result = try_shell_with_history(&solid, &[top], 0.2, false).unwrap();
+        common::assert_solid(
+            &result.solid,
+            area * height - (area - perimeter * 0.2 + PI * 0.04) * (height - 0.2),
+            &[0],
+            0.001,
         );
+        latency("vertical fillets shell", || {
+            std::hint::black_box(try_shell_with_history(&solid, &[top], 0.2, false).unwrap());
+        });
     }
-    latency("collapsed fillet rejection", || {
-        std::hint::black_box(try_shell_with_history(&solid, &[top], 1.1, false).unwrap_err());
-    });
-    let k = 1. - PI / 4.;
-    let area = 100. - 4. * k;
-    let perimeter = 40. - 8. * k;
-    let result = try_shell_with_history(&solid, &[top], 0.2, false).unwrap();
-    common::assert_solid(
-        &result.solid,
-        area * 10. - (area - perimeter * 0.2 + PI * 0.04) * 9.8,
-        &[0],
-        0.001,
-    );
-    latency("vertical fillets shell", || {
-        std::hint::black_box(try_shell_with_history(&solid, &[top], 0.2, false).unwrap());
-    });
 }
 
 #[test]
@@ -221,4 +221,202 @@ fn closed_torus_shell_preserves_periodic_contacts() {
         assert!(result.solid.is_geometric_consistent());
         common::assert_solid(&result.solid, expected, &[1, 1], 0.001);
     }
+}
+
+#[test]
+fn collapsed_all_twelve_fillets_leave_sharp_inner_corners() {
+    check_collapsed_all_twelve_fillets(2.);
+}
+
+#[test]
+fn equal_radius_all_twelve_fillets_leave_sharp_inner_corners() {
+    check_collapsed_all_twelve_fillets(1.);
+}
+
+fn check_collapsed_all_twelve_fillets(t: f64) {
+    let cube = primitive::cuboid(BoundingBox::from_iter([
+        Point3::origin(),
+        Point3::new(20., 30., 10.),
+    ]));
+    let mut seen = std::collections::HashSet::new();
+    let edges: Vec<_> = cube
+        .edge_iter()
+        .map(|e| e.id())
+        .filter(|id| seen.insert(*id))
+        .collect();
+    let source = truck_shapeops::fillet::try_fillet_solid_edges(&cube, &edges, 1., 0.001)
+        .unwrap()
+        .solid;
+    let outer_volume = 18. * 28. * 8.
+        + 2. * (18. * 28. + 28. * 8. + 8. * 18.)
+        + PI * (18. + 28. + 8.)
+        + 4. * PI / 3.;
+    let transform = Matrix4::from_translation(Vector3::new(13., -7., 23.))
+        * Matrix4::from_axis_angle(Vector3::new(1., 2., 3.).normalize(), Rad(0.73));
+    for placement in [Matrix4::identity(), transform] {
+        let solid = builder::transformed(&source, placement);
+        let inverse = placement.invert().unwrap();
+        let top = solid
+            .face_iter()
+            .find(|f| {
+                f.vertex_iter()
+                    .all(|v| (inverse.transform_point(v.point()).z - 10.).abs() < 1e-8)
+            })
+            .unwrap()
+            .id();
+        let before = serde_json::to_string(&solid.compress()).unwrap();
+        for open in [true, false] {
+            let removed = if open { vec![top] } else { vec![] };
+            let result = try_shell_with_history(&solid, &removed, t, false).unwrap();
+            let expected = outer_volume
+                - (20. - 2. * t) * (30. - 2. * t) * (10. - if open { t } else { 2. * t });
+            assert!(result.solid.is_geometric_consistent());
+            common::assert_solid(
+                &result.solid,
+                expected,
+                if open { &[0] } else { &[0, 0] },
+                0.001,
+            );
+            let ids: std::collections::HashSet<_> =
+                result.solid.face_iter().map(Face::id).collect();
+            let mapped: std::collections::HashSet<_> = result
+                .outer_faces
+                .iter()
+                .chain(&result.inner_faces)
+                .map(|&(id, _)| id)
+                .collect();
+            assert_eq!(ids, mapped);
+            assert_eq!(result.inner_faces.len(), if open { 5 } else { 6 });
+            assert_eq!(
+                result.outer_faces.len(),
+                if open && t == 1. { 25 } else { 26 }
+            );
+            let inner: std::collections::HashSet<_> =
+                result.inner_faces.iter().map(|&(id, _)| id).collect();
+            assert!(result
+                .solid
+                .face_iter()
+                .filter(|f| inner.contains(&f.id()))
+                .all(|f| matches!(f.surface(), Surface::Plane(_))));
+            assert_eq!(before, serde_json::to_string(&solid.compress()).unwrap());
+        }
+    }
+}
+
+#[test]
+fn mixed_vertical_fillets_collapse_only_the_small_radius() {
+    let r = 3.;
+    let s = r / f64::sqrt(2.);
+    let v: Vec<_> = [
+        (1., 0.),
+        (17., 0.),
+        (20., 3.),
+        (20., 30.),
+        (0., 30.),
+        (0., 1.),
+    ]
+    .map(|(x, y)| builder::vertex(Point3::new(x, y, 0.)))
+    .into();
+    let wire = Wire::from(vec![
+        builder::line(&v[0], &v[1]),
+        builder::circle_arc(&v[1], &v[2], Point3::new(17. + s, 3. - s, 0.)),
+        builder::line(&v[2], &v[3]),
+        builder::line(&v[3], &v[4]),
+        builder::line(&v[4], &v[5]),
+        builder::circle_arc(
+            &v[5],
+            &v[0],
+            Point3::new(1. - 1. / f64::sqrt(2.), 1. - 1. / f64::sqrt(2.), 0.),
+        ),
+    ]);
+    let solid = builder::tsweep(
+        &builder::try_attach_plane(&[wire]).unwrap(),
+        Vector3::unit_z() * 10.,
+    );
+    let top = solid
+        .face_iter()
+        .find(|f| f.vertex_iter().all(|v| (v.point().z - 10.).abs() < 1e-8))
+        .unwrap()
+        .id();
+    let result = try_shell_with_history(&solid, &[top], 2., false).unwrap();
+    assert!(result.solid.is_geometric_consistent());
+    common::assert_solid(
+        &result.solid,
+        (600. - (1. - PI / 4.) * 10.) * 10. - (16. * 26. - (1. - PI / 4.)) * 8.,
+        &[0],
+        0.001,
+    );
+    assert_eq!(result.inner_faces.len(), 6);
+    let inner: std::collections::HashSet<_> =
+        result.inner_faces.iter().map(|&(id, _)| id).collect();
+    let radii: Vec<_> = result
+        .solid
+        .face_iter()
+        .filter(|f| inner.contains(&f.id()))
+        .filter_map(|f| match f.surface().elementary() {
+            Some((Elementary::Cylinder { radius, .. }, _)) => Some(radius),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(radii.len(), 1);
+    assert!((radii[0] - 1.).abs() < 1e-8);
+}
+
+#[test]
+fn concave_vertical_fillet_grows_when_thickness_exceeds_radius() {
+    let vertices = [
+        (0., 0.),
+        (30., 0.),
+        (30., 15.),
+        (15., 15.),
+        (15., 30.),
+        (0., 30.),
+    ]
+    .map(|(x, y)| builder::vertex(Point3::new(x, y, 0.)));
+    let wire: Wire = (0..6)
+        .map(|i| builder::line(&vertices[i], &vertices[(i + 1) % 6]))
+        .collect();
+    let source = builder::tsweep(
+        &builder::try_attach_plane(&[wire]).unwrap(),
+        Vector3::unit_z() * 10.,
+    );
+    let edge = source
+        .edge_iter()
+        .find(|e| {
+            [e.front(), e.back()]
+                .iter()
+                .all(|v| (v.point().x - 15.).abs() < 1e-8 && (v.point().y - 15.).abs() < 1e-8)
+        })
+        .unwrap()
+        .id();
+    let solid = truck_shapeops::fillet::try_fillet_solid_edges(&source, &[edge], 1., 0.001)
+        .unwrap()
+        .solid;
+    let top = solid
+        .face_iter()
+        .find(|f| f.vertex_iter().all(|v| (v.point().z - 10.).abs() < 1e-8))
+        .unwrap()
+        .id();
+    let result = try_shell_with_history(&solid, &[top], 2., false).unwrap();
+    assert!(result.solid.is_geometric_consistent());
+    let k = 1. - PI / 4.;
+    common::assert_solid(
+        &result.solid,
+        (675. + k) * 10. - (451. + 9. * k) * 8.,
+        &[0],
+        0.001,
+    );
+    let inner: std::collections::HashSet<_> =
+        result.inner_faces.iter().map(|&(id, _)| id).collect();
+    let radii: Vec<_> = result
+        .solid
+        .face_iter()
+        .filter(|f| inner.contains(&f.id()))
+        .filter_map(|f| match f.surface().elementary() {
+            Some((Elementary::Cylinder { radius, .. }, _)) => Some(radius),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(radii.len(), 1);
+    assert!((radii[0] - 3.).abs() < 1e-8);
 }
