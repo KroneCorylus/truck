@@ -82,9 +82,16 @@ P9 is done. Next: `blend/simple/A4`, `blend/tolblend_simple/A2`, `feat/featlf/{E
 
 Owns `truck-shapeops/src/fillet/along_wire.rs`.
 
-1. `chamfer/{dist_dist,equal_dist}_sequence/C1` 002, 003.
-2. `chamfer/dist_dist_sequence/C1` 007, 008 and `chamfer/equal_dist_sequence/C1` 006, 007:
-   inputs are consistent; construction fails in `trim_faces`.
+All eight (`chamfer/{dist_dist,equal_dist}_sequence/C1` 002, 003; `dist_dist` 007, 008;
+`equal_dist` 006, 007) first fail in `trim_run_end → trim_contact_edge →
+intersect_trimmed_curves`: the moved contact has to continue past the selected spine's
+bounded interval to reach a neighbouring curved trim, and contacts and ruled surfaces are
+only fitted inside it. A rejected experiment (`target/stream-d-20261120/`, findings.txt and
+rejected-continuation-experiment.txt) continued the guide by a station-plane solve on the
+two unchanged supports. That got equal 002 and DD 008 to pass the replay comparison
+provisionally, but they still need independent material oracles. The others then hit
+curved consumed-terminal exits (needs a crossing certificate in shared modeling code),
+contact-fitting limits, or STEP preparation (equal 006).
 
 Preserve `tests/d_c2_consumed_contour.rs` and the
 [C2 material oracle](audits/fillet-chamfer/oracles/d-c2-contour-material-oracle.py).
