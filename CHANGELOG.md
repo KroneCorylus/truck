@@ -6,6 +6,14 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Add `builder::try_fill_with_tangency`: per-edge Position or adjacent-surface G1
+  conditions on three/four-sided Fill. Homogeneous Hermite-Coons cross fields use
+  shared corner twists, preserve exact boundary curves and edge IDs, and refine
+  against the requested angular tolerance. Incompatible corner planes, missing
+  supports and singular results return `TRUCK_MODELING_INVALID_FILL`. Position-only
+  construction is unchanged. G2, Boundary tangency and smooth Gordon networks remain
+  out of scope.
+
 - Sweep closed polylines with exact bisector miters, including the closing corner.
   Add `truck_shapeops::try_sweep_along_wire` for non-tangent paths: extend
   smooth runs on their own curves and trim at their shared surface intersections;
