@@ -1,4 +1,5 @@
 use super::*;
+use truck_base::tolerance::TOLERANCE;
 
 #[test]
 fn construct_polylines_positive0() {
@@ -12,7 +13,7 @@ fn construct_polylines_positive0() {
         (Point3::new(1.0, 1.0, 1.0), Point3::new(0.0, 0.0, 0.0)),
         (Point3::new(1.0, 0.0, 1.0), Point3::new(0.0, 1.0, 1.0)),
     ];
-    let polyline = construct_polylines(&lines);
+    let polyline = construct_polylines(&lines, TOLERANCE, true);
     assert_eq!(polyline.len(), 1);
     assert_eq!(polyline[0].len(), 9);
 
@@ -43,7 +44,7 @@ fn construct_polylines_positive1() {
         (Point3::new(0.0, 0.0, 1.0), Point3::new(1.0, 0.0, 1.0)),
         (Point3::new(0.0, 1.0, 1.0), Point3::new(0.0, 0.0, 1.0)),
     ];
-    let polyline = construct_polylines(&lines);
+    let polyline = construct_polylines(&lines, TOLERANCE, true);
     assert_eq!(polyline.len(), 2);
     assert_eq!(polyline[0].len(), 5);
     assert_eq!(polyline[1].len(), 5);
@@ -62,7 +63,7 @@ fn construct_polylines_positive2() {
         (Point3::new(1.0, 1.0, 1.0), Point3::new(0.0, 0.0, 0.0)),
         (Point3::new(1.0, 0.0, 1.0), Point3::new(0.0, 1.0, 1.0)),
     ];
-    let polyline = construct_polylines(&lines);
+    let polyline = construct_polylines(&lines, TOLERANCE, true);
     assert_eq!(polyline.len(), 1);
     assert_eq!(polyline[0].len(), 9);
 
@@ -93,7 +94,7 @@ fn construct_polylines_positive3() {
         (Point3::new(0.0, 1.0, 0.0), Point3::new(1.0, 1.0, 0.0)),
         (Point3::new(1.0, 0.0, 1.0), Point3::new(0.0, 1.0, 1.0)),
     ];
-    let polyline = construct_polylines(&lines);
+    let polyline = construct_polylines(&lines, TOLERANCE, true);
     assert_eq!(polyline.len(), 1);
     assert_eq!(polyline[0].len(), 8);
 
@@ -110,4 +111,18 @@ fn construct_polylines_positive3() {
             sign = Some(s);
         }
     }
+}
+
+#[test]
+fn rounded_endpoints_join_across_grid_cells_without_closing_a_gap() {
+    let precision = 1e-6;
+    let p = |x| Point3::new(x, 0., 0.);
+    let lines = [
+        (p(-1.), p(precision - 1e-15)),
+        (p(precision + 1e-15), p(1.)),
+        (p(1. + 10. * precision), p(2.)),
+    ];
+    let polylines = construct_polylines(&lines, precision, true);
+    assert_eq!(polylines.len(), 2);
+    assert_eq!(polylines.iter().map(|poly| poly.len()).sum::<usize>(), 5);
 }

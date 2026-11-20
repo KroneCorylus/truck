@@ -6,6 +6,14 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Preserve near-contact Boolean gaps and thin overlaps instead of snapping them into
+  coincident faces or degenerate loops. Use one roundoff allowance for coincident planar
+  supports and their boundary stitching; confirm sampled crossings on the exact curves,
+  join rounded interference endpoints across grid cells, and sew duplicate open seams
+  only when their vertices and curves agree. Retain existing sampling for unchanged paths.
+  Add analytic-volume regressions for box and cylinder contacts at 0, 1e-2, 1e-4 and
+  1e-6 mm, including the captured assembly-drag operand, and a drag Boolean benchmark.
+
 - Construct whole chamfer selections with tangent line–arc–line chains and planar
   rim junctions using shared sections. Build disconnected wires independently within
   the same call, preserving the generated-bevel trim guard and corner preferences.

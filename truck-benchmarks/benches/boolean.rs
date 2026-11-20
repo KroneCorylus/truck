@@ -110,3 +110,22 @@ fn annular_boss_bore(bencher: Bencher) {
     check_volume(&result.solid, 22728. + 528. * std::f64::consts::PI);
     bencher.bench(run);
 }
+
+#[divan::bench(args = [0.01, 0.0001, 0.000001, 0.0, -0.000001, -0.0001, -0.01], sample_count = 30, sample_size = 1)]
+fn drag_contact(bencher: Bencher, separation: f64) {
+    let compressed: CompressedSolid = serde_json::from_str(include_str!(
+        "../../truck-shapeops/tests/fixtures/app-contact-block.json"
+    ))
+    .unwrap();
+    let a = Solid::extract(compressed).unwrap();
+    let b = builder::translated(&a, Vector3::new(60. + separation, 0., 0.));
+    let run =
+        || truck_shapeops::try_and(black_box(&a), black_box(&b), TOL).expect("drag intersection");
+    let result = run();
+    if separation >= 0. {
+        assert!(result.boundaries().is_empty());
+    } else {
+        check_volume(&result, -separation * 400.);
+    }
+    bencher.bench(run);
+}

@@ -1,3 +1,6 @@
+// Spatial identity for Boolean topology, below the general geometry search tolerance.
+const BOOLEAN_IDENTITY: f64 = truck_base::tolerance::TOLERANCE2;
+
 mod divide_face;
 mod faces_classification;
 mod integrate;

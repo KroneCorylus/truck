@@ -850,7 +850,7 @@ fn boundary_boxes_preserve_near_edge_contacts() {
                         let probe = PolylineCurve::from(vec![p, p]);
                         assert_eq!(
                             along,
-                            runs_along_boundary(&probe, std::slice::from_ref(&edge))
+                            runs_along_boundary(&probe, std::slice::from_ref(&edge), TOLERANCE)
                         );
                     }
                 }
@@ -877,4 +877,17 @@ fn boundary_splits_keep_contacts_and_endpoints_but_not_samples_along_an_edge() {
     }
     assert!(boundary.splits_at(p(-1.0, 0.0), p(0.0, 0.0), p(1.0, 0.0)));
     assert!(boundary.splits_at(p(9.0, 0.0), p(10.0, 0.0), p(11.0, 0.0)));
+}
+
+#[test]
+fn nearby_samples_do_not_split_a_boundary_they_do_not_reach() {
+    let p = |x, y| Point3::new(x, y, 0.);
+    let boundary = BoundaryPolyline::new(vec![p(0., 0.), p(10., 0.)].into());
+    for gap in [1e-2, 1e-4, 1e-6, 1e-7] {
+        assert!(
+            !boundary.splits_at(p(4., -1.), p(5., gap), p(6., -1.)),
+            "gap {gap}"
+        );
+    }
+    assert!(boundary.splits_at(p(4., -1.), p(5., 0.), p(6., 1.)));
 }

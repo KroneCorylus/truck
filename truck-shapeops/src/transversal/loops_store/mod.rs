@@ -166,9 +166,9 @@ enum ParameterKind {
 
 impl ParameterKind {
     fn try_new(t: f64, (t0, t1): (f64, f64)) -> Option<ParameterKind> {
-        if t0.near(&t) {
+        if t0.near2(&t) {
             Some(ParameterKind::Front)
-        } else if t1.near(&t) {
+        } else if t1.near2(&t) {
             Some(ParameterKind::Back)
         } else if t0 < t && t < t1 {
             Some(ParameterKind::Inner(t))
@@ -178,18 +178,37 @@ impl ParameterKind {
     }
 }
 
-impl<P: Copy, C: Clone> Loops<P, C> {
+impl<P: Copy + Tolerance + MetricSpace<Metric = f64>, C: Clone> Loops<P, C> {
     fn search_parameter(&self, pt: P) -> Option<(usize, usize, ParameterKind)>
-    where C: BoundedCurve<Point = P> + SearchParameter<D1, Point = P> {
+    where C: BoundedCurve<Point = P> + SearchNearestParameter<D1, Point = P> {
+        self.search_parameter_with_tolerance(pt, BOOLEAN_IDENTITY)
+    }
+
+    fn search_parameter_with_tolerance(
+        &self,
+        pt: P,
+        tolerance: f64,
+    ) -> Option<(usize, usize, ParameterKind)>
+    where
+        C: BoundedCurve<Point = P> + SearchNearestParameter<D1, Point = P>,
+    {
         self.iter()
             .enumerate()
-            .flat_map(move |(i, wire)| wire.iter().enumerate().map(move |(j, edge)| (i, j, edge)))
+            .flat_map(|(i, wire)| wire.iter().enumerate().map(move |(j, edge)| (i, j, edge)))
             .find_map(|(i, j, edge)| {
-                let curve = edge.curve();
-                curve.search_parameter(pt, None, 1).and_then(|t| {
-                    let kind = ParameterKind::try_new(t, curve.range_tuple())?;
-                    Some((i, j, kind))
-                })
+                let kind = if pt.distance(edge.absolute_front().point()) <= tolerance {
+                    ParameterKind::Front
+                } else if pt.distance(edge.absolute_back().point()) <= tolerance {
+                    ParameterKind::Back
+                } else {
+                    let curve = edge.curve();
+                    let t = curve.search_nearest_parameter(pt, None, 1)?;
+                    if curve.subs(t).distance2(pt) > tolerance * tolerance {
+                        return None;
+                    }
+                    ParameterKind::try_new(t, curve.range_tuple())?
+                };
+                Some((i, j, kind))
             })
     }
 
@@ -342,7 +361,7 @@ impl<P: Copy, C: Clone> Loops<P, C> {
     }
 }
 
-impl<P: Copy + Tolerance, C: Clone> LoopsStore<P, C> {
+impl<P: Copy + Tolerance + MetricSpace<Metric = f64>, C: Clone> LoopsStore<P, C> {
     #[inline(always)]
     fn change_vertex(
         &mut self,
@@ -360,19 +379,6 @@ impl<P: Copy + Tolerance, C: Clone> LoopsStore<P, C> {
             .for_each(|loops| loops.swap_edge_into_wire(edge_id, new_wire))
     }
 
-    fn add_polygon_vertex(
-        &mut self,
-        loops_index: usize,
-        v: &Vertex<P>,
-        emap: &mut HashMap<EdgeID<C>, Edge<P, C>>,
-    ) -> Option<(usize, usize, ParameterKind)>
-    where
-        C: Cut<Point = P> + SearchParameter<D1, Point = P>,
-    {
-        let position = self[loops_index].search_parameter(v.point())?;
-        self.add_polygon_vertex_at(loops_index, v, position, emap)
-    }
-
     fn add_polygon_vertex_at(
         &mut self,
         loops_index: usize,
@@ -381,7 +387,7 @@ impl<P: Copy + Tolerance, C: Clone> LoopsStore<P, C> {
         emap: &mut HashMap<EdgeID<C>, Edge<P, C>>,
     ) -> Option<(usize, usize, ParameterKind)>
     where
-        C: Cut<Point = P> + SearchParameter<D1, Point = P>,
+        C: Cut<Point = P> + SearchParameter<D1, Point = P> + SearchNearestParameter<D1, Point = P>,
     {
         match kind {
             ParameterKind::Front => {
@@ -630,7 +636,7 @@ where
                 let surface1 = geom_shell1[face_index1].surface();
                 let polygon0 = polygons0[face_index0].as_ref()?;
                 let polygon1 = polygons1[face_index1].as_ref()?;
-                if let Some(same_normal) =
+                if let Some((same_normal, precision)) =
                     coincident::coincidence(&surface0, polygon0, &surface1, polygon1)
                 {
                     let overlap0 = match same_normal == (ori0 == ori1) {
@@ -654,6 +660,7 @@ where
                         [&poly_shell0[face_index0], &poly_shell1[face_index1]],
                         same_normal,
                         [overlap0, ShapesOpStatus::Neither],
+                        precision,
                     );
                 }
                 let intersections = intersection_curve::intersection_curves(
@@ -690,6 +697,7 @@ where
                         pieces.reverse();
                         pieces
                     })
+                    .filter(|(_, curve)| curve.leader().windows(2).any(|p| !p[0].near2(&p[1])))
                     .filter(|(polyline, curve)| {
                         let periodic = |s: &S| s.u_period().is_some() || s.v_period().is_some();
                         let point =
@@ -716,8 +724,16 @@ where
 
                         // A boundary cuts the other face when both adjacent supports cross it
                         // in the same direction. Opposite directions only touch it.
-                        let on0 = runs_along_boundary(polyline, &boundaries0[face_index0]);
-                        let on1 = runs_along_boundary(polyline, &boundaries1[face_index1]);
+                        let on0 = runs_along_boundary(
+                            polyline,
+                            &boundaries0[face_index0],
+                            BOOLEAN_IDENTITY,
+                        );
+                        let on1 = runs_along_boundary(
+                            polyline,
+                            &boundaries1[face_index1],
+                            BOOLEAN_IDENTITY,
+                        );
                         !(on0 && on1)
                             && (!on0
                                 || crosses_boundary(
@@ -737,8 +753,41 @@ where
                                 ))
                     })
                     .try_for_each(|(polyline, intersection_curve)| {
-                        let on0 = runs_along_boundary(&polyline, &boundaries0[face_index0]);
-                        let on1 = runs_along_boundary(&polyline, &boundaries1[face_index1]);
+                        let already_shared = geom_loops_store0[face_index0]
+                            .iter()
+                            .flat_map(|w| w.iter())
+                            .filter(|edge| {
+                                geom_loops_store1[face_index1]
+                                    .iter()
+                                    .flat_map(|w| w.iter())
+                                    .any(|other| edge.id() == other.id())
+                            })
+                            .any(|edge| {
+                                let boundary = edge.curve();
+                                let (a, b) = intersection_curve.range_tuple();
+                                [0., 0.25, 0.5, 0.75, 1.].into_iter().all(|f| {
+                                    let p = intersection_curve.subs(a + (b - a) * f);
+                                    curve_parameter_with_tolerance(
+                                        &boundary,
+                                        p,
+                                        BOOLEAN_IDENTITY * (1. + p.to_vec().magnitude()),
+                                    )
+                                    .is_some()
+                                })
+                            });
+                        if already_shared {
+                            return Some(());
+                        }
+                        let on0 = runs_along_boundary(
+                            &polyline,
+                            &boundaries0[face_index0],
+                            BOOLEAN_IDENTITY,
+                        );
+                        let on1 = runs_along_boundary(
+                            &polyline,
+                            &boundaries1[face_index1],
+                            BOOLEAN_IDENTITY,
+                        );
                         crosses_seam |= on0 || on1;
                         let mut intersection_curve = intersection_curve.into();
                         let status = ShapesOpStatus::from_is_curve(&intersection_curve)?;
@@ -748,7 +797,7 @@ where
                             (false, true) => (status, status),
                             (false, false) => (status.not(), status),
                         };
-                        if polyline.front().near(&polyline.back()) {
+                        if polyline.front().near2(&polyline.back()) {
                             let poly_wire = create_independent_loop(polyline);
                             poly_loops_store0[face_index0].add_independent_loop(BoundaryWire::new(
                                 poly_wire.clone(),
@@ -887,6 +936,7 @@ where
 }
 
 mod coincident;
+pub(super) use coincident::curve_parameter_with_tolerance;
 
 #[cfg(test)]
 mod tests;
@@ -912,13 +962,17 @@ impl BoundaryPolyline {
     }
 
     fn splits_at(&self, before: Point3, point: Point3, after: Point3) -> bool {
-        let contains =
-            |p| self.bounds.contains(p) && self.curve.search_parameter(p, None, 1).is_some();
+        let contains = |p| {
+            self.bounds.contains(p)
+                && self.curve.windows(2).any(|segment| {
+                    distance_to_segment(p, segment[0], segment[1]) < BOOLEAN_IDENTITY
+                })
+        };
         // Samples along one boundary edge are not new vertices. Keep its endpoints and
         // contacts where the intersection enters, leaves or crosses that edge.
         contains(point)
-            && (point.near(&self.curve.front())
-                || point.near(&self.curve.back())
+            && (point.near2(&self.curve.front())
+                || point.near2(&self.curve.back())
                 || !contains(before.midpoint(point))
                 || !contains(point.midpoint(after)))
     }
@@ -945,14 +999,18 @@ where
     })
 }
 
-fn runs_along_boundary(polyline: &PolylineCurve, boundary: &[BoundaryPolyline]) -> bool {
+fn runs_along_boundary(
+    polyline: &PolylineCurve,
+    boundary: &[BoundaryPolyline],
+    precision: f64,
+) -> bool {
     let on_boundary = |p: Point3| {
         boundary.iter().any(|edge| {
             edge.bounds.contains(p)
                 && edge
                     .curve
                     .windows(2)
-                    .any(|seg| distance_to_segment(p, seg[0], seg[1]) < TOLERANCE)
+                    .any(|seg| distance_to_segment(p, seg[0], seg[1]) < precision)
         })
     };
     polyline
@@ -962,7 +1020,7 @@ fn runs_along_boundary(polyline: &PolylineCurve, boundary: &[BoundaryPolyline]) 
 
 fn distance_to_segment(p: Point3, a: Point3, b: Point3) -> f64 {
     let ab = b - a;
-    let t = (p - a).dot(ab) / ab.magnitude2().max(TOLERANCE2);
+    let t = (p - a).dot(ab) / ab.magnitude2().max(f64::MIN_POSITIVE);
     p.distance(a + ab * t.clamp(0.0, 1.0))
 }
 
@@ -991,7 +1049,12 @@ where
     S: ParametricSurface3D + SearchNearestParameter<D2, Point = Point3>,
 {
     let Some((w, e, mut kind)) = poly[index].search_parameter(pv.point()) else {
-        return Some(());
+        return coincident::insert_vertex(
+            &mut coincident::FaceLoops { geom, poly, index },
+            pv,
+            gv,
+            BOOLEAN_IDENTITY * (1. + gv.point().to_vec().magnitude()),
+        );
     };
     let mut parameter = None;
     if matches!(kind, ParameterKind::Inner(_)) {

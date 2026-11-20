@@ -117,6 +117,16 @@ pub fn include<'a>(
     boundaries: impl IntoIterator<Item = &'a PolylineCurve<Point2>>,
     c: Point2,
 ) -> bool {
+    include_with_tolerance(boundaries, c, TOLERANCE)
+}
+
+/// Domain inclusion with a boundary clearance in the polyline's coordinate system.
+/// Use a parameter-space clearance when the polylines are surface trim charts.
+pub fn include_with_tolerance<'a>(
+    boundaries: impl IntoIterator<Item = &'a PolylineCurve<Point2>>,
+    c: Point2,
+    clearance: f64,
+) -> bool {
     let t = 2.0 * std::f64::consts::PI * HashGen::hash1(c);
     let r = Vector2::new(f64::cos(t), f64::sin(t));
     boundaries
@@ -129,7 +139,7 @@ pub fn include<'a>(
             let s1 = r.x * b.y - r.y * b.x; // v times b
             let s2 = a.x * b.y - a.y * b.x; // a times b
             let x = s2 / (s1 - s0);
-            if x.so_small() && s0 * s1 < 0.0 {
+            if x.abs() <= clearance && s0 * s1 < 0.0 {
                 None
             } else if x > 0.0 && s0 <= 0.0 && s1 > 0.0 {
                 Some(counter + 1)
@@ -271,7 +281,7 @@ impl<P: ControlPoint<f64>> Cut for PolylineCurve<P> {
             PolylineCurve(v)
         } else {
             let n = t as usize;
-            if t.near(&(n as f64)) {
+            if t.near2(&(n as f64)) {
                 let mut v = Vec::new();
                 v.extend(&self[n..]);
                 self.truncate(n + 1);

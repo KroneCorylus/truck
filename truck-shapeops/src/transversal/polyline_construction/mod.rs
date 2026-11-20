@@ -1,18 +1,23 @@
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::collections::VecDeque;
-use truck_base::{cgmath64::*, tolerance::*};
+use truck_base::cgmath64::*;
 use truck_meshalgo::prelude::PolylineCurve;
 
 /// Joins the segments of a mesh interference, given as `(start, end)` pairs in any order, into
 /// polylines.
 ///
-/// Segment ends are identified by the cell of a grid `2 TOLERANCE` wide that contains them.
-/// The grid is absolute, not relative to the tessellation tolerance: the ends to be joined are
-/// the same point up to rounding, computed twice from neighbouring triangle pairs, and the
-/// identity has to agree with the `near` tests of the rest of the pipeline. A grid scaled to
-/// the tessellation would join distinct points of a coarse mesh.
-pub fn construct_polylines(lines: &[(Point3, Point3)]) -> Vec<PolylineCurve<Point3>> {
-    let mut graph: Graph = lines.iter().collect();
+/// Segment ends are identified on a grid `2 precision` wide. Neighbouring triangle pairs
+/// compute the same endpoint independently; the identity must resolve their roundoff without
+/// merging distinct intersections bounding a thin region.
+pub fn construct_polylines(
+    lines: &[(Point3, Point3)],
+    precision: f64,
+    join_roundoff: bool,
+) -> Vec<PolylineCurve<Point3>> {
+    let mut graph = Graph(HashMap::default(), precision, join_roundoff);
+    for &line in lines {
+        graph.add_edge(line);
+    }
     let mut res = Vec::new();
     while !graph.is_empty() {
         let (mut idx, node) = graph.get_one();
@@ -21,7 +26,7 @@ pub fn construct_polylines(lines: &[(Point3, Point3)]) -> Vec<PolylineCurve<Poin
             idx = idx0;
             wire.push_back(pt);
         }
-        let mut idx = PointIndex::from(wire[0]);
+        let mut idx = PointIndex::new(wire[0], precision);
         while let Some((idx0, pt)) = graph.get_a_next_node(idx) {
             idx = idx0;
             wire.push_front(pt);
@@ -35,10 +40,10 @@ pub fn construct_polylines(lines: &[(Point3, Point3)]) -> Vec<PolylineCurve<Poin
 #[derive(Clone, Debug, Copy, Hash, PartialEq, Eq)]
 struct PointIndex([i64; 3]);
 
-impl From<Point3> for PointIndex {
+impl PointIndex {
     #[inline(always)]
-    fn from(pt: Point3) -> PointIndex {
-        let idx = pt.add_element_wise(TOLERANCE) / (2.0 * TOLERANCE);
+    fn new(pt: Point3, precision: f64) -> PointIndex {
+        let idx = pt.add_element_wise(precision) / (2.0 * precision);
         PointIndex(idx.cast::<i64>().unwrap().into())
     }
 }
@@ -59,7 +64,7 @@ impl Node {
     }
 }
 
-struct Graph(HashMap<PointIndex, Node>);
+struct Graph(HashMap<PointIndex, Node>, f64, bool);
 
 impl std::ops::Deref for Graph {
     type Target = HashMap<PointIndex, Node>;
@@ -73,22 +78,42 @@ impl std::ops::DerefMut for Graph {
 }
 
 impl Graph {
-    fn add_half_edge(&mut self, pt0: Point3, pt1: Point3) {
-        let idx0 = pt0.into();
-        let idx1 = pt1.into();
-        if let Some(node) = self.get_mut(&idx0) {
-            node.adjacency.insert(idx1);
-        } else {
-            let mut set = HashSet::default();
-            set.insert(idx1);
-            self.insert(idx0, Node::new(pt0, set));
+    fn point_index(&mut self, point: Point3) -> PointIndex {
+        let index = PointIndex::new(point, self.1);
+        if self.contains_key(&index) {
+            return index;
         }
+        // Independently rounded endpoints can straddle a grid-cell boundary.
+        if self.2 {
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        let nearby =
+                            PointIndex([index.0[0] + dx, index.0[1] + dy, index.0[2] + dz]);
+                        if self
+                            .get(&nearby)
+                            .is_some_and(|node| node.coord.distance2(point) <= self.1 * self.1)
+                        {
+                            return nearby;
+                        }
+                    }
+                }
+            }
+        }
+        self.insert(index, Node::new(point, HashSet::default()));
+        index
     }
-
     fn add_edge(&mut self, line: (Point3, Point3)) {
-        if !line.0.near(&line.1) {
-            self.add_half_edge(line.0, line.1);
-            self.add_half_edge(line.1, line.0);
+        if line.0.distance2(line.1) <= self.1 * self.1 {
+            return;
+        }
+        let idx0 = self.point_index(line.0);
+        let idx1 = self.point_index(line.1);
+        if idx0 != idx1 {
+            self.get_mut(&idx0).unwrap().adjacency.insert(idx1);
+            self.get_mut(&idx1).unwrap().adjacency.insert(idx0);
+        } else if self[&idx0].adjacency.is_empty() {
+            self.remove(&idx0);
         }
     }
 
@@ -111,14 +136,6 @@ impl Graph {
             self.remove(&idx0);
         }
         Some((idx0, pt))
-    }
-}
-
-impl<'a> FromIterator<&'a (Point3, Point3)> for Graph {
-    fn from_iter<I: IntoIterator<Item = &'a (Point3, Point3)>>(iter: I) -> Graph {
-        let mut res = Graph(HashMap::default());
-        iter.into_iter().for_each(|line| res.add_edge(*line));
-        res
     }
 }
 

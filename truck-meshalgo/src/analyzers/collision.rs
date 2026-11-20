@@ -105,7 +105,7 @@ fn disjoint_bdbs(bdb0: &BoundingBox<Point3>, bdb1: &BoundingBox<Point3>) -> bool
         || bdb1.max()[2] < bdb0.min()[2]
 }
 
-fn collide_seg_triangle(seg: [Point3; 2], tri: [Point3; 3]) -> Option<Point3> {
+fn collide_seg_triangle(seg: [Point3; 2], tri: [Point3; 3], precise: bool) -> Option<Point3> {
     let ab = tri[1] - tri[0];
     let bc = tri[2] - tri[1];
     let ca = tri[0] - tri[2];
@@ -119,7 +119,16 @@ fn collide_seg_triangle(seg: [Point3; 2], tri: [Point3; 3]) -> Option<Point3> {
     let dotaqnor = aq.dot(nor);
     // A shared edge may land just off the other triangle's plane through rounding.
     // Classify its endpoints by distance before rejecting a same-side segment.
-    let tolerance = TOLERANCE * nor.magnitude();
+    let scale = seg
+        .iter()
+        .chain(&tri)
+        .map(|p| p.to_vec().magnitude())
+        .fold(1.0, f64::max);
+    let tolerance = if precise {
+        64.0 * f64::EPSILON * scale
+    } else {
+        TOLERANCE
+    } * nor.magnitude();
     let h = match (dotapnor.abs() < tolerance, dotaqnor.abs() < tolerance) {
         (true, true) => return None,
         (true, false) => seg[0],
@@ -139,14 +148,22 @@ fn collide_seg_triangle(seg: [Point3; 2], tri: [Point3; 3]) -> Option<Point3> {
 }
 
 fn collide_triangles(tri0: [Point3; 3], tri1: [Point3; 3]) -> Option<(Point3, Point3)> {
+    collide_triangles_with_precision(tri0, tri1, false)
+}
+
+fn collide_triangles_with_precision(
+    tri0: [Point3; 3],
+    tri1: [Point3; 3],
+    precise: bool,
+) -> Option<(Point3, Point3)> {
     let mut tuple = (None, None);
     [
-        collide_seg_triangle([tri0[0], tri0[1]], tri1),
-        collide_seg_triangle([tri0[1], tri0[2]], tri1),
-        collide_seg_triangle([tri0[2], tri0[0]], tri1),
-        collide_seg_triangle([tri1[0], tri1[1]], tri0),
-        collide_seg_triangle([tri1[1], tri1[2]], tri0),
-        collide_seg_triangle([tri1[2], tri1[0]], tri0),
+        collide_seg_triangle([tri0[0], tri0[1]], tri1, precise),
+        collide_seg_triangle([tri0[1], tri0[2]], tri1, precise),
+        collide_seg_triangle([tri0[2], tri0[0]], tri1, precise),
+        collide_seg_triangle([tri1[0], tri1[1]], tri0, precise),
+        collide_seg_triangle([tri1[1], tri1[2]], tri0, precise),
+        collide_seg_triangle([tri1[2], tri1[0]], tri0, precise),
     ]
     .into_iter()
     .for_each(|pt| match tuple {
@@ -244,6 +261,18 @@ fn for_each_close_pair(
             }
         }
     }
+}
+
+/// Interference with only roundoff-sized plane-distance classification.
+/// Unlike the model-space contact margin of [`Collision::extract_interference`], this
+/// preserves thin triangle crossings for subsequent exact-surface projection.
+pub fn precise_interference(poly0: &PolygonMesh, poly1: &PolygonMesh) -> Vec<(Point3, Point3)> {
+    let mut lines = Vec::new();
+    for_each_close_pair(poly0, poly1, |tri0, tri1| {
+        lines.extend(collide_triangles_with_precision(tri0, tri1, true));
+        ControlFlow::Continue(())
+    });
+    lines
 }
 
 fn collision(poly0: &PolygonMesh, poly1: &PolygonMesh) -> Vec<(Point3, Point3)> {

@@ -64,18 +64,42 @@ pub(super) fn coincidence<S>(
     polygon0: &PolygonMesh,
     surface1: &S,
     polygon1: &PolygonMesh,
-) -> Option<bool>
+) -> Option<(bool, f64)>
 where
     S: ParametricSurface3D + SearchNearestParameter<D2, Point = Point3>,
 {
-    let sense = |p: Point3, own: &S, other: &S| -> Option<bool> {
+    let sense = |p: Point3, own: &S, other: &S| -> Option<(bool, f64)> {
         let (u1, v1) = parameter(other, p, None)?;
-        if !other.subs(u1, v1).near(&p) {
+        let point = other.subs(u1, v1);
+        if !point.near(&p) {
             return None;
         }
         let (u0, v0) = parameter(own, p, None)?;
+        let flat = |s: &S, u, v| {
+            let n = s.normal(u, v);
+            [s.uuder(u, v), s.uvder(u, v), s.vvder(u, v)]
+                .into_iter()
+                .all(|d| n.dot(d).abs() <= TOLERANCE2)
+        };
+        let precision = if flat(own, u0, v0) && flat(other, u1, v1) {
+            let scale = 1.
+                + p.to_vec().magnitude()
+                + own.uder(u0, v0).magnitude()
+                + own.vder(u0, v0).magnitude()
+                + other.uder(u1, v1).magnitude()
+                + other.vder(u1, v1).magnitude();
+            (BOOLEAN_IDENTITY * scale).min(TOLERANCE)
+        } else {
+            TOLERANCE
+        };
+        let n = other.normal(u1, v1);
+        if n.dot(p - point).abs() > precision * n.magnitude() {
+            return None;
+        }
         let (n0, n1) = (own.normal(u0, v0), other.normal(u1, v1));
-        n0.cross(n1).so_small().then(|| n0.dot(n1) > 0.0)
+        n0.cross(n1)
+            .so_small()
+            .then(|| (n0.dot(n1) > 0.0, precision))
     };
     let mut senses = polygon0
         .positions()
@@ -87,8 +111,15 @@ where
                 .iter()
                 .map(|&p| sense(p, surface1, surface0)),
         );
-    let first = senses.next()??;
-    senses.all(|sense| sense == Some(first)).then_some(first)
+    let (first, mut precision) = senses.next()??;
+    for sense in senses {
+        let (same, tolerance) = sense?;
+        if same != first {
+            return None;
+        }
+        precision = precision.max(tolerance);
+    }
+    Some((first, precision))
 }
 
 /// Cuts the faces along each other's boundaries and marks their overlap.
@@ -101,20 +132,19 @@ pub(super) fn cut<C, S>(
     poly_faces: [&PolyFace; 2],
     same_normal: bool,
     overlap: [ShapesOpStatus; 2],
+    precision: f64,
 ) -> Option<()>
 where
     C: Cut<Point = Point3, Vector = Vector3> + SearchNearestParameter<D1, Point = Point3>,
     S: ParametricSurface3D + SearchNearestParameter<D2, Point = Point3>,
 {
     let periodic = surface.u_period().is_some() || surface.v_period().is_some();
+    unify_vertices(a, b, precision)?;
+    unify_vertices(b, a, precision)?;
     if periodic {
-        unify_vertices(a, b)?;
-        unify_vertices(b, a)?;
         add_chart_crossings(a, b, surface)?;
     } else {
-        unify_sampled_vertices(a, b)?;
-        unify_sampled_vertices(b, a)?;
-        add_spatial_crossings(a, b)?;
+        add_spatial_crossings(a, b, precision)?;
     }
     merge_shared_pieces(a, b, same_normal, periodic);
     let region_a = parameter_boundaries(poly_faces[0], surface, true)?;
@@ -131,37 +161,15 @@ where
     Some(())
 }
 
-fn unify_sampled_vertices<C>(from: &FaceLoops<'_, C>, into: &mut FaceLoops<'_, C>) -> Option<()>
-where C: Cut<Point = Point3, Vector = Vector3> + SearchNearestParameter<D1, Point = Point3> {
-    let mut vertices: Vec<(Vertex<Point3>, Vertex<Point3>)> = Vec::new();
-    for (w, wire) in from.poly[from.index].iter().enumerate() {
-        for (e, edge) in wire.iter().enumerate() {
-            if !vertices.iter().any(|(pv, _)| pv == edge.front()) {
-                let gv = from.geom[from.index][w][e].front().clone();
-                vertices.push((edge.front().clone(), gv));
-            }
-        }
-    }
-    for (pv, gv) in vertices {
-        let mut pemap = HashMap::default();
-        let Some((w, e, kind)) = into.poly.add_polygon_vertex(into.index, &pv, &mut pemap) else {
-            insert_vertex(into, &pv, &gv)?;
-            continue;
-        };
-        into.geom.add_geom_vertex(
-            (into.index, w, e),
-            &gv,
-            kind,
-            |curve| curve.search_nearest_parameter(gv.point(), None, 100),
-            &mut HashMap::default(),
-        )?;
-    }
-    Some(())
-}
-
 /// Puts a vertex on both boundaries where they cross.
-fn add_spatial_crossings<C>(a: &mut FaceLoops<'_, C>, b: &mut FaceLoops<'_, C>) -> Option<()>
-where C: Cut<Point = Point3, Vector = Vector3> + SearchNearestParameter<D1, Point = Point3> {
+fn add_spatial_crossings<C>(
+    a: &mut FaceLoops<'_, C>,
+    b: &mut FaceLoops<'_, C>,
+    precision: f64,
+) -> Option<()>
+where
+    C: Cut<Point = Point3, Vector = Vector3> + SearchNearestParameter<D1, Point = Point3>,
+{
     let mut points: Vec<Point3> = Vec::new();
     for (wa, wire_a) in a.poly[a.index].iter().enumerate() {
         for (ea, edge_a) in wire_a.iter().enumerate() {
@@ -183,8 +191,8 @@ where C: Cut<Point = Point3, Vector = Vector3> + SearchNearestParameter<D1, Poin
                     if same_ends {
                         let (a, b) = (edge_a.oriented_curve(), edge_b.oriented_curve());
                         if a.len() == b.len()
-                            && (a.iter().zip(b.iter()).all(|(p, q)| p.near(q))
-                                || a.iter().zip(b.iter().rev()).all(|(p, q)| p.near(q)))
+                            && (a.iter().zip(b.iter()).all(|(p, q)| p.near2(q))
+                                || a.iter().zip(b.iter().rev()).all(|(p, q)| p.near2(q)))
                         {
                             continue;
                         }
@@ -192,13 +200,15 @@ where C: Cut<Point = Point3, Vector = Vector3> + SearchNearestParameter<D1, Poin
                     let ends = [edge_a.front(), edge_a.back(), edge_b.front(), edge_b.back()];
                     for seg_a in edge_a.curve().windows(2) {
                         for seg_b in edge_b.curve().windows(2) {
-                            let Some(p) =
-                                segments_cross([seg_a[0], seg_a[1]], [seg_b[0], seg_b[1]])
-                            else {
+                            let Some(p) = segments_cross(
+                                [seg_a[0], seg_a[1]],
+                                [seg_b[0], seg_b[1]],
+                                precision,
+                            ) else {
                                 continue;
                             };
-                            if ends.iter().any(|v| v.point().near(&p))
-                                || points.iter().any(|q| q.near(&p))
+                            if ends.iter().any(|v| v.point().distance(p) <= precision)
+                                || points.iter().any(|q| q.distance(p) <= precision)
                             {
                                 continue;
                             }
@@ -210,29 +220,45 @@ where C: Cut<Point = Point3, Vector = Vector3> + SearchNearestParameter<D1, Poin
         }
     }
     for p in points {
-        let (pv, gv) = (Vertex::new(p), Vertex::new(p));
-        let mut pemap = HashMap::default();
-        let (wa, ea, kind_a) = a.poly.add_polygon_vertex(a.index, &pv, &mut pemap)?;
-        let (wb, eb, kind_b) = b.poly.add_polygon_vertex(b.index, &pv, &mut pemap)?;
+        let (wa, ea, _) = a.poly[a.index].search_parameter_with_tolerance(p, precision)?;
+        let (wb, eb, _) = b.poly[b.index].search_parameter_with_tolerance(p, precision)?;
         let curve_a = a.geom[a.index][wa][ea].curve();
         let curve_b = b.geom[b.index][wb][eb].curve();
         let s = curve_a.search_nearest_parameter(p, None, 100)?;
         let t = curve_b.search_nearest_parameter(p, None, 100)?;
-        let (s, t) = algo::curve::search_intersection_parameter(&curve_a, &curve_b, (s, t), 100)?;
-        gv.set_point(curve_a.subs(s));
-        let mut gemap = HashMap::default();
-        a.geom
-            .add_geom_vertex((a.index, wa, ea), &gv, kind_a, |_| Some(s), &mut gemap)?;
-        b.geom
-            .add_geom_vertex((b.index, wb, eb), &gv, kind_b, |_| Some(t), &mut gemap)?;
+        let Some((s, t)) =
+            algo::curve::search_intersection_parameter(&curve_a, &curve_b, (s, t), 100)
+        else {
+            continue;
+        };
+        if s < curve_a.range_tuple().0
+            || s > curve_a.range_tuple().1
+            || t < curve_b.range_tuple().0
+            || t > curve_b.range_tuple().1
+        {
+            continue;
+        }
+        let (da, db) = (curve_a.der(s), curve_b.der(t));
+        if da.cross(db).magnitude2() <= TOLERANCE2 * da.magnitude2() * db.magnitude2() {
+            continue;
+        }
+        let (pv, gv) = (Vertex::new(p), Vertex::new(curve_a.subs(s)));
+        insert_vertex(a, &pv, &gv, precision)?;
+        insert_vertex(b, &pv, &gv, precision)?;
     }
     Some(())
 }
 
 /// Puts the vertices of `from` that lie on the boundary of `into` onto that boundary, so both
 /// faces use the same vertex there.
-fn unify_vertices<C>(from: &FaceLoops<'_, C>, into: &mut FaceLoops<'_, C>) -> Option<()>
-where C: Cut<Point = Point3, Vector = Vector3> + SearchNearestParameter<D1, Point = Point3> {
+fn unify_vertices<C>(
+    from: &FaceLoops<'_, C>,
+    into: &mut FaceLoops<'_, C>,
+    tolerance: f64,
+) -> Option<()>
+where
+    C: Cut<Point = Point3, Vector = Vector3> + SearchNearestParameter<D1, Point = Point3>,
+{
     let mut vertices: Vec<(Vertex<Point3>, Vertex<Point3>)> = Vec::new();
     for (w, wire) in from.poly[from.index].iter().enumerate() {
         for (e, edge) in wire.iter().enumerate() {
@@ -243,15 +269,16 @@ where C: Cut<Point = Point3, Vector = Vector3> + SearchNearestParameter<D1, Poin
         }
     }
     for (pv, gv) in vertices {
-        insert_vertex(into, &pv, &gv)?;
+        insert_vertex(into, &pv, &gv, tolerance)?;
     }
     Some(())
 }
 
-fn insert_vertex<C>(
+pub(super) fn insert_vertex<C>(
     into: &mut FaceLoops<'_, C>,
     pv: &Vertex<Point3>,
     gv: &Vertex<Point3>,
+    tolerance: f64,
 ) -> Option<()>
 where
     C: Cut<Point = Point3, Vector = Vector3> + SearchNearestParameter<D1, Point = Point3>,
@@ -262,8 +289,15 @@ where
         .find_map(|(w, wire)| {
             wire.iter().enumerate().find_map(|(e, edge)| {
                 let curve = edge.curve();
-                let t = curve_parameter(&curve, gv.point())?;
-                let kind = ParameterKind::try_new(t, curve.range_tuple())?;
+                let point = gv.point();
+                let t = curve_parameter_with_tolerance(&curve, point, tolerance)?;
+                let kind = if point.distance(edge.absolute_front().point()) <= tolerance {
+                    ParameterKind::Front
+                } else if point.distance(edge.absolute_back().point()) <= tolerance {
+                    ParameterKind::Back
+                } else {
+                    ParameterKind::try_new(t, curve.range_tuple())?
+                };
                 Some((w, e, kind, t))
             })
         });
@@ -348,9 +382,11 @@ where
                     ];
                     for seg_a in chart_a.windows(2) {
                         for seg_b in chart_b.windows(2) {
-                            let Some(uv) =
-                                segments_cross([seg_a[0], seg_a[1]], [seg_b[0], seg_b[1]])
-                            else {
+                            let Some(uv) = segments_cross(
+                                [seg_a[0], seg_a[1]],
+                                [seg_b[0], seg_b[1]],
+                                BOOLEAN_IDENTITY,
+                            ) else {
                                 continue;
                             };
                             let p = surface.subs(uv.x, uv.y);
@@ -389,31 +425,42 @@ where
             return None;
         }
         let (pv, gv) = (Vertex::new(p), Vertex::new(p));
-        insert_vertex(a, &pv, &gv)?;
-        insert_vertex(b, &pv, &gv)?;
+        insert_vertex(a, &pv, &gv, TOLERANCE)?;
+        insert_vertex(b, &pv, &gv, TOLERANCE)?;
     }
     Some(())
 }
 
 /// Where two segments cross, if they do.
-fn segments_cross([a0, a1]: [Point3; 2], [b0, b1]: [Point3; 2]) -> Option<Point3> {
-    let (da, db, r) = (a1 - a0, b1 - b0, a0 - b0);
-    let (aa, bb, ab) = (da.dot(da), db.dot(db), da.dot(db));
-    let denom = aa * bb - ab * ab;
-    if denom <= TOLERANCE2 * aa * bb {
+fn segments_cross([a0, a1]: [Point3; 2], [b0, b1]: [Point3; 2], precision: f64) -> Option<Point3> {
+    let (da, db, r) = (a1 - a0, b1 - b0, b0 - a0);
+    let normal = da.cross(db);
+    let denom = normal.magnitude2();
+    if denom <= TOLERANCE2 * da.magnitude2() * db.magnitude2() {
         return None;
     }
-    let s = (ab * db.dot(r) - bb * da.dot(r)) / denom;
-    let t = (aa * db.dot(r) - ab * da.dot(r)) / denom;
+    let s = r.cross(db).dot(normal) / denom;
+    let t = r.cross(da).dot(normal) / denom;
     if !(0.0..=1.0).contains(&s) || !(0.0..=1.0).contains(&t) {
         return None;
     }
     let (p, q) = (a0 + da * s, b0 + db * t);
-    p.near(&q).then(|| p.midpoint(q))
+    (p.distance(q) <= precision).then(|| p.midpoint(q))
 }
 
 pub(super) fn curve_parameter<C>(curve: &C, point: Point3) -> Option<f64>
 where C: BoundedCurve<Point = Point3, Vector = Vector3> + SearchNearestParameter<D1, Point = Point3>
+{
+    curve_parameter_with_tolerance(curve, point, TOLERANCE)
+}
+
+pub(in crate::transversal) fn curve_parameter_with_tolerance<C>(
+    curve: &C,
+    point: Point3,
+    tolerance: f64,
+) -> Option<f64>
+where
+    C: BoundedCurve<Point = Point3, Vector = Vector3> + SearchNearestParameter<D1, Point = Point3>,
 {
     let (a, b) = curve.range_tuple();
     let mut t = curve
@@ -422,7 +469,7 @@ where C: BoundedCurve<Point = Point3, Vector = Vector3> + SearchNearestParameter
     // Intersection-curve searches return a leader parameter. Refine it on the exact curve.
     for _ in 0..20 {
         let delta = point - curve.subs(t);
-        if delta.so_small() {
+        if delta.magnitude2() <= tolerance * tolerance {
             return Some(t);
         }
         let tangent = curve.der(t);
@@ -432,7 +479,7 @@ where C: BoundedCurve<Point = Point3, Vector = Vector3> + SearchNearestParameter
         }
         t = next;
     }
-    curve.subs(t).near(&point).then_some(t)
+    (curve.subs(t).distance2(point) <= tolerance * tolerance).then_some(t)
 }
 
 fn contains_curve<C>(a: &C, b: &C) -> bool
@@ -474,7 +521,7 @@ fn merge_shared_pieces<C>(
                     let same_middle = if periodic {
                         contains_curve(&curve_a, &curve_b)
                     } else {
-                        midpoint(&edge_a.curve()).near(&midpoint(&edge_b.curve()))
+                        midpoint(&edge_a.curve()).near2(&midpoint(&edge_b.curve()))
                             || contains_curve(&curve_a, &curve_b)
                     };
                     let merge = edge_a.id() != edge_b.id()
@@ -565,8 +612,9 @@ where
             let (a, b) = poly.range_tuple();
             poly.subs(a.midpoint(b))
         };
-        parameter(surface, p, None)
-            .is_some_and(|uv| polyline_curve::include(region, Point2::from(uv)))
+        parameter(surface, p, None).is_some_and(|uv| {
+            polyline_curve::include_with_tolerance(region, Point2::from(uv), BOOLEAN_IDENTITY)
+        })
     };
     let mut pieces = Vec::new();
     for (w, wire) in from.poly[from.index].iter().enumerate() {

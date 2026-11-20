@@ -7,7 +7,7 @@ mod splitting;
 mod topology;
 mod volume;
 
-pub use collision::Collision;
+pub use collision::{precise_interference, Collision};
 pub use in_out_judge::IncludingPointInDomain;
 pub use point_cloud::WithPointCloud;
 pub use splitting::ExperimentalSplitters;

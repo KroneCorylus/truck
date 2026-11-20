@@ -452,7 +452,7 @@ impl<P, C> Edge<P, C> {
             return None;
         }
         let (t0, t1) = curve0.range_tuple();
-        if t < t0 + TOLERANCE || t1 - TOLERANCE < t {
+        if t < t0 + TOLERANCE2 || t1 - TOLERANCE2 < t {
             return None;
         }
         Some(self.pre_cut(vertex, curve0, t))

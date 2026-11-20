@@ -1,3 +1,4 @@
+use super::BOOLEAN_IDENTITY;
 use std::ops::RangeBounds;
 use truck_base::cgmath64::*;
 use truck_geometry::prelude::*;
@@ -70,7 +71,7 @@ where
             params1.push(p1);
             hints = Some((p0, p1));
         }
-        let (q, p0, p1) = match poly[0].near(&poly[len - 1]) {
+        let (q, p0, p1) = match poly[0].near2(&poly[len - 1]) {
             true => (polyline[0], params0[0], params1[0]),
             false => search((len - 1) as f64, hints)?,
         };
@@ -196,8 +197,43 @@ where
     S0: ParametricSurface3D + SearchNearestParameter<D2, Point = Point3>,
     S1: ParametricSurface3D + SearchNearestParameter<D2, Point = Point3>,
 {
-    let interferences = polygon0.extract_interference(polygon1);
-    let polylines = super::polyline_construction::construct_polylines(&interferences);
+    let interferences = precise_interference(polygon0, polygon1);
+    let scale = interferences
+        .iter()
+        .flat_map(|&(a, b)| [a, b])
+        .map(|p| p.to_vec().magnitude())
+        .fold(1., f64::max);
+    let precision = (1024. * f64::EPSILON * scale).clamp(BOOLEAN_IDENTITY, TOLERANCE);
+    let mut polylines =
+        super::polyline_construction::construct_polylines(&interferences, precision, true);
+    let original = super::polyline_construction::construct_polylines(
+        &polygon0.extract_interference(polygon1),
+        TOLERANCE,
+        false,
+    );
+    let sampling_precision = 64. * f64::EPSILON * scale;
+    let follows = |a: &PolylineCurve<Point3>, b: &PolylineCurve<Point3>| {
+        a.iter().all(|&p| {
+            b.windows(2).any(|seg| {
+                let d = seg[1] - seg[0];
+                let t = ((p - seg[0]).dot(d) / d.magnitude2()).clamp(0., 1.);
+                p.distance2(seg[0] + t * d) <= sampling_precision * sampling_precision
+            })
+        })
+    };
+    // Keep the existing sampling of unchanged paths; refine only topology the contact margin lost.
+    for poly in &mut polylines {
+        if let Some(old) = original.iter().find(|old| {
+            ((poly.front().distance(old.front()) <= precision
+                && poly.back().distance(old.back()) <= precision)
+                || (poly.front().distance(old.back()) <= precision
+                    && poly.back().distance(old.front()) <= precision))
+                && follows(poly, old)
+                && follows(old, poly)
+        }) {
+            *poly = old.clone();
+        }
+    }
     polylines
         .into_iter()
         .flat_map(|polyline| split_at_tangencies(&surface0, &surface1, polyline, tol))
@@ -408,7 +444,7 @@ where
         .iter()
         .map(|&point| sample(surface0, surface1, point, tol))
         .collect();
-    if samples[0].point.near(&samples[samples.len() - 1].point) {
+    if samples[0].point.near2(&samples[samples.len() - 1].point) {
         if let Some(i) = samples.iter().position(|sample| sample.singular) {
             samples.pop();
             samples.rotate_left(i);

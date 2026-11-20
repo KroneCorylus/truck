@@ -2,6 +2,7 @@
 
 use super::faces_classification::FacesClassification;
 use super::loops_store::*;
+use super::BOOLEAN_IDENTITY;
 use crate::alternative::Alternative;
 use rustc_hash::FxHashMap as HashMap;
 use std::ops::Deref;
@@ -22,17 +23,37 @@ fn create_parameter_boundary<C, S>(
 ) -> Option<PolylineCurve<Point2>>
 where
     C: BoundedCurve<Point = Point3> + ParameterDivision1D<Point = Point3>,
-    S: ParametricSurface<Point = Point3> + SearchParameter<D2, Point = Point3>,
+    S: ParametricSurface3D
+        + SearchParameter<D2, Point = Point3>
+        + SearchNearestParameter<D2, Point = Point3>,
 {
     let surface = face.surface();
     let pt = wire.front_vertex()?.point();
-    let p: Point2 = surface.search_parameter(pt, None, 100)?.into();
+    let p: Point2 = surface
+        .search_parameter(pt, None, 100)
+        .or_else(|| {
+            wire.vertex_iter().find_map(|v| {
+                let hint = surface.search_parameter(v.point(), None, 100)?;
+                surface.search_parameter(pt, Some(hint), 100)
+            })
+        })?
+        .into();
     let vec = wire.edge_iter().try_fold(vec![p], |mut vec, edge| {
         let poly = polys
             .entry(edge.id())
             .or_insert_with(|| match edge.curve() {
                 Alternative::FirstType(curve) => {
-                    PolylineCurve(curve.parameter_division(curve.range_tuple(), tol).1)
+                    let (a, b) = curve.range_tuple();
+                    let mut points = curve.parameter_division((a, b), tol).1;
+                    if points.len() == 2 {
+                        let middle = curve.subs(a.midpoint(b));
+                        if !middle.near2(&points[0].midpoint(points[1]))
+                            && surface.search_parameter(middle, None, 100).is_some()
+                        {
+                            points.insert(1, middle);
+                        }
+                    }
+                    PolylineCurve(points)
                 }
                 // A cut edge's leader already runs through solved intersection points, as densely
                 // as the `tol` meshes it was found in. Cuts may have interpolated its ends, so the
@@ -43,6 +64,15 @@ where
                     let mut points = vec![edge.absolute_front().point()];
                     points.extend(inner);
                     points.push(edge.absolute_back().point());
+                    if points.len() == 2 {
+                        let (a, b) = curve.range_tuple();
+                        let middle = curve.subs(a.midpoint(b));
+                        if !middle.near2(&points[0].midpoint(points[1]))
+                            && surface.search_parameter(middle, None, 100).is_some()
+                        {
+                            points.insert(1, middle);
+                        }
+                    }
                     PolylineCurve(points)
                 }
             });
@@ -87,7 +117,9 @@ fn divide_one_face<C, S>(
 ) -> Result<Vec<FaceWithShapesOpStatus<C, S>>, Diagnostic>
 where
     C: BoundedCurve<Point = Point3> + ParameterDivision1D<Point = Point3>,
-    S: ParametricSurface3D + SearchParameter<D2, Point = Point3>,
+    S: ParametricSurface3D
+        + SearchParameter<D2, Point = Point3>
+        + SearchNearestParameter<D2, Point = Point3>,
 {
     let (mut pre_faces, mut negative_wires) = (Vec::new(), Vec::new());
     let mut map = HashMap::default();
@@ -105,7 +137,7 @@ where
         let op = pre_faces
             .iter_mut()
             .filter(|face| {
-                face[0].poly.include(pt)
+                polyline_curve::include_with_tolerance([&face[0].poly], pt, BOOLEAN_IDENTITY)
                     && face[0]
                         .wire
                         .vertex_iter()
@@ -152,7 +184,9 @@ pub fn divide_faces<C, S>(
 ) -> Option<FacesClassification<Point3, AltCurve<C, S>, S>>
 where
     C: BoundedCurve<Point = Point3> + ParameterDivision1D<Point = Point3>,
-    S: ParametricSurface3D + SearchParameter<D2, Point = Point3>,
+    S: ParametricSurface3D
+        + SearchParameter<D2, Point = Point3>
+        + SearchNearestParameter<D2, Point = Point3>,
 {
     try_divide_faces(shell, loops_store, tol, |_, _| {}).ok()
 }
@@ -165,7 +199,9 @@ pub fn try_divide_faces<C, S>(
 ) -> Result<FacesClassification<Point3, AltCurve<C, S>, S>, Diagnostic>
 where
     C: BoundedCurve<Point = Point3> + ParameterDivision1D<Point = Point3>,
-    S: ParametricSurface3D + SearchParameter<D2, Point = Point3>,
+    S: ParametricSurface3D
+        + SearchParameter<D2, Point = Point3>
+        + SearchNearestParameter<D2, Point = Point3>,
 {
     let mut res = FacesClassification::default();
     shell

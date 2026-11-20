@@ -115,6 +115,45 @@ fn convert_shell<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     mut original: OriginalTopology<C, S>,
     sources: &HashMap<FaceID<S>, FaceID<S>>,
 ) -> Result<Shell<Point3, C, S>, Diagnostic> {
+    // A coincident-face cut and a transverse cut can name the same seam independently.
+    // Only sew opposite open edges with identical vertices and numerically identical curves.
+    let mut seams: HashMap<_, Vec<_>> = HashMap::default();
+    for edge in altshell.extract_boundaries().iter().flatten() {
+        let ends = (edge.front().id(), edge.back().id());
+        let reverse = (ends.1, ends.0);
+        let key = if seams.contains_key(&reverse) {
+            reverse
+        } else {
+            ends
+        };
+        seams.entry(key).or_default().push(edge.clone());
+    }
+    let mut aliases = HashMap::default();
+    for edges in seams.values_mut().filter(|edges| edges.len() == 2) {
+        if edges[0].front() != edges[1].back() || edges[0].back() != edges[1].front() {
+            continue;
+        }
+        edges.sort_by_key(|edge| {
+            (
+                !original.edges.contains_key(&edge.id()),
+                matches!(edge.curve(), Alternative::SecondType(_)),
+            )
+        });
+        let source = edges[0].curve();
+        let other = edges[1].curve();
+        let (a, b) = other.range_tuple();
+        if [0., 0.25, 0.5, 0.75, 1.].into_iter().all(|f| {
+            let p = other.subs(a + (b - a) * f);
+            loops_store::curve_parameter_with_tolerance(
+                &source,
+                p,
+                BOOLEAN_IDENTITY * (1. + p.to_vec().magnitude()),
+            )
+            .is_some()
+        }) {
+            aliases.insert(edges[1].id(), edges[0].absolute_clone());
+        }
+    }
     altshell
         .iter()
         .map(|face| {
@@ -124,6 +163,16 @@ fn convert_shell<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
                 .map(|wire| {
                     wire.iter()
                         .map(|edge| {
+                            let canonical = aliases.get(&edge.id()).map(|canonical| {
+                                if edge.orientation()
+                                    == (edge.absolute_front() == canonical.absolute_front())
+                                {
+                                    canonical.clone()
+                                } else {
+                                    canonical.inverse()
+                                }
+                            });
+                            let edge = canonical.as_ref().unwrap_or(edge);
                             let mapped = if let Some(mapped) = original.edges.get(&edge.id()) {
                                 mapped.clone()
                             } else {
@@ -197,15 +246,28 @@ pub(crate) fn try_smooth_leader<S: ShapeOpsSurface>(
         t += 1.0;
     }
     params.push(t1);
-    let mut points: Vec<Point3> = Vec::with_capacity(params.len());
-    for t in params {
-        let (p, _, _) = ic.search_triple(t, 100).ok_or_else(|| {
+    let point_at = |t| {
+        ic.search_triple(t, 100).map(|(p, _, _)| p).ok_or_else(|| {
             let mut e = Diagnostic::new(Code::ProjectionFailed, "boolean", "fit_curves");
             e.context.station = Some(t);
             e
-        })?;
+        })
+    };
+    let mut points: Vec<Point3> = Vec::with_capacity(params.len());
+    for &t in &params {
+        let p = point_at(t)?;
         if points.last().is_none_or(|q| !q.near(&p)) {
             points.push(p);
+        }
+    }
+    // Model-space sample thinning must not erase an entire short cut edge.
+    if points.len() < 2 {
+        points.clear();
+        for t in params {
+            let p = point_at(t)?;
+            if points.last().is_none_or(|q| !q.near2(&p)) {
+                points.push(p);
+            }
         }
     }
     let n = points.len();
@@ -433,9 +495,10 @@ fn process_boundaries<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
 /// the shells are meshed at `tol` to find which faces meet and where, and the edges are sampled
 /// at `tol` for dividing the faces and for the inside tests. The cut edges themselves are exact,
 /// interpolated through points on both surfaces, so `tol` does not enter the geometry of the
-/// result. Whether two points, or a point and a surface, coincide is decided by the global
-/// [`TOLERANCE`](truck_base::tolerance::TOLERANCE), the identity every geometry routine of
-/// truck uses; it is not a parameter of this function.
+/// result. Geometry searches use the global [`TOLERANCE`](truck_base::tolerance::TOLERANCE).
+/// Planar support coincidence and cut topology use numerical identity below that tolerance,
+/// preserving a `TOLERANCE`-wide gap or overlap. Curved support coincidence retains the
+/// geometry-search allowance. These identities are not parameters of this function.
 ///
 /// Loosening `tol` makes the operation faster and leaves the result unchanged as long as `tol`
 /// stays below the features of the faces: a `tol` above the radius of a circular edge collapses
