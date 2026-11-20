@@ -63,7 +63,13 @@ pub fn try_fill(wire: &Wire, tolerance: f64) -> Result<Face> {
         *curve.control_points_mut().next().unwrap() = start;
         *curve.control_points_mut().last().unwrap() = end;
     }
-    let [mut bottom, mut right, mut top, mut left]: [_; 4] = curves.try_into().unwrap();
+    let surface = coons(curves.try_into().unwrap())?;
+    Ok(Face::new(vec![wire.clone()], surface.into()))
+}
+
+pub(super) fn coons(curves: [BSplineCurve<Vector4>; 4]) -> Result<NurbsSurface<Vector4>> {
+    use errors::Error::InvalidFill;
+    let [mut bottom, mut right, mut top, mut left]: [_; 4] = curves;
     top.invert();
     left.invert();
     bottom.syncro_degree(&mut top);
@@ -123,13 +129,13 @@ pub fn try_fill(wire: &Wire, tolerance: f64) -> Result<Face> {
             }
         }
     }
-    Ok(Face::new(vec![wire.clone()], surface.into()))
+    Ok(surface)
 }
 
 // Multiplication by a positive linear scalar preserves the rational curve and its
 // parameterization, while giving every corner weight 1. Apply the Bernstein product
 // on each Bezier span so unequal endpoint weights work without a curve fit.
-fn unit_end_weights(curve: BSplineCurve<Vector4>) -> BSplineCurve<Vector4> {
+pub(super) fn unit_end_weights(curve: BSplineCurve<Vector4>) -> BSplineCurve<Vector4> {
     let (a, b) = (curve.front().w.recip(), curve.back().w.recip());
     if (a - b).abs() <= f64::EPSILON * a.abs().max(b.abs()) {
         let mut curve = curve;
@@ -159,7 +165,7 @@ fn unit_end_weights(curve: BSplineCurve<Vector4>) -> BSplineCurve<Vector4> {
         knots.transform(t - s, s);
         let next = BSplineCurve::new(knots, points);
         if let Some(result) = &mut result {
-            result.concat(&next);
+            *result = result.concat(&next);
         } else {
             result = Some(next);
         }

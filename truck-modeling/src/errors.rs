@@ -3,6 +3,9 @@ use thiserror::Error;
 /// Modeling errors
 #[derive(Debug, PartialEq, Eq, Error)]
 pub enum Error {
+    /// An unsupported or inconsistent G0 Boundary curve network.
+    #[error("Boundary: {0}")]
+    InvalidBoundary(String),
     /// An unsupported or inconsistent G0 Fill boundary.
     #[error("Fill: {0}")]
     InvalidFill(&'static str),
@@ -88,6 +91,7 @@ impl Error {
     /// Stable external error code. Display messages are not a machine-readable contract.
     pub fn code(&self) -> &'static str {
         match self {
+            Self::InvalidBoundary(..) => "TRUCK_MODELING_INVALID_BOUNDARY",
             Self::InvalidFill(..) => "TRUCK_MODELING_INVALID_FILL",
             Self::InvalidSweepTolerance => "TRUCK_MODELING_INVALID_SWEEP_TOLERANCE",
             Self::FixedSweepFold(..) => "TRUCK_MODELING_FIXED_SWEEP_FOLD",

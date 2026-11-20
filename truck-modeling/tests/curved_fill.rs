@@ -186,3 +186,19 @@ fn unsupported_boundaries_return_errors() {
         .to_string()
         .contains("endpoints"));
 }
+
+#[test]
+fn unequal_endpoint_weights_preserve_every_spline_span() {
+    let mut wire = polygon(&[[0., 0., 0.], [4., 0., 0.], [4., 4., 1.], [0., 4., 0.]]);
+    let curve = NurbsCurve::new(BSplineCurve::new(
+        KnotVec::from(vec![0., 0., 0., 0.4, 1., 1., 1.]),
+        vec![
+            Vector4::new(0., 0., 0., 2.),
+            Vector4::new(1., -1., 1., 1.),
+            Vector4::new(3., -1., 1., 1.5),
+            Vector4::new(12., 0., 0., 3.),
+        ],
+    ));
+    wire[0] = Edge::new(wire[0].front(), wire[0].back(), curve.into());
+    check_boundary(&wire);
+}

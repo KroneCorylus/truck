@@ -102,6 +102,7 @@ pub type Result<T> = std::result::Result<T, errors::Error>;
 pub mod builder;
 mod closed_sweep;
 mod curved_fill;
+mod boundary;
 /// declare errors
 pub mod errors;
 mod geom_impls;

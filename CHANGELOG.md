@@ -6,11 +6,18 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Add `builder::try_boundary`: one exact NURBS face through two ordered curve
+  families, split at their crossings and joined from compatible Coons spans.
+  Reversed curves and nonuniform crossing parameters are supported; invalid
+  networks return `TRUCK_MODELING_INVALID_BOUNDARY` diagnostics naming the pair.
+  Internal joins and neighbour conditions are G0 only; G1/G2 remain out of scope.
+  Retain every Bezier span when normalizing rational Fill endpoint weights.
+
 - Add `builder::try_fill`: an exact rational Coons NURBS face for closed three- or
   four-edge wires. Degree elevation and knot merging preserve boundary curves and
   input edge IDs for sewing; triangles collapse one parameter side. Unsupported
   counts, curve representations and non-positive weights return a coded error.
-  G0 continuity only; tangent constraints and Boundary curve networks remain future work.
+  G0 continuity only; tangent constraints remain future work.
 
 - Inward shelling removes convex cylindrical fillets whose radius is at most the wall
   thickness and their spherical corners when the exposed supports are planar. Surviving
