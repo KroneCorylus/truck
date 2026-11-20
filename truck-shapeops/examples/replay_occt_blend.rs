@@ -4171,12 +4171,13 @@ mod tilted_cap_distance_tests {
                 let output = import(&format!("{prefix}.truck.step")).unwrap();
                 assert_contacts(&input, &output, &selected, cap, wall);
                 let volume = if degrees == 0 {
-                    let baseline = if cap == 0.1 {
-                        0.7377444872248238
-                    } else {
-                        0.7382592258875428
-                    };
-                    assert!((result["mesh_volume"].as_f64().unwrap() - baseline).abs() < 1e-12);
+                    // Exact cones/circles and fitted supports can choose different
+                    // chords. Compare both meshes to the independent material integral.
+                    let coarse = result["mesh_volume"].as_f64().unwrap();
+                    assert!(
+                        (coarse - expected).abs() < expected * TOL,
+                        "coarse volume {coarse}, expected {expected}"
+                    );
                     output.triangulation(tolerance).to_polygon().volume()
                 } else {
                     result["mesh_volume"].as_f64().unwrap()

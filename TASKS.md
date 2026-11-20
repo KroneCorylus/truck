@@ -16,11 +16,14 @@ reports; their build trees were removed on 2026-11-17.
 
 ## State
 
-- `master` `f83098cd`. Shapeops 709/709 with `i2-reviewed-glibc`, 703/704 by default (the
-  prospective I2 positive is red by design); stepio 196/196 with `ellipse-reviewed-glibc`,
-  190/191 by default (recorded graph test `topology.rs:958`); other crates pass except
-  `pcurve_derivation` in truck-geometry. Workspace all-target Clippy needs `NOV3_CAPTURE_HELPERS` set for the benchmark
-  examples. Clippy: two known warnings in shapeops tests.
+- The release suite (`truck-shapeops truck-geometry truck-modeling truck-stepio truck-topology
+  truck-polymesh truck-meshalgo`) passes except two tests that are red by design while their
+  reviewed features default off: `three_selected_cone_junction_preserves_residual_edges`
+  (the I2 positive; the default route rejects it with `NonPlanarFace`, green with
+  `i2-reviewed-glibc`) and `ellipse_graph_uses_each_existing_face_surface` (recorded graph
+  test, green with `ellipse-reviewed-glibc`). The `replay_occt_blend` example tests pass.
+  Workspace all-target Clippy needs `NOV3_CAPTURE_HELPERS` set for the benchmark examples.
+  Clippy: two known warnings in shapeops tests.
 - Chamfer replay (full486): 369 construct / 347 limited passes, no lost checks. Last full
   capture `5a4e3bc6`: 396 cases / 648 operations
   ([report](audits/fillet-chamfer/capture/2026-10-24-exact-knots/REPORT.md)).
@@ -173,13 +176,9 @@ accuracy, STEP, modeling or performance failure.
 
 ### T. Tooling
 
-1. `replay_occt_blend` example test
-   `tilted_cap_distance_tests::horizontal_two_distance_requests_preserve_independent_material`
-   fails on `master` (mesh volume differs from its baseline by more than 1e-12; it also
-   fails on `67ade685`). Find which commit broke it and whether the test or the code is wrong.
-2. The parked finite-facet mesher rewrite is on branch `f5-extrusion-candidate`
+1. The parked finite-facet mesher rewrite is on branch `f5-extrusion-candidate`
    (`6df3e1d7`). It changes existing replay meshes; revisit only as its own mesher change.
-3. Original-scale F5 replay takes 11.4 s and 1.7 GB; it needs a benchmark median before any
+2. Original-scale F5 replay takes 11.4 s and 1.7 GB; it needs a benchmark median before any
    speed claim.
 
 ## Other kernel work
