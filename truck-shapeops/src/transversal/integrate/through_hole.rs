@@ -376,6 +376,10 @@ pub(super) fn subtract(
     Solid::try_new(target.boundaries().clone()).ok()?;
     Solid::try_new(tool.boundaries().clone()).ok()?;
     let mut shell = target_shell.clone();
+    let mut face_sources = target
+        .face_iter()
+        .map(|face| (face.id(), face.id()))
+        .collect::<rustc_hash::FxHashMap<_, _>>();
     let mut cap_boundaries: Vec<Option<Vec<Wire>>> = vec![None; shell.len()];
     let mut removed_material = false;
     for (cylinder, cutter) in &cutters {
@@ -430,12 +434,15 @@ pub(super) fn subtract(
             if !original.orientation() {
                 cap.invert();
             }
+            face_sources.remove(&original.id());
+            face_sources.insert(cap.id(), original.id());
             shell[index] = cap;
         }
     }
     Some(SubtractionResult {
         solid: Solid::try_new(vec![shell]).ok()?,
         removed_material,
+        face_sources,
     })
 }
 

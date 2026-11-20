@@ -407,6 +407,11 @@ fn divide_boundaries<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     })
 }
 
+struct FaceHistory<'a, S> {
+    faces: &'a mut HashMap<FaceID<S>, FaceID<S>>,
+    replace_unchanged: bool,
+}
+
 /// Cuts the complete boundaries `shell0` and `shell1` against each other and sorts the pieces into those inside the
 /// other solid (`[0]`) and those outside (`[1]`).
 ///
@@ -423,7 +428,7 @@ fn process_boundaries<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     meshes: [&[PolygonMesh]; 2],
     inverted: [bool; 2],
     intersection: bool,
-    history: &mut Option<&mut HashMap<FaceID<S>, FaceID<S>>>,
+    history: &mut Option<FaceHistory<'_, S>>,
 ) -> Result<(Shell<Point3, C, S>, bool), Diagnostic> {
     let [meshes0, meshes1] = meshes;
     let DividedBoundaries {
@@ -457,12 +462,15 @@ fn process_boundaries<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     let start = profile::now();
     let mut original = original;
     // Blend history records a replacement for every surviving operand face.
-    if history.is_some() {
+    if history
+        .as_ref()
+        .is_some_and(|history| history.replace_unchanged)
+    {
         original.faces.clear();
     }
     let converted = convert_shell(&shell, original, &sources)?;
     if let Some(history) = history {
-        history.extend(
+        history.faces.extend(
             shell
                 .iter()
                 .zip(&converted)
@@ -529,7 +537,7 @@ fn boolean<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     solid1: &Solid<Point3, C, S>,
     tol: f64,
     intersection: bool,
-    mut history: Option<&mut HashMap<FaceID<S>, FaceID<S>>>,
+    mut history: Option<FaceHistory<'_, S>>,
 ) -> Result<(Solid<Point3, C, S>, bool), Diagnostic> {
     let start = profile::now();
     let (poly0, meshes0, nesting0) =
@@ -538,24 +546,19 @@ fn boolean<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         components::triangulate_boundaries(solid1, tol).map_err(|e| e.operand(1))?;
     profile::lap(Stage::Triangulation, start);
     if solid0.boundaries().is_empty() || solid1.boundaries().is_empty() {
+        let solid = if intersection {
+            Solid::new(Vec::new())
+        } else if solid0.boundaries().is_empty() {
+            solid1.clone()
+        } else {
+            solid0.clone()
+        };
         if let Some(history) = &mut history {
-            history.extend(
-                solid0
-                    .face_iter()
-                    .chain(solid1.face_iter())
-                    .map(|face| (face.id(), face.id())),
-            );
+            history
+                .faces
+                .extend(solid.face_iter().map(|face| (face.id(), face.id())));
         }
-        return Ok((
-            if intersection {
-                Solid::new(Vec::new())
-            } else if solid0.boundaries().is_empty() {
-                solid1.clone()
-            } else {
-                solid0.clone()
-            },
-            false,
-        ));
+        return Ok((solid, false));
     }
     let shell0 = solid0.face_iter().cloned().collect();
     let shell1 = solid1.face_iter().cloned().collect();
@@ -614,6 +617,10 @@ pub struct SubtractionResult<C, S> {
     /// True for partial cuts, complete consumption, and newly created cavities.
     /// False for disjoint or contact-only cutters and either empty operand.
     pub removed_material: bool,
+    /// Exact output-face to operand-face correspondence. All general-solver faces are
+    /// included. The analytic through-hole path includes target faces but omits generated
+    /// bore walls, which can span several cutter-face domains.
+    pub face_sources: HashMap<FaceID<S>, FaceID<S>>,
 }
 
 /// Subtracts and reports material removal using the same face classification.
@@ -649,6 +656,55 @@ pub fn try_or<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     boolean(solid0, solid1, tol, false, None)
         .map(|(solid, _)| solid)
         .map_err(|e| e.operation("or"))
+}
+
+/// Intersection with exact output-face to operand-face correspondence.
+///
+/// Unchanged faces keep their IDs. Split faces map to the operand face they were cut from,
+/// including complemented operands. Coincident regions follow the solver's retained face.
+/// Clears `face_sources` on entry; its contents describe the result only on success.
+/// Uses the same tolerance and failure contract as [`try_and`].
+pub fn try_and_with_history<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+    solid0: &Solid<Point3, C, S>,
+    solid1: &Solid<Point3, C, S>,
+    tol: f64,
+    face_sources: &mut HashMap<FaceID<S>, FaceID<S>>,
+) -> Result<Solid<Point3, C, S>, Diagnostic> {
+    face_sources.clear();
+    boolean(
+        solid0,
+        solid1,
+        tol,
+        true,
+        Some(FaceHistory {
+            faces: face_sources,
+            replace_unchanged: false,
+        }),
+    )
+    .map(|(solid, _)| solid)
+    .map_err(|e| e.operation("and"))
+}
+
+/// Union with exact face correspondence, as in [`try_and_with_history`].
+pub fn try_or_with_history<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
+    solid0: &Solid<Point3, C, S>,
+    solid1: &Solid<Point3, C, S>,
+    tol: f64,
+    face_sources: &mut HashMap<FaceID<S>, FaceID<S>>,
+) -> Result<Solid<Point3, C, S>, Diagnostic> {
+    face_sources.clear();
+    boolean(
+        solid0,
+        solid1,
+        tol,
+        false,
+        Some(FaceHistory {
+            faces: face_sources,
+            replace_unchanged: false,
+        }),
+    )
+    .map(|(solid, _)| solid)
+    .map_err(|e| e.operation("or"))
 }
 
 /// Subtraction with stable diagnostics, including empty operands.
@@ -691,15 +747,30 @@ fn subtraction<C: ShapeOpsCurve<S> + 'static, S: ShapeOpsSurface + 'static>(
     if solid1.boundaries().is_empty() {
         return Ok(SubtractionResult {
             solid: try_or(solid0, solid1, tol)?,
+            face_sources: solid0
+                .face_iter()
+                .map(|face| (face.id(), face.id()))
+                .collect(),
             removed_material: false,
         });
     }
     let mut complement = solid1.clone();
     complement.not();
-    let (solid, removed_material) = boolean(solid0, &complement, tol, true, None)?;
+    let mut face_sources = HashMap::default();
+    let (solid, removed_material) = boolean(
+        solid0,
+        &complement,
+        tol,
+        true,
+        Some(FaceHistory {
+            faces: &mut face_sources,
+            replace_unchanged: false,
+        }),
+    )?;
     Ok(SubtractionResult {
         solid,
         removed_material,
+        face_sources,
     })
 }
 
@@ -710,5 +781,15 @@ pub(crate) fn union_with_history<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     tol: f64,
     history: &mut HashMap<FaceID<S>, FaceID<S>>,
 ) -> Result<Solid<Point3, C, S>, Diagnostic> {
-    boolean(a, b, tol, false, Some(history)).map(|(solid, _)| solid)
+    boolean(
+        a,
+        b,
+        tol,
+        false,
+        Some(FaceHistory {
+            faces: history,
+            replace_unchanged: true,
+        }),
+    )
+    .map(|(solid, _)| solid)
 }

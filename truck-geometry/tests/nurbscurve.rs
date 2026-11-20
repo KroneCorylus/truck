@@ -123,3 +123,36 @@ fn test_parameter_division() {
         assert!(dist < tol, "large distance: {dist}");
     }
 }
+
+#[test]
+fn low_order_batches_reuse_homogeneous_partials_with_scalar_arithmetic() {
+    let curve = NurbsCurve::new(BSplineCurve::new(
+        KnotVec::from(vec![0., 0., 0., 0., 0.4, 0.4, 1., 1., 1., 1.]),
+        vec![
+            Vector4::new(0., 1., 2., 1.),
+            Vector4::new(1., 3., -1., 0.7),
+            Vector4::new(2., -1., 3., 1.4),
+            Vector4::new(-1., 2., 1., 0.8),
+            Vector4::new(4., 1., -2., 1.2),
+            Vector4::new(5., 2., 3., 1.),
+        ],
+    ));
+    for t in [0., 0.1, 0.4 - 1.0e-9, 0.4, 0.4 + 1.0e-9, 0.8, 1.] {
+        for order in 0..=2 {
+            let batch = curve.ders(order, t);
+            assert_eq!(batch[0], curve.subs(t).to_vec());
+            if order >= 1 {
+                assert_eq!(batch[1], curve.der(t));
+            }
+            if order >= 2 {
+                assert_eq!(batch[2], curve.der2(t));
+            }
+        }
+        for order in 3..=4 {
+            let batch = curve.ders(order, t);
+            for n in 0..=order {
+                assert_eq!(batch[n], curve.der_n(n, t));
+            }
+        }
+    }
+}

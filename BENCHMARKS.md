@@ -341,8 +341,9 @@ What these measurements established:
 The `rebuild` cases use five samples and one operation per sample. The healing case
 checks that the complete compressed patch is unchanged. The threaded-plate case
 checks closed geometry and an analytic bore-and-groove volume outside the timer;
-the timer includes subtraction and source-surface searches for faces whose identities
-were not retained, reproducing the application naming workload. It uses four bores
+the timer includes subtraction and exact face-source lookups, reproducing the
+application naming workload. Preflight verifies that every result face maps to an
+operand face. It uses four bores
 of radius 3.4, groove depth 0.6 and pitch 1.25, with cutters extending beyond both caps.
 
 `rebuild::thread_surface_search` performs 32 unhinted point inversions on one native

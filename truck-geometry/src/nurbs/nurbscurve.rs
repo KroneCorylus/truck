@@ -503,7 +503,17 @@ impl<V: Homogeneous<Scalar = f64> + ControlPoint<f64, Diff = V>> ParametricCurve
     type Point = V::Point;
     type Vector = <V::Point as EuclideanSpace>::Diff;
     fn der_n(&self, n: usize, t: f64) -> Self::Vector { self.0.ders(n, t).rat_ders()[n] }
-    fn ders(&self, n: usize, t: f64) -> CurveDers<Self::Vector> { self.0.ders(n, t).rat_ders() }
+    fn ders(&self, n: usize, t: f64) -> CurveDers<Self::Vector> {
+        let raw = self.0.ders(n, t);
+        if n > 2 {
+            return raw.rat_ders();
+        }
+        let mut result = CurveDers::new(n);
+        for i in 0..=n {
+            result[i] = rat_der(&raw[..=i]);
+        }
+        result
+    }
     #[inline(always)]
     fn subs(&self, t: f64) -> Self::Point { self.0.subs(t).to_point() }
     #[inline(always)]

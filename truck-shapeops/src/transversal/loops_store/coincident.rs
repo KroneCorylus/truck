@@ -463,6 +463,11 @@ where
     C: BoundedCurve<Point = Point3, Vector = Vector3> + SearchNearestParameter<D1, Point = Point3>,
 {
     let (a, b) = curve.range_tuple();
+    for t in [a, b] {
+        if curve.subs(t).distance2(point) <= tolerance * tolerance {
+            return Some(t);
+        }
+    }
     let mut t = curve
         .search_nearest_parameter(point, None, 100)?
         .clamp(a, b);
@@ -744,5 +749,72 @@ mod tests {
         assert_eq!(coincidence(&own, &mesh, &other, &mesh), None);
         assert_eq!(own.nearest.load(Ordering::Relaxed), 0);
         assert_eq!(other.nearest.load(Ordering::Relaxed), 1);
+    }
+    #[derive(Clone, Debug)]
+    struct CountedLine {
+        line: Line<Point3>,
+        searches: Arc<AtomicUsize>,
+    }
+    impl ParametricCurve for CountedLine {
+        type Point = Point3;
+        type Vector = Vector3;
+        fn subs(&self, t: f64) -> Point3 { self.line.subs(t) }
+        fn der(&self, t: f64) -> Vector3 { self.line.der(t) }
+        fn der2(&self, t: f64) -> Vector3 { self.line.der2(t) }
+        fn der_n(&self, n: usize, t: f64) -> Vector3 { self.line.der_n(n, t) }
+        fn parameter_range(&self) -> ParameterRange { self.line.parameter_range() }
+    }
+    impl BoundedCurve for CountedLine {}
+    impl SearchNearestParameter<D1> for CountedLine {
+        type Point = Point3;
+        fn search_nearest_parameter<H: Into<SPHint1D>>(
+            &self,
+            p: Point3,
+            hint: H,
+            trials: usize,
+        ) -> Option<f64> {
+            self.searches.fetch_add(1, Ordering::Relaxed);
+            self.line.search_nearest_parameter(p, hint, trials)
+        }
+    }
+
+    #[test]
+    fn exact_curve_endpoints_skip_inverse_search_without_expanding_identity() {
+        let line = CountedLine {
+            line: Line(Point3::origin(), Point3::new(1., 0., 0.)),
+            searches: Arc::default(),
+        };
+        let tolerance = BOOLEAN_IDENTITY;
+        for t in [0., 1.] {
+            assert_eq!(
+                curve_parameter_with_tolerance(&line, line.subs(t), tolerance),
+                Some(t)
+            );
+        }
+        assert_eq!(line.searches.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            curve_parameter_with_tolerance(&line, Point3::new(0.5, 0., 0.), tolerance),
+            Some(0.5)
+        );
+        for p in [
+            Point3::new(0., 2. * tolerance, 0.),
+            Point3::new(1. + 2. * tolerance, 0., 0.),
+        ] {
+            assert_eq!(curve_parameter_with_tolerance(&line, p, tolerance), None);
+        }
+        assert_eq!(line.searches.load(Ordering::Relaxed), 3);
+        let circle = truck_modeling::Curve::Conic(Processor::new(TrimmedCurve::new(
+            UnitCircle::<Point3>::new(),
+            (0., std::f64::consts::TAU),
+        )));
+        assert_eq!(
+            curve_parameter_with_tolerance(&circle, circle.subs(0.), tolerance),
+            Some(0.)
+        );
+        let reversed = circle.inverse();
+        assert_eq!(
+            curve_parameter_with_tolerance(&reversed, reversed.subs(0.), tolerance),
+            Some(0.)
+        );
     }
 }

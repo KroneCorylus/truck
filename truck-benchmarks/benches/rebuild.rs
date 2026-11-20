@@ -94,25 +94,20 @@ fn threaded_plate() -> (Solid, Solid) {
 #[divan::bench(sample_count = 5, sample_size = 1)]
 fn threaded_plate_face_matching(bencher: Bencher) {
     let (plate, cutters) = threaded_plate();
-    let sources: Vec<_> = plate.face_iter().chain(cutters.face_iter()).collect();
-    let surfaces: Vec<_> = sources.iter().map(|f| f.surface()).collect();
+    let sources: Vec<_> = plate
+        .face_iter()
+        .chain(cutters.face_iter())
+        .map(|face| face.id())
+        .collect();
     let run = || {
-        let output =
-            truck_shapeops::try_subtract(black_box(&plate), black_box(&cutters), 0.02).unwrap();
-        let mut matched = 0;
-        for face in output.face_iter() {
-            if sources.iter().any(|f| f.id() == face.id()) {
-                matched += 1;
-                continue;
-            }
-            let point = face.vertex_iter().next().unwrap().point();
-            matched += surfaces
-                .iter()
-                .filter(|s| s.search_parameter(point, None, 100).is_some())
-                .count();
+        let result =
+            truck_shapeops::try_subtract_with_effect(black_box(&plate), black_box(&cutters), 0.02)
+                .unwrap();
+        assert_eq!(result.face_sources.len(), result.solid.face_iter().count());
+        for face in result.solid.face_iter() {
+            assert!(sources.contains(&result.face_sources[&face.id()]));
         }
-        black_box(matched);
-        output
+        result.solid
     };
     let (r, outer, height, pitch): (f64, f64, f64, f64) = (3.4, 4., 3., 1.25);
     let area = (outer.powi(2) - r.powi(2)) / 2.;

@@ -86,10 +86,10 @@ pub mod profile;
 pub use healing::{RobustSplitClosedEdgesAndFaces, SplitClosedEdgesAndFaces};
 mod transversal;
 pub use transversal::{
-    and, or, solid_components, subtract, subtract_with_effect, try_and, try_or,
-    try_solid_components, try_split_shell, try_split_shell_by_plane, try_subtract,
-    try_subtract_with_effect, try_trim_shell, FaceOrigin, ShapeOpsCurve, ShapeOpsSurface,
-    ShellPartition, SubtractionResult,
+    and, or, solid_components, subtract, subtract_with_effect, try_and, try_and_with_history,
+    try_or, try_or_with_history, try_solid_components, try_split_shell, try_split_shell_by_plane,
+    try_subtract, try_subtract_with_effect, try_trim_shell, FaceOrigin, ShapeOpsCurve,
+    ShapeOpsSurface, ShellPartition, SubtractionResult,
 };
 mod alternative;
 pub mod local;

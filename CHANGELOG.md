@@ -6,6 +6,18 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Expose exact Boolean split-face ancestry through `try_and_with_history`,
+  `try_or_with_history` and subtraction results, preserving unchanged topology IDs.
+  The app uses it to propagate names without geometric source matching. Analytic
+  through-hole results map retained target faces and modified caps; generated bore
+  walls still require source matching because they can span cutter-face domains.
+- Breaking: `SubtractionResult` has a new `face_sources` map from output face IDs to
+  operand face IDs. Destructure with `..` when unused; callers constructing it must
+  provide the known correspondence. Existing subtraction function signatures are unchanged.
+- Batch Newton curve-search derivatives without repeating homogeneous NURBS partials,
+  retaining the scalar evaluation arithmetic for orders zero through two. Check exact
+  boundary-curve endpoints before inverse searches with the same identity allowance.
+
 - Chamfer edge selections now construct unequal partial tangent rims with conflicting cap
   setbacks and complete concave notch rims in one call. Tangent sections precede planar
   bevel intersections, retaining source-face distance ordering across replaced edges.

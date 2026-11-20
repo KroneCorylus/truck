@@ -41,9 +41,9 @@ where
                 derivation: 0.,
             };
         }
-        let diff = curve.subs(t) - point;
-        let der = curve.der(t);
-        let der2 = curve.der2(t);
+        let ders = curve.ders(2, t);
+        let diff = C::Point::from_vec(ders[0]) - point;
+        let (der, der2) = (ders[1], ders[2]);
         CalcOutput {
             value: der.dot(diff),
             derivation: der2.dot(diff) + der.magnitude2(),
