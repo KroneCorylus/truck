@@ -352,3 +352,9 @@ cache is warmed by preflight, as in repeated Boolean and source-matching searche
 `rebuild::thread_surface_derivatives` evaluates 32 second-order derivative batches
 on the same kind of flank; preflight requires exact equality with independent partial
 calculations. Both use five samples and one batch per sample.
+
+`rebuild::bspline_span_search` performs 32 unsuccessful exact inversions just off
+an extruded cubic B-spline with 16 knot spans. This exercises the exhaustive
+knot-span retry seeds used by imported boundary projection. Preflight requires
+all searches to reject the off-surface points; immutable seed grids are warmed
+before the five one-operation samples, as during repeated boundary searches.

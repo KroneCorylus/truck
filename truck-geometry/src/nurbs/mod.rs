@@ -159,10 +159,22 @@ pub struct BSplineCurve<P> {
 ///     }
 /// }
 /// ```
-#[derive(Clone, PartialEq, Debug, Serialize, SelfSameGeometry)]
+#[derive(Clone, Debug, Serialize, SelfSameGeometry)]
 pub struct BSplineSurface<P> {
     knot_vecs: (KnotVec, KnotVec),
     control_points: Vec<Vec<P>>,
+    // Immutable clones share grids; mutations clear only their own cache.
+    #[serde(skip)]
+    ruled_searches: OnceLock<Arc<Vec<RangeSearch<P>>>>,
+}
+
+type SurfaceRange = ((f64, f64), (f64, f64));
+type RangeSearch<P> = (SurfaceRange, RuledSearch<P>);
+
+impl<P: PartialEq> PartialEq for BSplineSurface<P> {
+    fn eq(&self, other: &Self) -> bool {
+        self.knot_vecs == other.knot_vecs && self.control_points == other.control_points
+    }
 }
 
 /// NURBS curve
@@ -290,6 +302,7 @@ mod gaussian_elimination {
 
 // Collapse the affine parameter once per search and reuse the nonlinear basis for
 // both ends of every ruling. Rational surfaces supply homogeneous coefficients.
+#[cfg(test)]
 fn presearch_ruled<P: Copy, Q, V>(
     surface: &BSplineSurface<P>,
     point: Q,

@@ -194,3 +194,35 @@ fn thread_surface_derivatives(bencher: Bencher) {
         }
     });
 }
+
+#[divan::bench(sample_count = 5, sample_size = 1)]
+fn bspline_span_search(bencher: Bencher) {
+    let knots = KnotVec::uniform_knot(3, 16);
+    let count = knots.len() - 4;
+    let lower = BSplineCurve::new(
+        knots,
+        (0..count)
+            .map(|i| {
+                let x = i as f64 / (count - 1) as f64;
+                Point3::new(x, (3. * x).sin(), 0.)
+            })
+            .collect(),
+    );
+    let upper = lower.transformed(Matrix4::from_translation(Vector3::unit_z()));
+    let surface = BSplineSurface::homotopy(lower, upper);
+    let queries: Vec<_> = (0..32)
+        .map(|i| {
+            let u = 0.1 + 0.8 * i as f64 / 31.;
+            surface.subs(u, 0.4) + surface.normal(u, 0.4) * 0.01
+        })
+        .collect();
+    let run = || {
+        for &query in &queries {
+            assert!(black_box(&surface)
+                .search_parameter(black_box(query), None, 100)
+                .is_none());
+        }
+    };
+    run();
+    bencher.bench(run);
+}

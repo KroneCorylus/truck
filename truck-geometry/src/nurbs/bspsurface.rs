@@ -80,6 +80,7 @@ impl<P> BSplineSurface<P> {
         BSplineSurface {
             knot_vecs,
             control_points,
+            ruled_searches: OnceLock::new(),
         }
     }
 
@@ -128,6 +129,7 @@ impl<P> BSplineSurface<P> {
     /// Apply the given transformation to all control points.
     #[inline(always)]
     pub fn transform_control_points<F: FnMut(&mut P)>(&mut self, f: F) {
+        self.ruled_searches.take();
         self.control_points.iter_mut().flatten().for_each(f)
     }
 
@@ -182,12 +184,14 @@ impl<P> BSplineSurface<P> {
     /// Returns the mutable reference of the control point corresponding to index `(idx0, idx1)`.
     #[inline(always)]
     pub fn control_point_mut(&mut self, idx0: usize, idx1: usize) -> &mut P {
+        self.ruled_searches.take();
         &mut self.control_points[idx0][idx1]
     }
 
     /// Returns the iterator on all control points
     #[inline(always)]
     pub fn control_points_mut(&mut self) -> impl Iterator<Item = &mut P> {
+        self.ruled_searches.take();
         self.control_points.iter_mut().flatten()
     }
     /// Returns the degrees of B-spline surface
@@ -268,6 +272,7 @@ impl<P> BSplineSurface<P> {
     /// ```
     pub fn swap_axes(&mut self) -> &mut Self
     where P: Clone {
+        self.ruled_searches.take();
         let knot_vec = self.knot_vecs.0.clone();
         self.knot_vecs.0 = self.knot_vecs.1.clone();
         self.knot_vecs.1 = knot_vec;
@@ -647,6 +652,7 @@ impl<P: ControlPoint<f64>> ParametricSurface for BSplineSurface<P> {
         let BSplineSurface {
             knot_vecs: (ref uknot_vec, ref vknot_vec),
             ref control_points,
+            ..
         } = self;
         let basis0 = uknot_vec.bspline_basis_functions(degree0, m, u);
         let basis1 = vknot_vec.bspline_basis_functions(degree1, n, v);
@@ -743,6 +749,7 @@ impl<P: ControlPoint<f64> + Tolerance> BSplineSurface<P> {
     /// assert_eq!(bspsurface.uknot_vec().len(), org_surface.uknot_vec().len() + 4);
     /// ```
     pub fn add_uknot(&mut self, x: f64) -> &mut Self {
+        self.ruled_searches.take();
         let k = self.udegree();
         let n0 = self.control_points.len();
         let n1 = self.control_points[0].len();
@@ -794,6 +801,7 @@ impl<P: ControlPoint<f64> + Tolerance> BSplineSurface<P> {
     /// assert_eq!(bspsurface.vknot_vec().len(), org_surface.vknot_vec().len() + 4);
     /// ```
     pub fn add_vknot(&mut self, x: f64) -> &mut Self {
+        self.ruled_searches.take();
         if x < self.knot_vecs.1[0] {
             self.knot_vecs.1.add_knot(x);
             self.control_points
@@ -856,6 +864,7 @@ impl<P: ControlPoint<f64> + Tolerance> BSplineSurface<P> {
     /// assert!(bspsurface.near2_as_surface(&org_surface));
     /// ```
     pub fn try_remove_uknot(&mut self, idx: usize) -> Result<&mut Self> {
+        self.ruled_searches.take();
         let k = self.udegree();
         let knot_vec = self.uknot_vec();
         let n = self.control_points.len();
@@ -926,6 +935,7 @@ impl<P: ControlPoint<f64> + Tolerance> BSplineSurface<P> {
     /// ```
     #[inline(always)]
     pub fn remove_uknot(&mut self, idx: usize) -> &mut Self {
+        self.ruled_searches.take();
         let _ = self.try_remove_uknot(idx);
         self
     }
@@ -954,6 +964,7 @@ impl<P: ControlPoint<f64> + Tolerance> BSplineSurface<P> {
     /// assert_eq!(bspsurface.vknot_vec().len(), org_surface.vknot_vec().len() + 1);
     /// ```
     pub fn try_remove_vknot(&mut self, idx: usize) -> Result<&mut Self> {
+        self.ruled_searches.take();
         let (_, k) = self.degrees();
         let knot_vec = self.vknot_vec();
         let n = self.control_points[0].len();
@@ -1025,6 +1036,7 @@ impl<P: ControlPoint<f64> + Tolerance> BSplineSurface<P> {
     /// ```
     #[inline(always)]
     pub fn remove_vknot(&mut self, idx: usize) -> &mut Self {
+        self.ruled_searches.take();
         let _ = self.try_remove_vknot(idx);
         self
     }
@@ -1049,6 +1061,7 @@ impl<P: ControlPoint<f64> + Tolerance> BSplineSurface<P> {
     /// assert!(bspsurface.near2_as_surface(&org_surface));
     /// ```
     pub fn elevate_vdegree(&mut self) -> &mut Self {
+        self.ruled_searches.take();
         let mut new_knot_vec = KnotVec::new();
         for (i, vec) in self.control_points.iter_mut().enumerate() {
             let knot_vec = self.knot_vecs.1.clone();
@@ -1084,6 +1097,7 @@ impl<P: ControlPoint<f64> + Tolerance> BSplineSurface<P> {
     /// assert!(bspsurface.near2_as_surface(&org_surface));
     /// ```
     pub fn elevate_udegree(&mut self) -> &mut Self {
+        self.ruled_searches.take();
         self.swap_axes();
         self.elevate_vdegree();
         self.swap_axes();
@@ -1110,6 +1124,7 @@ impl<P: ControlPoint<f64> + Tolerance> BSplineSurface<P> {
     /// assert!(bspsurface.near2_as_surface(&org_surface));
     /// ```
     pub fn syncro_uvdegrees(&mut self) -> &mut Self {
+        self.ruled_searches.take();
         if self.udegree() > self.vdegree() {
             for _ in 0..(self.udegree() - self.vdegree()) {
                 self.elevate_vdegree();
@@ -1144,6 +1159,7 @@ impl<P: ControlPoint<f64> + Tolerance> BSplineSurface<P> {
     /// assert!(bspsurface.near2_as_surface(&org_surface));
     /// ```
     pub fn syncro_uvknots(&mut self) -> &mut Self {
+        self.ruled_searches.take();
         self.knot_vecs.0.normalize();
         self.knot_vecs.1.normalize();
         let mut i = 0;
@@ -1218,6 +1234,7 @@ impl<P: ControlPoint<f64> + Tolerance> BSplineSurface<P> {
     /// }
     /// ```
     pub fn ucut(&mut self, u: f64) -> BSplineSurface<P> {
+        self.ruled_searches.take();
         let degree = self.udegree();
 
         let idx = match self.uknot_vec().floor(u) {
@@ -1293,6 +1310,7 @@ impl<P: ControlPoint<f64> + Tolerance> BSplineSurface<P> {
     /// }
     /// ```
     pub fn vcut(&mut self, v: f64) -> BSplineSurface<P> {
+        self.ruled_searches.take();
         self.swap_axes();
         let mut res = self.ucut(v);
         self.swap_axes();
@@ -1531,6 +1549,7 @@ impl<P: ControlPoint<f64> + Tolerance> BSplineSurface<P> {
     /// Normalizes the knot vectors
     #[inline(always)]
     pub fn knot_normalize(&mut self) -> &mut Self {
+        self.ruled_searches.take();
         self.knot_vecs.0.normalize();
         self.knot_vecs.1.normalize();
         self
@@ -1539,6 +1558,7 @@ impl<P: ControlPoint<f64> + Tolerance> BSplineSurface<P> {
     /// Translates the knot vectors.
     #[inline(always)]
     pub fn knot_translate(&mut self, x: f64, y: f64) -> &mut Self {
+        self.ruled_searches.take();
         self.knot_vecs.0.translate(x);
         self.knot_vecs.1.translate(y);
         self
@@ -1546,6 +1566,7 @@ impl<P: ControlPoint<f64> + Tolerance> BSplineSurface<P> {
 
     /// Removes knots in order from the back
     pub fn optimize(&mut self) -> &mut Self {
+        self.ruled_searches.take();
         loop {
             let (n0, n1) = (self.knot_vecs.0.len(), self.knot_vecs.1.len());
             let mut flag = true;
@@ -1763,18 +1784,42 @@ where
             [true, _] => Some(LinearAxis::U),
             _ => None,
         };
-        match axis {
-            Some(axis) => presearch_ruled(
-                self,
-                point,
-                range,
-                axis,
-                EuclideanSpace::to_vec,
-                <P as EuclideanSpace>::from_vec,
+        let Some(axis) = axis else {
+            return algo::surface::presearch(self, point, range, PRESEARCH_DIVISION);
+        };
+        let prepare = |range| {
+            prepare_ruled(self, range, axis, EuclideanSpace::to_vec).map(|search| RuledSearch {
+                axis: search.axis,
+                samples: search
+                    .samples
+                    .into_iter()
+                    .map(|pair| pair.map(<P as EuclideanSpace>::from_vec))
+                    .collect(),
+            })
+        };
+        let searches = self.ruled_searches.get_or_init(|| {
+            let (us, _) = self.uknot_vec().to_single_multi();
+            let (vs, _) = self.vknot_vec().to_single_multi();
+            let spans = us
+                .windows(2)
+                .flat_map(|u| vs.windows(2).map(move |v| ((u[0], u[1]), (v[0], v[1]))));
+            Arc::new(
+                std::iter::once(self.range_tuple())
+                    .chain(spans)
+                    .filter_map(|range| prepare(range).map(|search| (range, search)))
+                    .collect(),
             )
-            .unwrap_or_else(|| algo::surface::presearch(self, point, range, PRESEARCH_DIVISION)),
-            None => algo::surface::presearch(self, point, range, PRESEARCH_DIVISION),
-        }
+        });
+        let prepared;
+        let search = if let Some((_, search)) = searches.iter().find(|(r, _)| *r == range) {
+            Some(search)
+        } else {
+            prepared = prepare(range);
+            prepared.as_ref()
+        };
+        search
+            .and_then(|search| search.search(point, range, |p| p))
+            .unwrap_or_else(|| algo::surface::presearch(self, point, range, PRESEARCH_DIVISION))
     }
 }
 
@@ -2019,6 +2064,7 @@ macro_rules! impl_mat_multi {
         impl Mul<BSplineSurface<$vector>> for $matrix {
             type Output = BSplineSurface<$vector>;
             fn mul(self, mut spline: BSplineSurface<$vector>) -> Self::Output {
+                spline.ruled_searches.take();
                 spline
                     .control_points
                     .iter_mut()
@@ -2060,6 +2106,7 @@ where M: Transform<P>
 {
     #[inline(always)]
     fn transform_by(&mut self, trans: M) {
+        self.ruled_searches.take();
         self.control_points
             .iter_mut()
             .flatten()
@@ -2189,4 +2236,157 @@ fn test_include_bspcurve3() {
     assert!(surface.include(&curve));
     *curve.control_point_mut(2) += Vector3::new(0.0, 0.0, 0.001);
     assert!(!surface.include(&curve));
+}
+
+#[cfg(test)]
+mod ruled_search_cache_tests {
+    use super::*;
+
+    fn ribbon() -> BSplineSurface<Point3> {
+        let lower = BSplineCurve::new(
+            KnotVec::from(vec![0., 0., 0., 0.3, 0.7, 1., 1., 1.]),
+            vec![
+                Point3::new(1., 0., 0.),
+                Point3::new(1., 0.4, 0.1),
+                Point3::new(0.6, 0.8, 0.2),
+                Point3::new(0.2, 1., 0.3),
+                Point3::new(0., 1., 0.4),
+            ],
+        );
+        let upper = lower.transformed(Matrix4::from_translation(Vector3::new(0.1, 0.2, 0.7)));
+        BSplineSurface::homotopy(lower, upper)
+    }
+
+    fn check(surface: &BSplineSurface<Point3>, axis: algo::surface::LinearAxis) {
+        let mut ranges = vec![
+            surface.range_tuple(),
+            ((0.1, 0.8), (0.2, 0.9)),
+            ((-0.1, 1.1), (-0.2, 1.2)),
+        ];
+        let (us, _) = surface.uknot_vec().to_single_multi();
+        let (vs, _) = surface.vknot_vec().to_single_multi();
+        ranges.extend(
+            us.windows(2)
+                .flat_map(|u| vs.windows(2).map(move |v| ((u[0], u[1]), (v[0], v[1])))),
+        );
+        for range in ranges {
+            for u in [0., 0.3, 0.53, 0.7, 1.] {
+                for v in [0., 0.4, 1.] {
+                    let point = surface.subs(u, v);
+                    for query in [point, point + surface.normal(u, v) * 0.1] {
+                        let expected = presearch_ruled(
+                            surface,
+                            query,
+                            range,
+                            axis,
+                            EuclideanSpace::to_vec,
+                            <Point3 as EuclideanSpace>::from_vec,
+                        )
+                        .unwrap_or_else(|| {
+                            algo::surface::presearch(surface, query, range, PRESEARCH_DIVISION)
+                        });
+                        assert_eq!(surface.presearch(query, range), expected);
+                        let fresh = BSplineSurface::new(
+                            surface.knot_vecs.clone(),
+                            surface.control_points.clone(),
+                        );
+                        assert_eq!(
+                            surface.search_parameter(query, SPHint2D::Range(range.0, range.1), 100),
+                            fresh.search_parameter(query, SPHint2D::Range(range.0, range.1), 100)
+                        );
+                        assert_eq!(
+                            surface.search_nearest_parameter(
+                                query,
+                                SPHint2D::Range(range.0, range.1),
+                                100
+                            ),
+                            fresh.search_nearest_parameter(
+                                query,
+                                SPHint2D::Range(range.0, range.1),
+                                100
+                            )
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn span_grids_are_reused_without_changing_seeds_or_searches() {
+        for swapped in [false, true] {
+            let mut surface = ribbon();
+            let axis = if swapped {
+                surface.swap_axes();
+                algo::surface::LinearAxis::U
+            } else {
+                algo::surface::LinearAxis::V
+            };
+            assert!(surface.ruled_searches.get().is_none());
+            check(&surface, axis);
+            let prepared = surface.ruled_searches.get().unwrap().clone();
+            assert_eq!(prepared.len(), 4);
+            check(&surface, axis);
+            assert!(Arc::ptr_eq(
+                &prepared,
+                surface.ruled_searches.get().unwrap()
+            ));
+            assert!(Arc::ptr_eq(
+                &prepared,
+                surface.clone().ruled_searches.get().unwrap()
+            ));
+            assert_eq!(
+                surface,
+                BSplineSurface::new(surface.knot_vecs.clone(), surface.control_points.clone())
+            );
+        }
+    }
+
+    #[test]
+    fn mutations_invalidate_only_the_changed_surfaces_grids() {
+        let surface = ribbon();
+        surface.presearch(surface.subs(0.3, 0.4), surface.range_tuple());
+        macro_rules! mutation {
+            ($name:ident $(, $arg:expr)*) => {{
+                let mut changed = surface.clone();
+                let _ = changed.$name($($arg),*);
+                assert!(changed.ruled_searches.get().is_none(), stringify!($name));
+                assert!(surface.ruled_searches.get().is_some());
+                let fresh = BSplineSurface::new(changed.knot_vecs.clone(), changed.control_points.clone());
+                let point = changed.subs(0.3, 0.4);
+                assert_eq!(changed.search_parameter(point, None, 100), fresh.search_parameter(point, None, 100));
+            }};
+        }
+        mutation!(transform_control_points, |p| *p += Vector3::unit_x());
+        mutation!(control_point_mut, 0, 0);
+        mutation!(control_points_mut);
+        mutation!(swap_axes);
+        mutation!(add_uknot, 0.4);
+        mutation!(add_vknot, 0.4);
+        mutation!(try_remove_uknot, 3);
+        mutation!(try_remove_vknot, 0);
+        mutation!(remove_uknot, 0);
+        mutation!(remove_vknot, 0);
+        mutation!(elevate_udegree);
+        mutation!(elevate_vdegree);
+        mutation!(syncro_uvdegrees);
+        mutation!(syncro_uvknots);
+        mutation!(ucut, 0.6);
+        mutation!(vcut, 0.6);
+        mutation!(knot_normalize);
+        mutation!(knot_translate, 0.1, 0.2);
+        mutation!(optimize);
+        mutation!(invert);
+        mutation!(transform_by, Matrix4::from_translation(Vector3::unit_x()));
+        let vectors = BSplineSurface::new(
+            surface.knot_vecs.clone(),
+            surface
+                .control_points
+                .iter()
+                .map(|row| row.iter().map(|p| EuclideanSpace::to_vec(*p)).collect())
+                .collect(),
+        );
+        vectors.ruled_searches.get_or_init(|| Arc::new(Vec::new()));
+        assert!((2. * vectors).ruled_searches.get().is_none());
+    }
 }

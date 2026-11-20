@@ -198,10 +198,10 @@ accuracy, STEP, modeling or performance failure.
   assigned to a side).
 - **Sweep corners on curved or closed paths.** Open line-only paths get bisector miters;
   curved and closed paths with corners still return `PathNotSmooth`.
-- **Rebuild hot spots.** The modeled threaded plate rebuilds in 0.92 s, coupler 0.57 s and
-  stud 0.31 s, all under the app's 1 s target. The bag compression nut is still 1.18 s.
-  Generated analytic bore walls still use geometric source matching instead of exact
-  ancestry. Notes: `target/thread-rebuild-20261120/summary.txt`.
+- **Rebuild hot spots.** All corpus parts rebuild under the app's 1 s target: threaded plate
+  0.93 s, nut 0.85 s, coupler 0.57 s, stud 0.31 s. Generated analytic bore walls still use
+  geometric source matching instead of exact ancestry. Notes:
+  `target/nut-rebuild-20261120/summary.txt`.
 - **Boolean performance** (through-holes already use the analytic path in
   `transversal/integrate/through_hole.rs`). Measure each with `truck-benchmarks` first:
   1. Exact `Line`/`Conic` cut edges for elementary surface pairs in general booleans, instead

@@ -109,14 +109,14 @@ impl<V> NurbsSurface<V> {
     #[inline(always)]
     pub fn control_point_mut(&mut self, idx0: usize, idx1: usize) -> &mut V {
         self.1.take();
-        &mut self.0.control_points[idx0][idx1]
+        self.0.control_point_mut(idx0, idx1)
     }
 
     /// Returns the iterator on all control points
     #[inline(always)]
     pub fn control_points_mut(&mut self) -> impl Iterator<Item = &mut V> {
         self.1.take();
-        self.0.control_points.iter_mut().flatten()
+        self.0.control_points_mut()
     }
     /// Returns the degrees of B-spline surface
     /// # Examples
@@ -207,6 +207,7 @@ impl<V: Homogeneous<Scalar = f64>> NurbsSurface<V> {
         let BSplineSurface {
             knot_vecs,
             control_points,
+            ..
         } = surface;
         if control_points.len() != weights.len() {
             return Err(Error::DifferentLength);
@@ -850,11 +851,7 @@ where M: Copy + std::ops::Mul<V, Output = V>
     #[inline(always)]
     fn transform_by(&mut self, trans: M) {
         self.1.take();
-        self.0
-            .control_points
-            .iter_mut()
-            .flatten()
-            .for_each(move |v| *v = trans * *v)
+        self.0.transform_control_points(move |v| *v = trans * *v)
     }
 }
 
@@ -908,10 +905,7 @@ impl<V: Homogeneous<Scalar = f64>> From<BSplineSurface<V::Point>> for NurbsSurfa
             .into_iter()
             .map(|vec| vec.into_iter().map(|p| V::from_point(p)).collect())
             .collect();
-        Self::new(BSplineSurface {
-            knot_vecs: bsp.knot_vecs,
-            control_points,
-        })
+        Self::new(BSplineSurface::new_unchecked(bsp.knot_vecs, control_points))
     }
 }
 

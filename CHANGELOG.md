@@ -6,6 +6,15 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Reuse ruled B-spline surface search grids for the full domain and knot-span
+  retries across immutable clones. Mutation invalidates the changed surface's
+  grids; restricted-range sampling, seed order, Newton solves, serialization and
+  geometric tolerances are unchanged.
+- Breaking: `BSplineSurface<P>` now requires `P: Send + Sync` for both `Send` and
+  `Sync`, instead of each respective bound, because prepared grids are shared.
+  Use control points implementing both traits; the app's `Point2`, `Point3` and
+  `Vector4` types already do. Constructors and ordinary method signatures are unchanged.
+
 - Add `builder::try_boundary`: one exact NURBS face through two ordered curve
   families, split at their crossings and joined from compatible Coons spans.
   Reversed curves and nonuniform crossing parameters are supported; invalid
