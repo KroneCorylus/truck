@@ -203,3 +203,15 @@ fn planar_roundoff_uses_the_same_identity_for_supports_and_boundaries() {
         );
     }
 }
+
+#[test]
+fn rib_joins_a_slot_wall_carrying_solver_roundoff() {
+    // The rib and wall planes agree only to about 1e-11, less than the contact identity but
+    // more than the roundoff of their triangle intersections.
+    let operands: [CompressedSolid; 2] =
+        serde_json::from_str(include_str!("fixtures/rib-on-slot-wall.json")).unwrap();
+    let [stock, rib] = operands.map(|solid| Solid::extract(solid).unwrap());
+    let result = truck_shapeops::try_or(&stock, &rib, 0.01).unwrap();
+    let expected = 10. * (112. + 36. * std::f64::consts::PI) + 240.;
+    assert_solid(&result, expected, &[1], 0.001);
+}

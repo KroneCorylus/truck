@@ -31,6 +31,7 @@ WIP/
 !truck-shapeops/tests/contact-bored-block.json
 !truck-shapeops/tests/contact-revolved-sphere.json
 !truck-shapeops/tests/fixtures/thread-entry-cone.json
+!truck-shapeops/tests/fixtures/rib-on-slot-wall.json
 
 # App notch fillet junction regression.
 !truck-shapeops/tests/tangent-chain-notch.json
@@ -39,3 +40,6 @@ WIP/
 !truck-shapeops/tests/fixtures/annular-boss-bore.json
 
 !truck-shapeops/tests/fixtures/app-contact-block.json
+!truck-shapeops/tests/fixtures/chamfer-cone-setbacks/*.step
+!truck-shapeops/tests/fixtures/dist-angle-c1-004.input.json
+!truck-stepio/tests/fixtures/import-repair/*.step

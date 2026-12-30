@@ -197,6 +197,17 @@ fn curved_corner_distances_and_orientation() {
 }
 
 #[test]
+fn curved_corner_lip_contact_beyond_the_cap_contact() {
+    let transform = Matrix4::from_translation(Vector3::new(2., -3., 4.))
+        * Matrix4::from_axis_angle(Vector3::new(1., 2., 3.).normalize(), Rad(0.7));
+    for reverse in [false, true] {
+        // The corner of OCCT's dist_dist_complex A6 and A8.
+        check(1., 1., [0.2, 0.1, 0.1, 0.2, 0.1], transform, reverse);
+        check(2., 3., [0.3, 0.4, 0.35, 0.8, 0.1], transform, reverse);
+    }
+}
+
+#[test]
 fn oversized_curved_corner_leaves_input_unchanged() {
     let input = quarter(1., 1.);
     let ids = selection(&input, Point3::new(1., 0., 1.));
@@ -354,11 +365,11 @@ fn curved_corner_contact_limits() {
             eprintln!("{name} {delta}");
             let selected = setbacks(&input, &ids, 1., distances, Matrix4::identity(), 0.2);
             let output = immutable_attempt(&input, &selected);
-            if delta != 0. {
-                assert_eq!(
-                    output.is_some(),
-                    (name == "cy-side" && delta > 0.) || (name == "rz-height" && delta < 0.)
-                );
+            // The lip and cap contacts may come in either order, or line up exactly.
+            if name == "cy-side" {
+                assert!(output.is_some());
+            } else if delta != 0. {
+                assert_eq!(output.is_some(), name == "rz-height" && delta < 0.);
             }
             if let Some(solid) = output {
                 verify(&solid, 1., 1., distances, Matrix4::identity());

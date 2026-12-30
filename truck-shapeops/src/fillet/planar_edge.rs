@@ -5,7 +5,7 @@ use rustc_hash::FxHashMap as HashMap;
 use std::result::Result;
 use truck_base::diagnostics::{Code, Diagnostic};
 use truck_modeling::*;
-pub(super) use unequal_box::build as unequal_box;
+pub(super) use unequal_box::{admits_crease, build as unequal_box, crease};
 
 #[derive(Clone, Copy)]
 pub(super) enum Blend {
@@ -431,14 +431,16 @@ pub(super) fn blend(
                         v1.point(),
                     )
                 }
-                _ => cylinder_miter(&wall, &surface, [v0.point(), v1.point()]).and_then(|plane| {
-                    super::projected_section::projected_section(
-                        &surface,
-                        plane,
-                        v0.point(),
-                        v1.point(),
-                    )
-                }),
+                _ => cylinder_miter(&wall, &surface, [v0.point(), v1.point()])
+                    .and_then(|plane| {
+                        super::projected_section::projected_section(
+                            &surface,
+                            plane,
+                            v0.point(),
+                            v1.point(),
+                        )
+                    })
+                    .or_else(|| crease(&wall, &surface, [v0.point(), v1.point()], tol)),
             };
             let edge = if let Some(curve) = exact {
                 Edge::new(v0, v1, curve)
@@ -889,11 +891,15 @@ fn trim_contact(
             return None;
         };
         let surface = shell[end].oriented_surface();
-        if let Some(point) = line_intersection(&surface, line, current.point()) {
-            let other = if old.front() == &current {
-                old.back()
-            } else {
-                old.front()
+        let other = if old.front() == &current {
+            old.back()
+        } else {
+            old.front()
+        };
+        // A line can cross a curved end face twice; the crossing on this edge may be the far one.
+        for near in [current.point(), other.point()] {
+            let Some(point) = line_intersection(&surface, line, near) else {
+                break;
             };
             if point.near(&other.point()) {
                 removed.insert(old.id());

@@ -55,6 +55,30 @@ where
     Processor<Sphere, Matrix4>: ToSameGeometry<S>,
 {
     validate_tolerance(tol, "fillet_edges")?;
+    if !radius.is_finite() || radius <= 0.0 {
+        return Err(
+            Diagnostic::new(Code::InvalidParameter, "fillet_edges", "validate_input")
+                .parameter("radius", radius),
+        );
+    }
+    fillet_convex_edges(shell, edges.iter().map(|&id| (id, radius)), tol)
+}
+
+/// Fillets each edge at its own radius. A fully selected corner of four edges whose
+/// radii differ is closed by a patch tangent to the cylinders around it.
+pub(super) fn fillet_convex_edges<C, S>(
+    shell: &Shell<Point3, C, S>,
+    edges: impl ExactSizeIterator<Item = (EdgeID<C>, f64)>,
+    tol: f64,
+) -> Result<Shell<Point3, C, S>, Diagnostic>
+where
+    C: FilletedCurve<S>,
+    S: FilletedSurface<C>,
+    Line<Point3>: ToSameGeometry<C>,
+    NurbsCurve<Vector4>: ToSameGeometry<C>,
+    NurbsSurface<Vector4>: ToSameGeometry<S>,
+    Processor<Sphere, Matrix4>: ToSameGeometry<S>,
+{
     let error = |code| Diagnostic::new(code, "fillet_edges", "validate_input");
     let failed = || {
         Diagnostic::new(
@@ -63,19 +87,18 @@ where
             "construct_blend",
         )
     };
-    if !radius.is_finite() || radius <= 0.0 {
-        return Err(error(Code::InvalidParameter).parameter("radius", radius));
-    }
     if shell.shell_condition() != shell::ShellCondition::Closed {
         return Err(error(Code::InvalidInputTopology));
     }
-    let selected: HashSet<_> = edges.iter().copied().collect();
-    if selected.len() != edges.len() {
+    let count = edges.len();
+    let radii: HashMap<_, _> = edges.collect();
+    if radii.len() != count {
         return Err(error(Code::DuplicateSelection));
     }
-    if edges.is_empty() {
+    if radii.is_empty() {
         return Ok(shell.clone());
     }
+    let selected: HashSet<_> = radii.keys().copied().collect();
     let convex::ConvexShell {
         vertex_index,
         vertices,
@@ -89,6 +112,7 @@ where
     let mut contacts: Vec<HashMap<usize, Vertex<Point3>>> = Vec::new();
     let mut miters = vec![None; vertices.len()];
     let mut terminations = vec![None; vertices.len()];
+    let mut patches: HashMap<usize, Vec<PatchSide<C>>> = HashMap::default();
     for (i, vertex) in vertices.iter().enumerate() {
         let chosen: Vec<_> = incident[i]
             .iter()
@@ -104,6 +128,39 @@ where
         let mut faces: Vec<_> = face_set.into_iter().collect();
         faces.sort_unstable();
         let touched: HashSet<_> = chosen.iter().flat_map(|&k| sides[k]).collect();
+        let radius = radii[&original_edges[chosen[0]].id()];
+        if chosen
+            .iter()
+            .any(|&k| radii[&original_edges[k].id()] != radius)
+        {
+            let n = chosen.len();
+            if n != 4 || n != incident[i].len() || n != faces.len() {
+                return Err(error(Code::UnsupportedTopology));
+            }
+            let mut points = HashMap::default();
+            for &f in &faces {
+                // The contact lines of the two rounds that share this face meet here.
+                let mut constraints = vec![planes[f]];
+                for &k in chosen.iter().filter(|&&k| sides[k].contains(&f)) {
+                    let (n, d) = planes[sides[k][usize::from(sides[k][0] == f)]];
+                    let radius = radii[&original_edges[k].id()];
+                    constraints.push((n, d - radius * (1.0 - n.dot(planes[f].0))));
+                }
+                let [p, q, r] = constraints[..] else {
+                    return Err(error(Code::UnsupportedTopology));
+                };
+                let point = Matrix3::from_cols(p.0, q.0, r.0)
+                    .transpose()
+                    .invert()
+                    .ok_or_else(failed)?
+                    * Vector3::new(p.1, q.1, r.1);
+                points.insert(f, Vertex::new(Point3::from_vec(point)));
+            }
+            patches.insert(i, Vec::new());
+            contacts.push(points);
+            centers.push(vertex.point());
+            continue;
+        }
         let mut equations: Vec<_> = faces
             .iter()
             .map(|&f| {
@@ -230,6 +287,7 @@ where
     let mut arc_map = HashMap::default();
     for (k, edge) in original_edges.iter().enumerate() {
         let [a, b] = sides[k];
+        let radius = radii.get(&edge.id()).copied();
         let [v0, v1] = [edge.front(), edge.back()].map(|v| vertex_index[&v.id()]);
         let point = |v: usize, face: usize, other: usize| {
             contacts[v]
@@ -241,7 +299,13 @@ where
         let make_line = |p: &Vertex<Point3>, q: &Vertex<Point3>| {
             let direction = q.point() - p.point();
             if direction.dot(edge.back().point() - edge.front().point()) <= TOLERANCE2 {
-                return Err(error(Code::OutsideNeighbour).parameter("radius", radius));
+                let failure = error(Code::OutsideNeighbour);
+                let mut values = radii.values().copied();
+                let common = values.next().filter(|r| values.all(|v| v == *r));
+                return Err(match radius.or(common) {
+                    Some(r) => failure.parameter("radius", r),
+                    None => failure,
+                });
             }
             Ok(Edge::new(
                 p,
@@ -249,12 +313,12 @@ where
                 Line(p.point(), q.point()).to_same_geometry(),
             ))
         };
-        if !selected.contains(&edge.id()) {
+        let Some(radius) = radius else {
             let line = make_line(&point(v0, a, b), &point(v1, a, b))?;
             trims.push([line.clone(), line]);
             arcs.push(None);
             continue;
-        }
+        };
         let [a0, b0, a1, b1] = [
             contacts[v0][&a].clone(),
             contacts[v0][&b].clone(),
@@ -288,8 +352,33 @@ where
             }
             curve
         };
-        let curve0 = arc_curve(v0);
-        let curve1 = arc_curve(v1);
+        let [(curve0, rail0), (curve1, rail1)] = [v0, v1].map(|v| {
+            if !patches.contains_key(&v) {
+                let curve = arc_curve(v);
+                return (curve.clone(), curve);
+            }
+            let toward = |k: usize| {
+                let e = &original_edges[k];
+                let direction = (e.back().point() - e.front().point()).normalize();
+                if vertex_index[&e.back().id()] == v {
+                    direction
+                } else {
+                    -direction
+                }
+            };
+            let neighbours = [a, b].map(|f| {
+                let other = incident[v]
+                    .iter()
+                    .find(|&&other| other != k && sides[other].contains(&f));
+                toward(*other.unwrap())
+            });
+            corner_arc(
+                [a, b].map(|f| (contacts[v][&f].point(), planes[f].0)),
+                neighbours,
+                toward(k),
+                radius,
+            )
+        });
         // End planes trim the rolling ball. Bound the actual rational patch by its
         // positive-weight control hull instead of requiring the full ball to fit.
         if ![&curve0, &curve1].iter().all(|curve| {
@@ -321,13 +410,26 @@ where
         let arc1 = make_arc(v1, &a1, &b1, &curve1);
         let surface = NurbsSurface::new(BSplineSurface::new(
             (KnotVec::bezier_knot(2), KnotVec::bezier_knot(1)),
-            curve0
+            rail0
                 .control_points()
                 .iter()
-                .zip(curve1.control_points())
+                .zip(rail1.control_points())
                 .map(|(&p, &q)| vec![p, q])
                 .collect(),
         ));
+        for (v, arc, curve) in [(v0, &arc0, &curve0), (v1, &arc1, &curve1)] {
+            if let Some(sides) = patches.get_mut(&v) {
+                let mut curve = curve.clone();
+                if !arc.orientation() {
+                    curve.invert();
+                }
+                sides.push(PatchSide {
+                    arc: arc.id(),
+                    curve,
+                    support: surface.clone(),
+                });
+            }
+        }
         fillets.push(Face::new(
             vec![wire![
                 line_a.inverse(),
@@ -416,6 +518,14 @@ where
                 .ok_or_else(failed)?;
             boundary.push_back(remaining.remove(i));
         }
+        if let Some(sides) = patches.get(&v) {
+            let surface = tangent_patch(&boundary, sides, tol)?;
+            result.push(
+                Face::try_new(vec![boundary], surface.to_same_geometry())
+                    .map_err(|e| error(Code::InvalidOutputTopology).with_coded_source(e))?,
+            );
+            continue;
+        }
         let normals: Vec<_> = contacts[v].keys().map(|&f| planes[f].0).collect();
         let y = if normals.len() > 3 {
             (vertex.point() - centers[v]).normalize()
@@ -435,7 +545,11 @@ where
             z.extend(0.0),
             centers[v].to_vec().extend(1.0),
         );
-        let sphere = Processor::new(Sphere::new(Point3::origin(), radius)).transformed(transform);
+        let sphere = Processor::new(Sphere::new(
+            Point3::origin(),
+            radii[&original_edges[incident[v][0]].id()],
+        ))
+        .transformed(transform);
         result.push(
             Face::try_new(vec![boundary], sphere.to_same_geometry()).map_err(|e| {
                 Diagnostic::new(
@@ -457,3 +571,117 @@ where
             )
         })
 }
+
+/// The end of a round at an unequal corner, and the plain arc bounding it on the cylinder.
+///
+/// At each contact the curve leaves along the neighbouring contact line, given as a unit
+/// vector toward the corner. Both rounds then ask the corner patch for the same twist, so it
+/// can meet them tangentially. The curve is `arc(t) + z(t) axis` with cubic `z`, written as
+/// one rational quintic lying exactly on the cylinder.
+fn corner_arc(
+    [(p, n), (q, m)]: [(Point3, Vector3); 2],
+    neighbours: [Vector3; 2],
+    axis: Vector3,
+    radius: f64,
+) -> (NurbsCurve<Vector4>, NurbsCurve<Vector4>) {
+    let w = ((1.0 + n.dot(m)) / 2.0).sqrt();
+    let center = p - radius * n;
+    let arc = [
+        p,
+        center + radius * (n + m) / (1.0 + n.dot(m)),
+        center + radius * m,
+    ];
+    let height = (q - arc[2]).dot(axis);
+    let rise = |neighbour: Vector3, tangent: Vector3| {
+        2.0 * w * tangent.magnitude2() * neighbour.dot(axis) / neighbour.dot(tangent)
+    };
+    let z = [
+        0.0,
+        rise(neighbours[0], arc[1] - arc[0]) / 3.0,
+        height + rise(neighbours[1], arc[1] - arc[2]) / 3.0,
+        height,
+    ];
+    let weights = [1.0, w, 1.0];
+    let mut controls = vec![Vector4::zero(); 6];
+    for (i, binomial) in [1.0, 2.0, 1.0].into_iter().enumerate() {
+        for (j, other) in [1.0, 3.0, 3.0, 1.0].into_iter().enumerate() {
+            let share = binomial * other / [1.0, 5.0, 10.0, 10.0, 5.0, 1.0][i + j];
+            controls[i + j] += (arc[i] + axis * z[j]).to_vec().extend(1.0) * (weights[i] * share);
+        }
+    }
+    let reach = axis * z.into_iter().fold(f64::NEG_INFINITY, f64::max);
+    let rail = arc
+        .iter()
+        .zip(weights)
+        .map(|(&point, w)| (point + reach).to_vec().extend(1.0) * w)
+        .collect();
+    (
+        NurbsCurve::new(BSplineCurve::new(KnotVec::bezier_knot(5), controls)),
+        NurbsCurve::new(BSplineCurve::new(KnotVec::bezier_knot(2), rail)),
+    )
+}
+
+/// A cylinder arc around an unequal corner: `curve` follows the absolute arc on `support`.
+struct PatchSide<C> {
+    arc: EdgeID<C>,
+    curve: NurbsCurve<Vector4>,
+    support: NurbsSurface<Vector4>,
+}
+
+fn tangent_patch<C>(
+    boundary: &Wire<Point3, C>,
+    sides: &[PatchSide<C>],
+    tol: f64,
+) -> Result<NurbsSurface<Vector4>, Diagnostic> {
+    use truck_modeling::{builder, Edge, Surface, Vertex, Wire};
+    let failed = || {
+        Diagnostic::new(
+            Code::BlendConstructionFailed,
+            "fillet_edges",
+            "tangent_corner_patch",
+        )
+    };
+    let corners: Vec<_> = boundary
+        .iter()
+        .map(|arc| Vertex::new(arc.front().point()))
+        .collect();
+    let mut wire = Wire::new();
+    let mut supports = Vec::new();
+    for (i, arc) in boundary.iter().enumerate() {
+        let side = sides
+            .iter()
+            .find(|side| side.arc == arc.id())
+            .ok_or_else(failed)?;
+        let mut curve = side.curve.clone();
+        if !arc.orientation() {
+            curve.invert();
+        }
+        wire.push_back(Edge::new(
+            &corners[i],
+            &corners[(i + 1) % corners.len()],
+            curve.into(),
+        ));
+        supports.push(Some(Surface::NurbsSurface(side.support.clone())));
+    }
+    let face = builder::try_fill_with_tangency(&wire, &supports, tol, CORNER_ANGLE)
+        .map_err(|e| failed().with_source(e))?;
+    let Surface::NurbsSurface(surface) = face.oriented_surface() else {
+        return Err(failed());
+    };
+    // Aligning the fill's spans can repeat an interior knot once more than its degree allows.
+    let excess = |knots: &KnotVec, degree: usize| {
+        (degree + 1..knots.len() - 2 * degree - 1)
+            .find(|&i| knots[i + degree] - knots[i] <= TOLERANCE)
+    };
+    let mut base = surface.non_rationalized().clone();
+    while let Some(i) = excess(base.uknot_vec(), base.udegree()) {
+        base.try_remove_uknot(i).map_err(|_| failed())?;
+    }
+    while let Some(i) = excess(base.vknot_vec(), base.vdegree()) {
+        base.try_remove_vknot(i).map_err(|_| failed())?;
+    }
+    Ok(NurbsSurface::new(base))
+}
+
+/// Largest angle in radians between a corner patch and the rounds it joins.
+const CORNER_ANGLE: f64 = 0.001;

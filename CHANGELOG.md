@@ -6,6 +6,23 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Extend `try_fillet_solid_edges_with_radii` to shared corners on single-shell
+  solids. Three-edge junctions roll two rounds around the third. Two perpendicular
+  edges of the same sense meet at a crease. Four selected ridges of a convex
+  planar solid can meet in a tangent patch. Mixed convex and concave pairs with
+  the third edge unselected still return `UnsupportedTopology`.
+- Add `Table::to_repaired_solid` for STEP input. A caller supplies separate
+  vertex and edge budgets and receives a list of changed entities and their
+  displacements. The blend replay uses this for captured inputs and records
+  `input_repairs`. Strict conversion and output checks are unchanged.
+- Allow cylinder corners whose lip contact extends past the cap contact.
+  Both distance and angle chamfers now construct on A6 and A8. The angle
+  cases still differ from OCCT's analytic result.
+- Scale triangle edge checks with the plane intersection tolerance in precise
+  collision detection. Revolved slot cuts now work across angular subdivisions
+  without merging distinct contacts on a rib and slot wall.
+- Exclude vertices from polyline interiors. Extending a face with a semicircular
+  notch now keeps the shared rim without inserting a second, zero-area loop.
 - Breaking: `builder::rsweep` and `builder::cone` now close revolutions less
   than 0.0001 degrees short of a full turn in either direction. Previously
   only angles of at least one turn closed. Leave a gap of 0.0001 degrees

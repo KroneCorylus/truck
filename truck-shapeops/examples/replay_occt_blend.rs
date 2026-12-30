@@ -8,24 +8,41 @@ use truck_meshalgo::prelude::*;
 use truck_modeling::*;
 use truck_shapeops::fillet::*;
 use truck_shapeops::SplitClosedEdgesAndFaces;
+use truck_stepio::r#in::repair::{RepairBudget, Repaired};
 use truck_stepio::{out::*, r#in::Table};
 
 const TOL: f64 = 0.001;
 const CHAMFER_STEP_TOL: f64 = TOLERANCE / 10.;
 
-fn import(path: &str) -> Result<Solid, String> {
+// Only captured inputs may be reconstructed. Output round trips stay strict.
+const INPUT_BUDGET: RepairBudget = RepairBudget {
+    vertex: 1.1e-4,
+    edge: 5e-6,
+};
+
+#[cfg(test)]
+fn import(path: &str) -> Result<Solid, String> { read_step(path, None).map(|(solid, _)| solid) }
+
+fn read_step(path: &str, budget: Option<RepairBudget>) -> Result<(Solid, Vec<Repaired>), String> {
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let table = Table::from_step(&text).ok_or("STEP parse failed")?;
     if table.manifold_solid_brep.len() != 1 {
         return Err("Replay currently requires one manifold solid".into());
     }
     let entity = table.manifold_solid_brep.values().next().unwrap();
-    let (mut compressed, skipped) = table
-        .to_compressed_solid(entity)
-        .map_err(|e| format!("{e:?}"))?;
-    if !skipped.is_empty() {
-        return Err(format!("STEP skipped entities: {skipped:?}"));
-    }
+    let (mut compressed, repairs) = if let Some(budget) = budget {
+        table
+            .to_repaired_solid(entity, budget)
+            .map_err(|e| e.to_string())?
+    } else {
+        let (solid, skipped) = table
+            .to_compressed_solid(entity)
+            .map_err(|e| format!("{e:?}"))?;
+        if !skipped.is_empty() {
+            return Err(format!("STEP skipped entities: {skipped:?}"));
+        }
+        (solid, Vec::new())
+    };
     compressed.split_closed_edges_and_faces(TOL / 100.);
     let modeling = compressed
         .try_mapped(
@@ -34,7 +51,8 @@ fn import(path: &str) -> Result<Solid, String> {
             |s| Surface::try_from(s).ok(),
         )
         .ok_or("Unsupported imported geometry")?;
-    Solid::extract(modeling).map_err(|e| format!("{e:?}"))
+    let solid = Solid::extract(modeling).map_err(|e| format!("{e:?}"))?;
+    Ok((solid, repairs))
 }
 
 fn segment_distance(point: Point3, a: Point3, b: Point3) -> f64 {
@@ -1096,7 +1114,16 @@ fn fillet_contour_selection(input: &Solid, task: &Value) -> Result<Vec<(Edge, f6
     Ok(selected)
 }
 
+#[cfg(test)]
 fn replay(prefix: &str, stage: &Cell<&'static str>) -> Result<Value, String> {
+    replay_with_preferences(prefix, stage, None)
+}
+
+fn replay_with_preferences(
+    prefix: &str,
+    stage: &Cell<&'static str>,
+    preference_path: Option<&str>,
+) -> Result<Value, String> {
     let task: Value = serde_json::from_str(
         &std::fs::read_to_string(format!("{prefix}.input.json")).map_err(|e| e.to_string())?,
     )
@@ -1122,8 +1149,7 @@ fn replay(prefix: &str, stage: &Cell<&'static str>) -> Result<Value, String> {
     } else {
         TOL / 20.
     };
-    let preference_file: Option<Value> = std::env::args()
-        .nth(2)
+    let preference_file: Option<Value> = preference_path
         .map(|path| {
             serde_json::from_str(&std::fs::read_to_string(path).map_err(|e| e.to_string())?)
                 .map_err(|e| e.to_string())
@@ -1211,10 +1237,32 @@ fn replay_task(
     preference_file: Option<&Value>,
 ) -> Result<Value, String> {
     stage.set("import-and-preprocess");
-    let input = match import(&format!("{prefix}.input.step")) {
-        Ok(solid) => solid,
+    let (input, repairs) = match read_step(&format!("{prefix}.input.step"), Some(INPUT_BUDGET)) {
+        Ok(imported) => imported,
         Err(error) => return Ok(json!({"status":"input-import-failed","error":error})),
     };
+    let mut report = blend(
+        prefix,
+        stage,
+        task,
+        schema,
+        step_tol,
+        preference_file,
+        input,
+    )?;
+    report["input_repairs"] = json!(repairs);
+    Ok(report)
+}
+
+fn blend(
+    prefix: &str,
+    stage: &Cell<&'static str>,
+    task: &Value,
+    schema: u64,
+    step_tol: f64,
+    preference_file: Option<&Value>,
+    input: Solid,
+) -> Result<Value, String> {
     stage.set("input-consistency");
     if !input.is_geometric_consistent() {
         return Ok(json!({"status":"input-inconsistent"}));
@@ -1425,16 +1473,19 @@ fn fillet_with_fallback<T>(
 }
 
 fn main() {
-    let prefix = std::env::args()
-        .nth(1)
-        .expect("usage: replay_occt_blend captured-prefix");
+    let mut args = std::env::args().skip(1);
+    let prefix = args
+        .next()
+        .expect("usage: replay_occt_blend captured-prefix [preferences.json]");
+    let preferences = args.next();
     let stage = Cell::new("read-intent");
-    let result =
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay(&prefix, &stage))) {
-            Ok(Ok(value)) => value,
-            Ok(Err(error)) => json!({"status":"harness-error","error":error}),
-            Err(_) => json!({"status":"panic"}),
-        };
+    let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        replay_with_preferences(&prefix, &stage, preferences.as_deref())
+    })) {
+        Ok(Ok(value)) => value,
+        Ok(Err(error)) => json!({"status":"harness-error","error":error}),
+        Err(_) => json!({"status":"panic"}),
+    };
     let report = json!({"schema_version":1,"tolerance":TOL,"comparison":"unverified","stage":stage.get(),"result":result});
     std::fs::write(
         Path::new(&format!("{prefix}.truck.json")),
@@ -2837,6 +2888,217 @@ mod conical_reference_tests {
             );
         }
         assert_eq!(before, serde_json::to_string(&input.compress()).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod cone_setback_tests {
+    use super::*;
+    use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_4, PI, TAU};
+
+    type Rz = (f64, f64);
+
+    /// Body of revolution about `axis` through `origin`, with a 45 degree cone.
+    struct Body {
+        step: &'static str,
+        origin: Point3,
+        axis: Vector3,
+        radial: Vector3,
+        apex: f64,
+        turn: f64,
+        volume: f64,
+    }
+
+    /// A circular edge at `(r, z)` with the directions of its plane and cone supports.
+    /// `sign` is negative where the chamfer removes material.
+    struct Rim {
+        at: Rz,
+        plane: f64,
+        cone: Rz,
+        sign: f64,
+    }
+
+    fn revolved_triangle(p: [Rz; 3], turn: f64) -> f64 {
+        let area = ((p[1].0 - p[0].0) * (p[2].1 - p[0].1) - (p[2].0 - p[0].0) * (p[1].1 - p[0].1))
+            .abs()
+            / 2.;
+        turn * area * (p[0].0 + p[1].0 + p[2].0) / 3.
+    }
+
+    /// Replays one captured case and checks it against the exact meridian section. Each request
+    /// is a rim, whether the cone is the reference face, and the two distances.
+    fn check(name: &str, body: &Body, requests: &[(&Rim, bool, [f64; 2])]) {
+        let point = |r: f64, z: f64, angle: f64| {
+            let side = body.axis.cross(body.radial);
+            body.origin + z * body.axis + r * (angle.cos() * body.radial + angle.sin() * side)
+        };
+        let mut volume = body.volume;
+        let mut contacts = Vec::new();
+        let selection: Vec<_> = requests
+            .iter()
+            .map(|&(rim, cone, distances)| {
+                let points: Vec<_> = (0..=800)
+                    .map(|i| {
+                        let p = point(rim.at.0, rim.at.1, body.turn * i as f64 / 800.);
+                        json!([p.x, p.y, p.z])
+                    })
+                    .collect();
+                let [on_plane, on_cone] = if cone {
+                    [distances[1], distances[0]]
+                } else {
+                    distances
+                };
+                let (r, z) = rim.at;
+                let p = (r + rim.plane * on_plane, z);
+                let q = (r + rim.cone.0 * on_cone, z + rim.cone.1 * on_cone);
+                volume += rim.sign * revolved_triangle([rim.at, p, q], body.turn);
+                contacts.extend([p, q]);
+                let mut chosen = json!({
+                    "mode":"two-distances", "distances":distances, "points":points,
+                    "native_applied":true, "ignored_reason":null,
+                    "contour_edges":[{"points":points}]});
+                let (n, o) = (body.axis, point(0., z, 0.));
+                if cone {
+                    let apex = point(0., body.apex, 0.);
+                    chosen["reference_cone"] = json!({
+                        "apex":[apex.x, apex.y, apex.z], "axis":[-n.x, -n.y, -n.z],
+                        "half_angle_radians":FRAC_PI_4});
+                } else {
+                    chosen["reference_plane"] =
+                        json!({"origin":[o.x, o.y, o.z], "normal":[n.x, n.y, n.z]});
+                }
+                chosen
+            })
+            .collect();
+        let directory =
+            std::env::temp_dir().join(format!("truck-cone-setback-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let prefix = directory.join("001");
+        let prefix = prefix.to_str().unwrap();
+        std::fs::write(format!("{prefix}.input.step"), body.step).unwrap();
+        let task = json!({"schema_version":2, "operation":"chamfer", "selection":selection});
+        std::fs::write(format!("{prefix}.input.json"), task.to_string()).unwrap();
+        let result = replay(prefix, &Cell::new("start")).unwrap();
+        assert_eq!(result["status"], "operation-succeeded", "{name}: {result}");
+        for field in [
+            "input_unchanged",
+            "geometry_consistent",
+            "mesh_closed",
+            "step_prepared",
+        ] {
+            assert_eq!(result[field], true, "{name} {field}: {result}");
+        }
+        let output = import(&format!("{prefix}.truck.step")).unwrap();
+        replay_common::assert_solid(&output, volume, &[0], 1e-4);
+        for (r, z) in contacts {
+            assert!(
+                output.vertex_iter().any(|v| {
+                    let d = v.point() - body.origin;
+                    let along = d.dot(body.axis);
+                    let radius = (d - along * body.axis).magnitude();
+                    (radius - r).abs() < 1e-9 && (along - z).abs() < 1e-9
+                }),
+                "{name}: missing contact at radius {r}, height {z}"
+            );
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    const S: f64 = FRAC_1_SQRT_2;
+    const BASE: Rim = Rim {
+        at: (1., 0.),
+        plane: -1.,
+        cone: (-S, S),
+        sign: -1.,
+    };
+
+    #[test]
+    fn frustum_rims_keep_both_requested_setbacks() {
+        let body = Body {
+            step: include_str!("../tests/fixtures/chamfer-cone-setbacks/frustum.step"),
+            origin: Point3::origin(),
+            axis: Vector3::unit_z(),
+            radial: Vector3::unit_x(),
+            apex: 1.,
+            turn: TAU,
+            volume: PI * 0.875 / 3.,
+        };
+        let top = Rim {
+            at: (0.5, 0.5),
+            plane: -1.,
+            cone: (S, -S),
+            sign: -1.,
+        };
+        let d = [0.1, 0.06];
+        check("B3", &body, &[(&top, false, d), (&BASE, false, d)]);
+        check("B4", &body, &[(&top, false, d), (&BASE, true, d)]);
+        check("C1", &body, &[(&BASE, true, [0.1, 0.05])]);
+    }
+
+    #[test]
+    fn undercut_pit_rims_keep_both_requested_setbacks() {
+        let body = Body {
+            step: include_str!("../tests/fixtures/chamfer-cone-setbacks/pit.step"),
+            origin: Point3::new(1., 1., 0.),
+            axis: Vector3::unit_z(),
+            radial: Vector3::unit_x(),
+            apex: 1.25,
+            turn: TAU,
+            volume: 4. - PI * (0.125 - 0.015625) / 3.,
+        };
+        let mouth = Rim {
+            at: (0.25, 1.),
+            plane: 1.,
+            cone: (S, -S),
+            sign: -1.,
+        };
+        let floor = Rim {
+            at: (0.5, 0.75),
+            plane: -1.,
+            cone: (-S, S),
+            sign: 1.,
+        };
+        for (name, cone, d) in [
+            ("C2", true, [0.1, 0.06]),
+            ("C3", false, [0.1, 0.06]),
+            ("C4", true, [0.1, 0.05]),
+        ] {
+            check(name, &body, &[(&mouth, cone, d), (&floor, cone, d)]);
+        }
+    }
+
+    #[test]
+    fn quarter_cone_rims_keep_both_requested_setbacks() {
+        for (names, step) in [
+            (
+                ["C6", "C7"],
+                include_str!("../tests/fixtures/chamfer-cone-setbacks/quarter-c6.step"),
+            ),
+            (
+                ["D1", "D2"],
+                include_str!("../tests/fixtures/chamfer-cone-setbacks/quarter-d1.step"),
+            ),
+            (
+                ["D5", "D6"],
+                include_str!("../tests/fixtures/chamfer-cone-setbacks/quarter-d5.step"),
+            ),
+            (
+                ["D9", "E1"],
+                include_str!("../tests/fixtures/chamfer-cone-setbacks/quarter-d9.step"),
+            ),
+        ] {
+            let body = Body {
+                step,
+                origin: Point3::origin(),
+                axis: Vector3::unit_x(),
+                radial: Vector3::unit_y(),
+                apex: 1.,
+                turn: TAU / 4.,
+                volume: PI / 12.,
+            };
+            check(names[0], &body, &[(&BASE, true, [0.2, 0.1])]);
+            check(names[1], &body, &[(&BASE, false, [0.2, 0.1])]);
+        }
     }
 }
 
@@ -5363,6 +5625,46 @@ mod replay_error_tests {
     use super::*;
 
     #[test]
+    fn captured_repairs_are_visible_even_when_the_chamfer_fails() {
+        let directory =
+            std::env::temp_dir().join(format!("truck-replay-repair-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let prefix = directory.join("004");
+        let prefix = prefix.to_str().unwrap();
+        let source = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../truck-stepio/tests/fixtures/import-repair/dist-angle-c1-004.step"
+        );
+        assert!(
+            import(source).is_err(),
+            "a strict output check must reject the loose edges"
+        );
+        std::fs::copy(source, format!("{prefix}.input.step")).unwrap();
+        std::fs::write(
+            format!("{prefix}.input.json"),
+            include_str!("../tests/fixtures/dist-angle-c1-004.input.json"),
+        )
+        .unwrap();
+        let report = replay(prefix, &Cell::new("start")).unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+        assert_eq!(report["input_unchanged"], true, "{report}");
+        assert!(report["selected_edges"].as_u64().unwrap() > 0);
+        let repairs = report["input_repairs"].as_array().unwrap();
+        for entity in ["VERTEX_POINT", "EDGE_CURVE", "FACE_SURFACE"] {
+            let budget = if entity == "VERTEX_POINT" {
+                INPUT_BUDGET.vertex
+            } else {
+                INPUT_BUDGET.edge
+            };
+            assert!(repairs.iter().any(|change| change["entity"] == entity));
+            for change in repairs.iter().filter(|change| change["entity"] == entity) {
+                assert!(change["id"].is_u64());
+                assert!(change["displacement"].as_f64().unwrap() <= budget);
+            }
+        }
+    }
+
+    #[test]
     fn failed_multi_edge_replay_reports_first_and_fallback_errors() {
         let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
             "../target/replay-error-test-{}",
@@ -5392,6 +5694,7 @@ mod replay_error_tests {
             .collect();
         let task = json!({"operation":"fillet", "selection":selection});
         let report = replay_task(prefix, &Cell::new("start"), &task, 1, TOL, None).unwrap();
+        assert_eq!(report["input_repairs"], json!([]));
         assert_eq!(report["status"], "operation-failed", "{report}");
         assert_eq!(report["input_unchanged"], true, "{report}");
         assert_eq!(

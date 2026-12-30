@@ -192,6 +192,8 @@ fn rejects_unsupported_selections_and_radius_without_changes() {
     let shell = &original.boundaries()[0];
     let ids = edge_ids(shell);
     let points: Vec<_> = shell.vertex_iter().map(|v| v.point()).collect();
+    assert!(fillet_edges(shell, &[], f64::NAN, TOL).is_none());
+    assert!(fillet_edges(shell, &[], 0.2, TOL).is_some());
     for r in [0.0, -0.1, 1.0, f64::NAN, f64::INFINITY] {
         assert!(fillet_edges(shell, &ids, r, TOL).is_none());
     }

@@ -14,6 +14,8 @@ compile_error!("i2-reviewed-glibc requires the audited x86_64 GNU/Linux deployme
 #[cfg(feature = "i2-reviewed-glibc")]
 #[path = "i2_runtime.rs"]
 mod i2_runtime;
+#[path = "unequal_network.rs"]
+mod unequal_network;
 
 /// Attempts only the bounded three-edge revolved junction family before contour splitting.
 /// Returns None when ineligible; the caller retains its ordinary routing and diagnostics.
@@ -464,11 +466,21 @@ fn try_fillet_solid_edges_impl(
 /// Equal radii use [`try_fillet_solid_edges`] and retain its supported scope.
 /// Unequal radii support separate straight edges between planes or an axial cylindrical
 /// support, with the end-face restrictions of the existing straight-edge construction.
-/// Selected edges must belong to one shell. Two adjacent edges of an unsplit rectangular
-/// box may meet in a two-cylinder crease miter, with positive distinct radii and clearance
-/// from all opposite supports. Radii and their difference must exceed the construction
-/// clearance (`max(8 * tol, 100 * TOLERANCE)`). Cavities and other unequal shared-vertex
-/// selections are unsupported.
+/// Selected edges must belong to one shell. On a solid with a single shell they may meet:
+///
+/// - Three edges at a trivalent corner. The edge of the opposite sense, or the strictly
+///   largest radius when all senses agree, is rounded first. The other two rounds then roll
+///   around it as one tangent chain, easing from one radius to the other along the arc.
+///   Tied largest radii are unsupported.
+/// - Two perpendicular edges of the same sense whose third edge is not selected. The two
+///   cylinders meet at their crease; they are not tangent there. Radii and their difference
+///   must exceed the construction clearance (`max(8 * tol, 100 * TOLERANCE)`).
+/// - Two tangent edges of equal radius, as part of a chain.
+/// - Four edges at a corner of a convex planar solid, all selected. A patch tangent to the
+///   four rounds within 0.001 radians closes the corner.
+///
+/// A convex and a concave edge meeting without the third edge are unsupported: the smaller
+/// round would have to fade to zero. So are junctions on solids with cavities.
 /// Contacts must fit the supporting faces. This operation
 /// does not detect intersections with distant faces or other shells.
 /// Selection order does not affect construction order. Face history relates the original
@@ -508,6 +520,27 @@ pub fn try_fillet_solid_edges_with_radii(
             .iter()
             .any(|v| !vertices.insert(v.id()))
         {
+            if solid.boundaries().len() == 1 {
+                return unequal_network::fillet(solid, index, edges, tol)
+                    .or_else(|error| {
+                        if error.code != Code::UnsupportedTopology {
+                            return Err(error);
+                        }
+                        match super::edges::fillet_convex_edges(shell, edges.iter().copied(), tol) {
+                            Ok(shell) => finish(solid, index, shell, tol),
+                            Err(local)
+                                if matches!(
+                                    local.code,
+                                    Code::OutsideNeighbour | Code::BlendConstructionFailed
+                                ) =>
+                            {
+                                Err(local)
+                            }
+                            Err(_) => Err(error),
+                        }
+                    })
+                    .map_err(|e| e.operation(operation).shell(index));
+            }
             return Err(
                 Diagnostic::new(Code::UnsupportedTopology, operation, "validate_input")
                     .selection(i)

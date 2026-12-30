@@ -136,6 +136,28 @@ tolerance. The mesh chord tolerance is `0.0001 * sqrt(area)` clamped to
 `[0.00025, 0.05]`. Analytic reference tests continue to use their own exact
 volumes and feature-specific tolerances.
 
+## Replaying captured fillets and chamfers
+
+Run `cargo run --release -p truck-shapeops --example replay_occt_blend -- PREFIX`
+in a working copy of the capture. The runner reads `PREFIX.input.json` and
+`PREFIX.input.step`, writes `PREFIX.truck.json` and, when export succeeds,
+`PREFIX.truck.step`. An optional second argument names a corner preference file
+bound to the exact input pair.
+
+The runner calls [`Table::to_repaired_solid`](truck-stepio/src/in/repair.rs)
+on captured inputs. It allows a vertex displacement of up to `1.1e-4` and
+edge displacement or support extension of up to `5e-6`, in file length units.
+The bounds are checked by sampling. The `result.input_repairs` array identifies
+each changed STEP entity and its displacement, including when trimming later
+fails. An empty array means no reconstruction was needed. The
+`input_unchanged` check compares the imported solid before and after modeling.
+Output round trips use strict STEP conversion.
+
+To run all 13 import regressions, set `TRUCK_OCCT_CAPTURES` to the absolute
+path of the unpacked [exact-knot capture](audits/fillet-chamfer/capture/2026-10-24-exact-knots/)
+containing the `chamfer` directory, then run
+`cargo test --release -p truck-stepio --test import_repair -- --include-ignored`.
+
 ## License
 
 Apache License 2.0, inherited from upstream. See [LICENSE](LICENSE).

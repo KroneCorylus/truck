@@ -734,3 +734,192 @@ fn incident_selection_permutations_keep_explicit_pivot() {
         }
     }
 }
+
+/// Setbacks of a fully selected quarter cylinder: `wide` along the axis and on one side of the
+/// axis edge, `narrow` on the caps and its other side, `chord` and `flat` at the two lips.
+struct UnequalNetwork {
+    wide: f64,
+    narrow: f64,
+    chord: f64,
+    flat: f64,
+}
+
+impl UnequalNetwork {
+    fn selection(&self, input: &Solid, inverse: Matrix4, scale: f64) -> Vec<(EdgeID, [f64; 2])> {
+        let mut seen = std::collections::HashSet::new();
+        input
+            .edge_iter()
+            .filter(|e| seen.insert(e.id()))
+            .map(|edge| {
+                let normals: Vec<_> = input
+                    .face_iter()
+                    .filter(|f| f.edge_iter().any(|e| e.id() == edge.id()))
+                    .map(|f| match f.oriented_surface() {
+                        Surface::Plane(p) => Some(inverse.transform_vector(p.normal()).normalize()),
+                        _ => None,
+                    })
+                    .collect();
+                let cap = |n: Option<Vector3>| n.is_some_and(|n| n.x.abs() > 0.9);
+                let d = [0, 1].map(|i| {
+                    let (own, other) = (normals[i], normals[1 - i]);
+                    match own {
+                        _ if cap(own) => self.narrow,
+                        _ if cap(other) => self.wide,
+                        None => (2. * (self.chord / 2.).asin()).tan(),
+                        Some(_) if other.is_none() => self.flat,
+                        Some(n) if n.z.abs() > 0.9 => self.wide,
+                        Some(_) => self.narrow,
+                    }
+                });
+                (edge.id(), d.map(|d| d * scale))
+            })
+            .collect()
+    }
+
+    /// The material interval in z at `(x, y)` of the unit input, from support equations only.
+    fn section(&self, x: f64, y: f64) -> [f64; 2] {
+        let Self {
+            wide,
+            narrow,
+            chord,
+            flat,
+        } = *self;
+        let depth = x.min(1. - x);
+        let f = (1. - depth / wide).max(0.);
+        let rho = 1. - narrow * f;
+        let cy = chord * (1. - chord * chord / 4.).sqrt();
+        let cz = 1. - chord * chord / 2.;
+        let slope = (cz - (1. - flat)) / cy;
+        let rz = ((1. - narrow).powi(2) - narrow * narrow).sqrt();
+        // The corner plane passes through both lip contacts and the cap contact.
+        let shift = f * (1. - flat + slope * narrow - rz);
+        let lip = 1. - flat - shift;
+        if y < narrow * f || y > rho {
+            return [0., 0.];
+        }
+        let high = (rho * rho - y * y).sqrt().min(lip + slope * y);
+        let low = [
+            narrow * f,
+            (y - lip) / slope,
+            narrow * (1. - y / wide),
+            // The planar corner through (0, narrow, narrow), (wide, 0, narrow), (wide, wide, 0).
+            narrow - narrow * (y - narrow * f) / wide,
+        ]
+        .into_iter()
+        .fold(0., f64::max);
+        [low, high.max(low)]
+    }
+
+    fn volume(&self, n: usize) -> f64 {
+        let midpoint = |lo: f64, hi: f64, i: usize| lo + (hi - lo) * (i as f64 + 0.5) / n as f64;
+        2. * [(0., self.wide), (self.wide, 0.5)]
+            .into_iter()
+            .map(|(lo, hi)| {
+                (0..n)
+                    .map(|i| {
+                        let x = midpoint(lo, hi, i);
+                        (0..n)
+                            .map(|j| {
+                                let [low, high] = self.section(x, midpoint(0., 1., j));
+                                high - low
+                            })
+                            .sum::<f64>()
+                    })
+                    .sum::<f64>()
+                    * (hi - lo)
+                    / (n * n) as f64
+            })
+            .sum::<f64>()
+    }
+
+    fn check(&self, scale: f64, reverse: bool) {
+        let transform = Matrix4::from_translation(Vector3::new(2., -3., 4.))
+            * Matrix4::from_axis_angle(Vector3::new(1., 2., 3.).normalize(), Rad(0.37))
+            * Matrix4::from_scale(scale);
+        let inverse = transform.invert().unwrap();
+        let mut input = builder::transformed(&quarter(), transform);
+        if reverse {
+            input = Solid::new(vec![input.boundaries()[0].iter().rev().cloned().collect()]);
+        }
+        let mut selected = self.selection(&input, inverse, scale);
+        assert_eq!(selected.len(), 9);
+        if reverse {
+            selected.reverse();
+        }
+        let before = serde_json::to_string(&input.compress()).unwrap();
+        let result =
+            try_chamfer_solid_edges_with_distances(&input, &selected, &[], 0.001 * scale).unwrap();
+        assert_eq!(before, serde_json::to_string(&input.compress()).unwrap());
+        assert_eq!(result.solid.boundaries()[0].len(), 20);
+        let volume = self.volume(1600);
+        assert!((volume - self.volume(800)).abs() < 2e-6);
+        let volume = volume * scale.powi(3);
+        common::assert_solid(&result.solid, volume, &[0], 0.0001 * scale);
+        common::blend::assert_step(&result.solid, volume, 0.0001 * scale);
+        for edge in result.solid.edge_iter() {
+            let curve = edge.curve();
+            let (a, b) = curve.range_tuple();
+            for i in 0..=32 {
+                let p = inverse.transform_point(curve.subs(a + (b - a) * i as f64 / 32.));
+                let [low, high] = self.section(p.x, p.y);
+                // Square roots amplify rounding where the section closes, so step inside first.
+                let [low, high] = if low < high {
+                    [low, high]
+                } else {
+                    let q = p + 1e-6 * (Point3::new(0.5, 0.5, 0.5) - p);
+                    self.section(q.x, q.y)
+                };
+                assert!(
+                    p.z >= low - 1e-5 && p.z <= high + 1e-5,
+                    "{p:?} is outside [{low}, {high}]"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn captured_a6_two_distance_network() {
+    let network = UnequalNetwork {
+        wide: 0.2,
+        narrow: 0.1,
+        chord: 0.2,
+        flat: 0.1,
+    };
+    for (scale, reverse) in [(1., false), (0.1, true), (10., true)] {
+        network.check(scale, reverse);
+    }
+}
+
+#[test]
+fn captured_a6_distance_angle_network() {
+    // 0.2 at 30 degrees. At the lips the angle is taken from the cylinder tangent at the
+    // chamfer's own contact, which is `asin(cy)` steeper than the tangent at the old edge.
+    let angle = 30_f64.to_radians();
+    let cy = 0.2 * (1. - 0.2_f64.powi(2) / 4.).sqrt();
+    let network = UnequalNetwork {
+        wide: 0.2,
+        narrow: 0.2 * angle.tan(),
+        chord: 0.2,
+        flat: 0.02 + cy * (angle - cy.asin()).tan(),
+    };
+    for (scale, reverse) in [(1., false), (0.1, true), (10., true)] {
+        network.check(scale, reverse);
+    }
+}
+
+#[test]
+fn overlapping_lip_contacts_remain_immutable_rejection() {
+    let input = quarter();
+    let before = serde_json::to_string(&input.compress()).unwrap();
+    // The two lips would meet past the middle of the arc.
+    let network = UnequalNetwork {
+        wide: 0.2,
+        narrow: 0.1,
+        chord: 0.8,
+        flat: 0.4,
+    };
+    let selected = network.selection(&input, Matrix4::identity(), 1.);
+    assert!(try_chamfer_solid_edges_with_distances(&input, &selected, &[], 0.001).is_err());
+    assert_eq!(before, serde_json::to_string(&input.compress()).unwrap());
+}

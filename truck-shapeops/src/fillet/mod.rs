@@ -14,7 +14,7 @@
 //! [`crate::fillet::chamfer_solid_edges`] for equal-distance corner and channel-rim chamfers, and
 //! [`crate::fillet::fillet_solid_edges`] for equal radii on planar neighborhoods and straight
 //! cylinder lips, including orthogonal miters, spherical corners, and mixed toroidal corners.
-//! Use [`try_fillet_solid_edges_with_radii`] for separate straight edges with different radii.
+//! Use [`try_fillet_solid_edges_with_radii`] for edges with different radii, including corners.
 //! The generic shell and face functions below also accept the modeling types directly;
 //! no representation conversion is necessary. Each operation documents its supported junctions.
 //!

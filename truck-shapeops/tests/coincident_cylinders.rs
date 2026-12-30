@@ -35,6 +35,21 @@ fn tube(outer: f64, inner: f64, z: f64, height: f64) -> Solid {
 }
 
 #[test]
+fn extending_a_notch_preserves_the_common_circular_rim() {
+    let block = common::modeling::cuboid(Point3::new(-10., -10., 0.), Point3::new(10., 10., 10.));
+    let mut tool = builder::translated(&tube(3., 0., 10., -10.), 10. * Vector3::unit_x());
+    tool.not();
+    let cut = truck_shapeops::try_subtract(&block, &tool, 0.01).unwrap();
+    let top = cut
+        .face_iter()
+        .find(|f| f.vertex_iter().all(|v| (v.point().z - 10.).abs() < 1e-10))
+        .unwrap();
+    let extension = builder::tsweep(top, Vector3::unit_z());
+    let joined = truck_shapeops::try_or(&cut, &extension, 0.01).unwrap();
+    assert_solid(&joined, 11. * (400. - 4.5 * PI), &[0], 0.001);
+}
+
+#[test]
 fn hole_exactly_matches_existing_bore() {
     let target = tube(5., 2., 0., 6.);
     for angle in [0., 0.17, PI / 4.] {

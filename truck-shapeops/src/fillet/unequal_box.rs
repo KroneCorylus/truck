@@ -1,6 +1,6 @@
 use truck_modeling::*;
 
-/// Only unsplit rectangular boxes. Local u/v/d point inward from the corner;
+/// Two adjacent edges of an unsplit rectangular box. Local u/v/d point inward from the corner;
 /// a is the radius along v and b along u. The retained section at depth d is
 /// [a-sqrt(2ad-d²),U] × [b-sqrt(2bd-d²),V], clipping each inset to zero at d=r.
 pub(in crate::fillet) fn build(
@@ -14,7 +14,7 @@ pub(in crate::fillet) fn build(
     let mut selected = selected.to_vec();
     selected.sort_by(|a, b| b.1.total_cmp(&a.1));
     let (a, b) = (selected[0].1, selected[1].1);
-    let clearance = (8. * tol).max(100. * TOLERANCE);
+    let clearance = clearance(tol);
     if b <= clearance || a - b <= clearance {
         return None;
     }
@@ -229,6 +229,72 @@ pub(in crate::fillet) fn build(
         result.push(Face::try_new(vec![boundary], surface).ok()?);
     }
     Some(result)
+}
+
+fn clearance(tol: f64) -> f64 { (8. * tol).max(100. * TOLERANCE) }
+
+/// Whether two rounds meeting at `corner` have a crease within the construction tolerance.
+/// `radii` are the larger and smaller radius; `edges` run away from the corner along the
+/// smaller and larger round, in the plane they share.
+pub(in crate::fillet) fn admits_crease(
+    radii: [f64; 2],
+    corner: Point3,
+    [u, v]: [Vector3; 2],
+    normal: Vector3,
+    tol: f64,
+) -> bool {
+    let [a, b] = radii;
+    b > clearance(tol)
+        && a - b > clearance(tol)
+        && u.dot(v).abs() <= TOLERANCE
+        && seam(a, b, corner, u, v, normal, tol).is_some()
+}
+
+/// The crease between perpendicular cylinders of different radii tangent to one plane,
+/// from their common contact on that plane to the end of the smaller quarter round.
+pub(in crate::fillet) fn crease(
+    first: &Surface,
+    second: &Surface,
+    ends: [Point3; 2],
+    tol: f64,
+) -> Option<Curve> {
+    let cylinder = |surface: &Surface| match surface.elementary()?.0 {
+        Elementary::Cylinder {
+            origin,
+            axis,
+            radius,
+        } => Some((origin, axis.normalize(), radius)),
+        _ => None,
+    };
+    let (mut large, mut small) = (cylinder(first)?, cylinder(second)?);
+    if large.2 < small.2 {
+        std::mem::swap(&mut large, &mut small);
+    }
+    let (a, b) = (large.2, small.2);
+    if b <= clearance(tol) || a - b <= clearance(tol) || large.1.dot(small.1).abs() > TOLERANCE {
+        return None;
+    }
+    let inward = |p: Point3, (origin, axis, radius): (Point3, Vector3, f64)| {
+        let delta = origin - p;
+        (delta - axis * delta.dot(axis)) / radius
+    };
+    let reversed = !inward(ends[0], large).near(&inward(ends[0], small));
+    let [start, end] = if reversed { [ends[1], ends[0]] } else { ends };
+    let d = inward(start, large);
+    if !d.near(&inward(start, small)) || !d.magnitude().near(&1.) {
+        return None;
+    }
+    let toward_start = |axis: Vector3| axis * (start - end).dot(axis).signum();
+    let (u, v) = (toward_start(small.1), toward_start(large.1));
+    let expected = start - u * (2. * a * b - b * b).sqrt() - v * b + d * b;
+    if !expected.near(&end) {
+        return None;
+    }
+    let mut curve = seam(a, b, start - u * a - v * b, u, v, d, tol)?;
+    if reversed {
+        curve.invert();
+    }
+    Some(curve)
 }
 
 fn seam(a: f64, b: f64, o: Point3, u: Vector3, v: Vector3, d: Vector3, tol: f64) -> Option<Curve> {

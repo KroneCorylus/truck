@@ -39,31 +39,7 @@ impl PolylineCurve<Point2> {
     /// let p1 = Point2::new(0.0, 1.0);
     /// assert!(!hexagon.include(p1));
     /// ```
-    pub fn include(&self, c: Point2) -> bool {
-        let t = 2.0 * std::f64::consts::PI * HashGen::hash1(c);
-        let r = Vector2::new(f64::cos(t), f64::sin(t));
-        self.iter()
-            .circular_tuple_windows()
-            .try_fold(0_i32, move |counter, (p0, p1)| {
-                let a = p0 - c;
-                let b = p1 - c;
-                let s0 = r.x * a.y - r.y * a.x; // v times a
-                let s1 = r.x * b.y - r.y * b.x; // v times b
-                let s2 = a.x * b.y - a.y * b.x; // a times b
-                let x = s2 / (s1 - s0);
-                if x.so_small() && s0 * s1 < 0.0 {
-                    None
-                } else if x > 0.0 && s0 <= 0.0 && s1 > 0.0 {
-                    Some(counter + 1)
-                } else if x > 0.0 && s0 >= 0.0 && s1 < 0.0 {
-                    Some(counter - 1)
-                } else {
-                    Some(counter)
-                }
-            })
-            .map(|counter| counter > 0)
-            .unwrap_or(false)
-    }
+    pub fn include(&self, c: Point2) -> bool { include([self], c) }
 }
 
 /// Calculate the area of a region bounded by multiple polylines
@@ -134,6 +110,10 @@ pub fn include_with_tolerance<'a>(
         .flat_map(|boundary| boundary.iter().circular_tuple_windows())
         .try_fold(0_i32, move |counter, (p0, p1)| {
             let a = p0 - c;
+            // A ray starting at a vertex never strictly straddles either adjacent edge.
+            if a.magnitude2() <= clearance * clearance {
+                return None;
+            }
             let b = p1 - c;
             let s0 = r.x * a.y - r.y * a.x; // v times a
             let s1 = r.x * b.y - r.y * b.x; // v times b
@@ -151,6 +131,23 @@ pub fn include_with_tolerance<'a>(
         })
         .map(|counter| counter > 0)
         .unwrap_or(false)
+}
+
+#[test]
+fn vertices_on_a_split_boundary_are_not_interior() {
+    let rim = PolylineCurve::from(vec![
+        Point2::new(0., 0.),
+        Point2::new(1., 0.),
+        Point2::new(2., 0.),
+        Point2::new(2., 1.),
+        Point2::new(1., 1.),
+        Point2::new(0., 1.),
+    ]);
+    for &p in rim.iter() {
+        assert!(!include_with_tolerance([&rim], p, 1e-12), "{p:?}");
+        assert!(!rim.include(p));
+    }
+    assert!(rim.include(Point2::new(1., 0.5)));
 }
 
 impl<P> AsRef<Vec<P>> for PolylineCurve<P> {

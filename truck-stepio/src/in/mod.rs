@@ -21,6 +21,8 @@ use truck_topology::compress::*;
 
 pub mod convert;
 pub mod diagnostics;
+/// Opt-in reconstruction of loose vertices and edges within an explicit budget
+pub mod repair;
 /// Geometry parsed from STEP that can be handled by truck
 pub mod step_geometry;
 mod support_domain;

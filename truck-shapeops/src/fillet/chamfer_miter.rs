@@ -2261,7 +2261,9 @@ fn cylinder_corner_contacts(
     let cy = radius * tangent / radius.hypot(tangent);
     let cz = radius * radius / radius.hypot(tangent);
     let rz = ((radius - inset).powi(2) - side * side).sqrt();
-    if cy >= side || cz <= radius - flat || rz >= radius - flat {
+    // These bounds alone make the corner plane cut material: every section across the axis
+    // meets it in a line parallel to the lip. The order of `cy` and `side` does not matter.
+    if cz <= radius - flat || rz >= radius - flat {
         return None;
     }
     Some([cy, cz, rz])

@@ -23,7 +23,7 @@ impl fmt::Display for Skipped {
 /// The result of a conversion, with what was left out of it.
 pub type Converted<T> = Result<(T, Vec<Skipped>), StepConvertingError>;
 
-fn ref_id<T>(place_holder: &PlaceHolder<T>) -> u64 {
+pub(super) fn ref_id<T>(place_holder: &PlaceHolder<T>) -> u64 {
     match place_holder {
         PlaceHolder::Ref(Name::Entity(idx)) => *idx,
         _ => 0,
@@ -104,7 +104,7 @@ impl Table {
     }
 
     /// The edge curves reachable from the loops of `shell`, with repetition.
-    fn shell_edge_curves(&self, shell: &ShellHolder) -> Vec<(u64, EdgeCurveHolder)> {
+    pub(super) fn shell_edge_curves(&self, shell: &ShellHolder) -> Vec<(u64, EdgeCurveHolder)> {
         shell
             .cfs_faces_holder(self)
             .filter_map(move |face| self.face_any_to_orientation_and_face(face))
@@ -115,7 +115,7 @@ impl Table {
             .collect()
     }
 
-    fn shell_vertices(
+    pub(super) fn shell_vertices(
         &self,
         shell: &ShellHolder,
         skipped: &mut Vec<Skipped>,
@@ -168,7 +168,10 @@ impl Table {
 
     /// The owned edge curve. A surface curve keeps only its 3D curve and, when it resolves, its
     /// master pcurve, so that an unsupported neighbouring surface does not take the edge with it.
-    fn edge_curve_owned(&self, edge: &EdgeCurveHolder) -> Result<EdgeCurve, StepConvertingError> {
+    pub(super) fn edge_curve_owned(
+        &self,
+        edge: &EdgeCurveHolder,
+    ) -> Result<EdgeCurve, StepConvertingError> {
         use PreferredSurfaceCurveRepresentation::*;
         let mut edge = edge.clone();
         if let Some(surface_curve) = self.surface_curve.get(&ref_id(&edge.edge_geometry)) {
@@ -302,7 +305,7 @@ impl Table {
         })
     }
 
-    fn shell_faces(
+    pub(super) fn shell_faces(
         &self,
         shell: &ShellHolder,
         eidx_map: &HashMap<u64, usize>,

@@ -136,9 +136,18 @@ fn collide_seg_triangle(seg: [Point3; 2], tri: [Point3; 3], precise: bool) -> Op
         (false, false) if dotapnor * dotaqnor > 0.0 => return None,
         (false, false) => seg[0] + dotapnor / (dotapnor - dotaqnor) * (seg[1] - seg[0]),
     };
-    if f64::signum(ab.cross(nor).dot(h - tri[0]) + TOLERANCE2)
-        + f64::signum(bc.cross(nor).dot(h - tri[1]) + TOLERANCE2)
-        + f64::signum(ca.cross(nor).dot(h - tri[2]) + TOLERANCE2)
+    // The edge tests scale with the edge length and normal, so allow the same roundoff
+    // distance as the plane test. A wider margin joins faces separated by a real gap.
+    let margin = |edge: Vector3| {
+        if precise {
+            TOLERANCE2.max(tolerance * edge.magnitude())
+        } else {
+            TOLERANCE2
+        }
+    };
+    if f64::signum(ab.cross(nor).dot(h - tri[0]) + margin(ab))
+        + f64::signum(bc.cross(nor).dot(h - tri[1]) + margin(bc))
+        + f64::signum(ca.cross(nor).dot(h - tri[2]) + margin(ca))
         >= 2.0
     {
         Some(h)
@@ -318,6 +327,43 @@ fn triangle_seams_survive_roundoff_without_turning_coplanar_faces_into_crossings
         assert!(collide_triangles(plane, plane).is_none());
         let above = plane.map(|p| p + Vector3::unit_z() * (2.0 * TOLERANCE));
         assert!(collide_triangles(plane, above).is_none());
+    }
+}
+
+#[test]
+fn precise_seam_on_a_split_face_keeps_both_pieces() {
+    // The face diagonal crosses the seam, and roundoff puts the crossing just off the seam.
+    for scale in [0.001, 0.1, 1.0, 10.0] {
+        let p = |x, y, z| Point3::new(x, y, z) * scale;
+        let face = [
+            [p(100., 100., 40.), p(0., 0., 40.), p(100., 0., 40.)],
+            [p(0., 100., 40.), p(0., 0., 40.), p(100., 100., 40.)],
+        ];
+        let seam = [
+            p(30., 70., 40.),
+            p(30., 20., 40.),
+            p(29.210171606315285, 70., 37.88530335792049),
+        ];
+        let length: f64 = face
+            .iter()
+            .filter_map(|&tri| collide_triangles_with_precision(tri, seam, true))
+            .map(|(a, b)| a.distance(b))
+            .sum();
+        assert!((length - 50. * scale).abs() < 1.0e-9 * scale, "{scale}");
+    }
+}
+
+#[test]
+fn precise_edge_contact_rejects_a_near_miss_at_every_scale() {
+    for scale in [10.0, 100.0, 10000.0] {
+        let p = |x, y, z| Point3::new(x, y, z) * scale;
+        let tri = [p(0., 0., 0.), p(1., 0., 0.), p(0., 1., 0.)];
+        let hits = |y| {
+            let seg = [p(0.3, y, -1.), p(0.3, y, 1.)];
+            collide_seg_triangle(seg, tri, true).is_some()
+        };
+        assert!(hits(1.0e-13) && hits(0.0) && hits(-1.0e-14), "{scale}");
+        assert!(!hits(-1.0e-13), "{scale}");
     }
 }
 

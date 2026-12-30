@@ -47,7 +47,7 @@ fn prism(p: &[f64], curved: bool) -> Solid {
     builder::tsweep(&face, direction)
 }
 
-fn revol(p: &[f64], curved: bool) -> Solid {
+fn revol(p: &[f64], curved: bool, patches: usize) -> Solid {
     let (origin, d) = (point(p), vector(&p[3..]).normalize());
     let mut profile = outline(&p[7..], curved);
     let axial = |v: &Vertex| (v.point() - origin).cross(d).magnitude() < TOLERANCE;
@@ -70,8 +70,7 @@ fn revol(p: &[f64], curved: bool) -> Solid {
     if face.oriented_surface().normal(0., 0.).dot(tangent) < 0. {
         face.invert();
     }
-    // Three patches keep full-turn spans below pi without a seam at each quadrant.
-    builder::rsweep(&face, origin, d, Deg(p[6]), 3)
+    builder::rsweep(&face, origin, d, Deg(p[6]), patches)
 }
 
 fn torus(major: f64, minor: f64) -> Solid {
@@ -111,6 +110,20 @@ fn cone(p: &[f64]) -> Solid {
         shell.push(builder::try_attach_plane(&[w.inverse()]).unwrap());
     }
     Solid::new(vec![shell])
+}
+
+fn check(result: &Solid, volume: f64, genera: &[usize], area: f64, tol: f64) {
+    common::assert_solid(result, volume, genera, tol);
+    let mesh = result.triangulation(tol);
+    assert!(
+        mesh.face_iter().all(|f| f.surface().is_some()),
+        "missing mesh"
+    );
+    let measured = common::surface_area(&mesh.to_polygon());
+    assert!(
+        (measured - area).abs() <= area * 0.002 + TOLERANCE,
+        "area {measured}, expected {area}"
+    );
 }
 
 type Step = (String, String, Vec<String>, Vec<f64>);
@@ -173,7 +186,7 @@ fn replay(case: Value) -> std::result::Result<(), Diagnostic> {
             "ttranslate" => builder::translated(a(), vector(&p)),
             "nurbsconvert" => nurbs_box(a()),
             "copy" => a().mapped(|p| *p, Clone::clone, Clone::clone),
-            "revol" | "arcrevol" => revol(&p, op == "arcrevol"),
+            "revol" | "arcrevol" => revol(&p, op == "arcrevol", 3),
             "fillet" => {
                 let (v, w) = (point(&p[1..]), point(&p[4..]));
                 let edge = a()
@@ -211,17 +224,7 @@ fn replay(case: Value) -> std::result::Result<(), Diagnostic> {
         shapes.insert(name, solid);
     }
     let result = &shapes["result"];
-    common::assert_solid(result, volume, &genera, tol);
-    let mesh = result.triangulation(tol);
-    assert!(
-        mesh.face_iter().all(|f| f.surface().is_some()),
-        "missing mesh"
-    );
-    let measured = common::surface_area(&mesh.to_polygon());
-    assert!(
-        (measured - area).abs() <= area * 0.002 + TOLERANCE,
-        "area {measured}, expected {area}"
-    );
+    check(result, volume, &genera, area, tol);
     Ok(())
 }
 
@@ -251,17 +254,24 @@ mod tests {
     #[test]
     fn revolved_slot_on_a_box_face() {
         // bcut_simple/G6 rotates a rounded slot about an axis above the stock.
-        replay(serde_json::json!({
-            "steps": [
-                ["box", "b", [], [100, 100, 40]],
-                ["arcrevol", "r", [], [0, 0, 50, 0, 1, 0, 360,
-                    50, 20, 40, 50, 45, 40, 50, 70, 40, 40, 80, 40,
-                    30, 70, 40, 30, 45, 40, 30, 20, 40, 40, 10, 40]],
-                ["bcut", "result", ["b", "r"], []]
-            ],
-            "area": 41187.4, "volume": 330656.7793183683, "genera": [1]
-        }))
-        .unwrap();
+        let profile = [
+            0., 0., 50., 0., 1., 0., 360., 50., 20., 40., 50., 45., 40., 50., 70., 40., 40., 80.,
+            40., 30., 70., 40., 30., 45., 40., 30., 20., 40., 40., 10., 40.,
+        ];
+        let mut failures = Vec::new();
+        for patches in [2, 3, 4, 5, 6, 8] {
+            let outcome = std::panic::catch_unwind(|| {
+                let stock = cuboid(Point3::origin(), Point3::new(100., 100., 40.));
+                let cutter = revol(&profile, true, patches);
+                let tol = 41187.4f64.sqrt() * 0.0001;
+                let cut = try_subtract(&stock, &cutter, tol).unwrap();
+                check(&cut, 330656.7793183683, &[1], 41187.4, tol);
+            });
+            if outcome.is_err() {
+                failures.push(patches);
+            }
+        }
+        assert!(failures.is_empty(), "failed with {failures:?} patches");
     }
 
     #[test]
