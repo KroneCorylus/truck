@@ -644,11 +644,13 @@ where
                         false => ShapesOpStatus::Neither,
                     };
                     let mut a = coincident::FaceLoops {
+                        chord_error: tol,
                         geom: &mut geom_loops_store0,
                         poly: &mut poly_loops_store0,
                         index: face_index0,
                     };
                     let mut b = coincident::FaceLoops {
+                        chord_error: tol,
                         geom: &mut geom_loops_store1,
                         poly: &mut poly_loops_store1,
                         index: face_index1,
@@ -844,9 +846,12 @@ where
                                 let mut pemap = HashMap::default();
                                 let mut gemap = HashMap::default();
                                 insert_intersection_vertex(
-                                    &mut poly_loops_store0,
-                                    &mut geom_loops_store0,
-                                    face_index0,
+                                    coincident::FaceLoops {
+                                        chord_error: tol,
+                                        geom: &mut geom_loops_store0,
+                                        poly: &mut poly_loops_store0,
+                                        index: face_index0,
+                                    },
                                     pv,
                                     gv,
                                     &surface1,
@@ -854,9 +859,12 @@ where
                                     &mut gemap,
                                 )?;
                                 insert_intersection_vertex(
-                                    &mut poly_loops_store1,
-                                    &mut geom_loops_store1,
-                                    face_index1,
+                                    coincident::FaceLoops {
+                                        chord_error: tol,
+                                        geom: &mut geom_loops_store1,
+                                        poly: &mut poly_loops_store1,
+                                        index: face_index1,
+                                    },
                                     pv,
                                     gv,
                                     &surface0,
@@ -1033,11 +1041,8 @@ where S: ParametricSurface3D + SearchNearestParameter<D2, Point = Point3> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn insert_intersection_vertex<C, S>(
-    poly: &mut LoopsStore<Point3, PolylineCurve>,
-    geom: &mut LoopsStore<Point3, C>,
-    index: usize,
+    mut face: coincident::FaceLoops<'_, C>,
     pv: &Vertex<Point3>,
     gv: &Vertex<Point3>,
     other: &S,
@@ -1048,14 +1053,17 @@ where
     C: Cut<Point = Point3, Vector = Vector3> + SearchNearestParameter<D1, Point = Point3>,
     S: ParametricSurface3D + SearchNearestParameter<D2, Point = Point3>,
 {
-    let Some((w, e, mut kind)) = poly[index].search_parameter(pv.point()) else {
+    let Some((w, e, mut kind)) = face.poly[face.index].search_parameter(pv.point()) else {
         return coincident::insert_vertex(
-            &mut coincident::FaceLoops { geom, poly, index },
+            &mut face,
             pv,
             gv,
             BOOLEAN_IDENTITY * (1. + gv.point().to_vec().magnitude()),
         );
     };
+    let coincident::FaceLoops {
+        geom, poly, index, ..
+    } = face;
     let mut parameter = None;
     if matches!(kind, ParameterKind::Inner(_)) {
         let curve = geom[index][w][e].curve();

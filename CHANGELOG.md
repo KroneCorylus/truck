@@ -6,6 +6,9 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Skip distant edge pairs and curve projections when matching coincident faces.
+  The new `subtract_revolved_holes` benchmark checks volume and face count. For
+  100 holes the local median fell from 5.772 s to 332 ms over three samples.
 - Replace Boundary's creased Coons-span network with a smooth Gordon NURBS surface:
   C1 cubic section skins minus the intersection-grid interpolant. Exact polynomial
   reparameterization and positive smooth homogeneous scaling reconcile nonuniform

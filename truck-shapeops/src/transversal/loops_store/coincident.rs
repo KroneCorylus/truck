@@ -15,6 +15,7 @@ type Boundary2D = truck_meshalgo::prelude::PolylineCurve<Point2>;
 
 /// The loops of one face in both representations.
 pub(super) struct FaceLoops<'a, C> {
+    pub chord_error: f64,
     pub geom: &'a mut LoopsStore<Point3, C>,
     pub poly: &'a mut LoopsStore<Point3, PolylineCurve>,
     pub index: usize,
@@ -173,6 +174,8 @@ where
     let mut points: Vec<Point3> = Vec::new();
     for (wa, wire_a) in a.poly[a.index].iter().enumerate() {
         for (ea, edge_a) in wire_a.iter().enumerate() {
+            let curve_a = edge_a.curve();
+            let bounds_a: BoundingBox<Point3> = curve_a.iter().collect();
             for (wb, wire_b) in b.poly[b.index].iter().enumerate() {
                 for (eb, edge_b) in wire_b.iter().enumerate() {
                     // Shared curves meet at every tessellation vertex. Their overlap is handled by
@@ -198,8 +201,16 @@ where
                         }
                     }
                     let ends = [edge_a.front(), edge_a.back(), edge_b.front(), edge_b.back()];
-                    for seg_a in edge_a.curve().windows(2) {
-                        for seg_b in edge_b.curve().windows(2) {
+                    let curve_b = edge_b.curve();
+                    let bounds_b: BoundingBox<Point3> = curve_b.iter().collect();
+                    if (0..3).any(|i| {
+                        bounds_a.max()[i] + precision < bounds_b.min()[i]
+                            || bounds_b.max()[i] + precision < bounds_a.min()[i]
+                    }) {
+                        continue;
+                    }
+                    for seg_a in curve_a.windows(2) {
+                        for seg_b in curve_b.windows(2) {
                             let Some(p) = segments_cross(
                                 [seg_a[0], seg_a[1]],
                                 [seg_b[0], seg_b[1]],
@@ -259,10 +270,11 @@ fn unify_vertices<C>(
 where
     C: Cut<Point = Point3, Vector = Vector3> + SearchNearestParameter<D1, Point = Point3>,
 {
-    let mut vertices: Vec<(Vertex<Point3>, Vertex<Point3>)> = Vec::new();
+    let mut vertices = Vec::new();
+    let mut seen = rustc_hash::FxHashSet::default();
     for (w, wire) in from.poly[from.index].iter().enumerate() {
         for (e, edge) in wire.iter().enumerate() {
-            if !vertices.iter().any(|(pv, _)| pv == edge.front()) {
+            if seen.insert(edge.front().id()) {
                 let gv = from.geom[from.index][w][e].front().clone();
                 vertices.push((edge.front().clone(), gv));
             }
@@ -283,13 +295,23 @@ pub(super) fn insert_vertex<C>(
 where
     C: Cut<Point = Point3, Vector = Vector3> + SearchNearestParameter<D1, Point = Point3>,
 {
+    let point = gv.point();
+    let margin = into.chord_error + tolerance;
     let position = into.geom[into.index]
         .iter()
         .enumerate()
         .find_map(|(w, wire)| {
             wire.iter().enumerate().find_map(|(e, edge)| {
+                // A plate can already contain hundreds of earlier cuts. Only
+                // project onto curves within the chord error of their polylines.
+                let polyline = into.poly[into.index][w][e].curve();
+                let bounds: BoundingBox<Point3> = polyline.iter().collect();
+                if (0..3).any(|i| {
+                    point[i] < bounds.min()[i] - margin || point[i] > bounds.max()[i] + margin
+                }) {
+                    return None;
+                }
                 let curve = edge.curve();
-                let point = gv.point();
                 let t = curve_parameter_with_tolerance(&curve, point, tolerance)?;
                 let kind = if point.distance(edge.absolute_front().point()) <= tolerance {
                     ParameterKind::Front

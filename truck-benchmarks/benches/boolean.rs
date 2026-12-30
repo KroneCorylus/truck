@@ -21,6 +21,35 @@ fn circle_remove(bencher: Bencher) {
 }
 
 #[divan::bench(args = [1, 10, 30, 100], sample_count = 20, sample_size = 1, max_time = 10)]
+fn subtract_revolved_holes(bencher: Bencher, holes: usize) {
+    // CAD hole tools start on the stock face and revolve a straight profile.
+    let (plate, _) = plate_and_cutters(holes);
+    let shells = centers(holes, 0.).map(|origin| {
+        let start = builder::vertex(origin + Vector3::unit_x());
+        let edge: Edge = builder::tsweep(&start, Vector3::unit_z() * 4.);
+        let mut shell: Shell = builder::rsweep(
+            &edge,
+            origin,
+            Vector3::unit_z(),
+            Rad(-std::f64::consts::TAU),
+            4,
+        );
+        for rim in shell.extract_boundaries() {
+            shell.push(builder::try_attach_plane(vec![rim.inverse()]).unwrap());
+        }
+        shell
+    });
+    let cutters = Solid::new(shells.collect());
+    let run = || {
+        truck_shapeops::try_subtract(black_box(&plate), black_box(&cutters), TOL).expect("subtract")
+    };
+    let result = run();
+    check_volume(&result, plate_volume(holes));
+    assert_eq!(result.face_iter().count(), 6 + 4 * holes);
+    bencher.bench(run);
+}
+
+#[divan::bench(args = [1, 10, 30, 100], sample_count = 20, sample_size = 1, max_time = 10)]
 fn subtract_batch(bencher: Bencher, holes: usize) {
     let (plate, cutters) = plate_and_cutters(holes);
     let cutters = Solid::new(

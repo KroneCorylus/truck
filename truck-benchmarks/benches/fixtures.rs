@@ -36,7 +36,7 @@ fn dimensions(holes: usize) -> (usize, usize) {
     (cols, holes.div_ceil(cols))
 }
 
-fn centers(holes: usize, z: f64) -> impl Iterator<Item = Point3> {
+pub fn centers(holes: usize, z: f64) -> impl Iterator<Item = Point3> {
     let (cols, _) = dimensions(holes);
     (0..holes).map(move |i| {
         Point3::new(
