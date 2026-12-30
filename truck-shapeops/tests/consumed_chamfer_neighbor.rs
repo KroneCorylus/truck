@@ -103,3 +103,36 @@ fn unequal_chamfer_consumes_a_short_neighbor_and_preserves_setbacks() {
         }
     }
 }
+
+#[test]
+fn unselected_corner_edge_disappears_at_the_exact_setback() {
+    let block = common::modeling::cuboid(Point3::origin(), Point3::new(10., 10., 10.));
+    let corner = common::blend::edge_through(&block.boundaries()[0], Point3::new(10., 10., 5.));
+    let input = try_chamfer_solid_edges(&block, &[corner.id()], 1., TOL)
+        .unwrap()
+        .solid;
+    let guide = common::blend::edge_through(&input.boundaries()[0], Point3::new(4., 10., 0.));
+    for d in [0.99_f64, 1., 1.01] {
+        let result = try_chamfer_solid_edges(&input, &[guide.id()], d, TOL).unwrap();
+        // At y = 10 - u the two removed wedges overlap by (1 - u) * (d - u).
+        let m = d.min(1.);
+        let overlap = d * m - (d + 1.) * m.powi(2) / 2. + m.powi(3) / 3.;
+        let volume = 995. - 5. * d * d + overlap;
+        common::assert_solid(&result.solid, volume, &[0], TOL);
+        common::blend::assert_step(&result.solid, volume, TOL);
+        let on_corner = |p: Point3| (p.x + p.y - 19.).abs() < TOLERANCE && p.z.abs() < TOLERANCE;
+        let residual: Vec<_> = result.solid.boundaries()[0]
+            .edge_iter()
+            .filter(|e| {
+                e.orientation() && on_corner(e.front().point()) && on_corner(e.back().point())
+            })
+            .collect();
+        assert_eq!(residual.len(), usize::from(d < 1.));
+        if let Some(edge) = residual.first() {
+            let length = edge.front().point().distance(edge.back().point());
+            assert!((length - (1. - d) * 2_f64.sqrt()).abs() < TOLERANCE);
+        }
+        let apex = Point3::new(10., 9., (d - 1.).max(0.));
+        assert!(result.solid.vertex_iter().any(|v| v.point().near(&apex)));
+    }
+}

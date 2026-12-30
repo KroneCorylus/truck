@@ -6,6 +6,12 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Check chamfer distances, angles and material on acute and obtuse wedges
+  from either reference face. Verify the remaining edge length and volume
+  before, at and past the setback that consumes an unselected edge. PiezaCAD
+  checks ambiguity at a branching seam and recovery after an edit restores
+  a missing face.
+
 - Let successive fillets and chamfers on a prism meet at the exact edge
   where a rectangular face disappears. Keep the earlier blend and its edge
   in the solid, omit the vanished face from replacement history and reject

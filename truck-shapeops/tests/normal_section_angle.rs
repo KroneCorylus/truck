@@ -217,3 +217,75 @@ fn normal_section_angles_reject_invalid_parameters_and_nonlocal_contacts() {
     );
     assert_eq!(before, serde_json::to_string(&solid.compress()).unwrap());
 }
+
+#[test]
+fn changing_the_wedge_keeps_the_reference_setback_and_bevel_angle() {
+    let distance = 0.75;
+    let angle = 30_f64.to_radians();
+    for opening in [60_f64, 110.] {
+        let theta = opening.to_radians();
+        let x = Vector3::unit_x();
+        let slope = Vector3::new(theta.cos(), theta.sin(), 0.);
+        let [o, a, b] =
+            [Vector3::zero(), 4. * x, 4. * slope].map(|v| Vertex::new(Point3::from_vec(v)));
+        let triangle = vec![
+            builder::line(&o, &a),
+            builder::line(&a, &b),
+            builder::line(&b, &o),
+        ];
+        let solid: Solid = builder::tsweep(
+            &builder::try_attach_plane(&[triangle.into()]).unwrap(),
+            2. * Vector3::unit_z(),
+        );
+        let guide = common::blend::edge_through(&solid.boundaries()[0], Point3::new(0., 0., 1.));
+        // Sine rule in the removed triangle. Its height along the guide is two.
+        let other = distance * angle.sin() / (theta + angle).sin();
+        let volume = (16. - distance * other) * theta.sin();
+        for (reference_dir, opposite_dir) in [(x, slope), (slope, x)] {
+            let reference = solid
+                .face_iter()
+                .find(|f| {
+                    f.vertex_iter().all(|v| {
+                        v.point()
+                            .to_vec()
+                            .dot(reference_dir.cross(Vector3::unit_z()))
+                            .abs()
+                            < TOLERANCE
+                    })
+                })
+                .unwrap();
+            for edge in [guide.clone(), guide.inverse()] {
+                let wire: Wire = vec![edge].into();
+                let result = try_chamfer_solid_along_wire_angle(
+                    &solid,
+                    &wire,
+                    reference.id(),
+                    distance,
+                    Rad(angle),
+                    0.001,
+                )
+                .unwrap();
+                common::assert_solid(&result.solid, volume, &[0], 0.001);
+                let [bevel] = result.generated_faces.as_slice() else {
+                    panic!("expected one bevel")
+                };
+                for z in [0., 2.] {
+                    let corner = Point3::new(0., 0., z);
+                    let contact = |dir: Vector3| {
+                        bevel
+                            .vertex_iter()
+                            .map(|v| v.point())
+                            .find(|p| (*p - corner).cross(dir).magnitude() < TOLERANCE)
+                            .unwrap()
+                    };
+                    let start = contact(reference_dir);
+                    let end = contact(opposite_dir);
+                    assert!((start.distance(corner) - distance).abs() < TOLERANCE);
+                    assert!((end.distance(corner) - other).abs() < TOLERANCE);
+                    let measured = (corner - start).angle(end - start);
+                    assert!((measured.0 - angle).abs() < TOLERANCE);
+                }
+            }
+        }
+    }
+}

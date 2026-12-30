@@ -128,7 +128,6 @@ Each row gives a remaining case from the capability inventory.
 | F03 | Different radii meeting at a corner | partial | Tied largest radii such as 3, 3, 1 and the A2 four-edge apex (stream C) |
 | F04 | Tapered radius reaching zero | partial | Finish the mixed convex and concave junctions in D2 (stream C) |
 | F06 | Smoothness within and between blends | partial | Continuity in partially selected and asymmetric corners; two-edge fillet miters are creases |
-| C03 | Distance-and-angle chamfers | partial | Check both setback and angle on a non-right planar wedge before and after changing the wedge angle |
 | C04 | Constant-throat chamfers | unverified | Recreate `bug28828_8`, `bug28828_10`; throat along the edge |
 | C05 | Constant throat with penetration | unverified | Recreate `bug28828_9`, `bug28828_11`, NURBS `bug28828_6` |
 | C06 | Meaning of distance on curved supports | behavior difference | Radius-2 cylinder, chord setback 1, each convention measured |
@@ -138,7 +137,6 @@ Each row gives a remaining case from the capability inventory.
 | G05 | Curved and closed spline spines | partial | Resolve G1 in stream F, check the closed shell in `bug30940_1` and the four chain failures in stream B |
 | T01 | Tangent propagation across support changes | partial | Open contours; several neighboring supports within one original edge |
 | T02 | Closed chains and periodic seams | partial | Toroidal seams through terminations; closed single-edge spline contours |
-| T03 | Branching or ambiguous chain selection | partial | Verify the ambiguity diagnostic at a vertex with two tangent candidates |
 | T04 | Open shells and free-boundary terminations | partial | Two-face open shell ending at a free boundary (scope decision G) |
 | J02 | Single blend ending across several faces | partial | Nonplanar multi-face caps, moved seams |
 | J04 | Two-edge junction, nonorthogonal supports | partial | Unequal draft angles and multi-blend configurations |
@@ -147,7 +145,6 @@ Each row gives a remaining case from the capability inventory.
 | J07 | General curved multi-blend corners | partial | Cylinder/cone or spline supports at a multi-edge corner (streams A and B) |
 | D01 | Contact collapse and singular tips | partial | Non-tangent junctions, near-equal cylindrical corners |
 | D02 | Disappearing support faces | partial | A thin face shrinking to zero with both parallel edges selected at once, or under intersecting rounds |
-| D03 | Disappearing unselected edges | partial | A chamfer crossing the exact limit where an unselected edge vanishes |
 | D04 | Folded offsets and overlapping patches | partial | Radius growing through curvature and overlap limits: valid result or clear rejection |
 | D05 | Contact crossing a trim loop or hole | partial | A hole or split boundary in the contact path, clearance across tolerance |
 | D06 | Remote collisions and self-intersection | partial | A blend approaching a remote wall or cavity |
