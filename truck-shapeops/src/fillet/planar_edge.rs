@@ -96,6 +96,18 @@ pub(super) fn blend(
     blend: Blend,
     tol: f64,
 ) -> Result<Shell, Diagnostic> {
+    blend_one(shell, id, blend, tol, false).map(|(shell, _)| shell)
+}
+
+// Only the solid-level caller can omit a face from the history. Batch operations
+// still need all original face slots to locate their remaining selections.
+pub(super) fn blend_one(
+    shell: &Shell,
+    id: EdgeID,
+    blend: Blend,
+    tol: f64,
+    consume: bool,
+) -> Result<(Shell, Option<usize>), Diagnostic> {
     let operation = match blend {
         Blend::Fillet(_) => "fillet_solid_edges",
         Blend::Chamfer(_) => "chamfer_solid_edge",
@@ -111,6 +123,19 @@ pub(super) fn blend(
         return Err(error(Code::UnsupportedTopology));
     };
     let edge = shell[a].edge_iter().find(|e| e.id() == id).unwrap();
+    if consume {
+        for face in [&shell[a], &shell[b]] {
+            if !matches!(face.surface(), Surface::Plane(_))
+                || face.absolute_boundaries().len() != 1
+                || face.absolute_boundaries()[0].len() != 4
+                || !face
+                    .edge_iter()
+                    .all(|e| matches!(e.curve(), Curve::Line(_)))
+            {
+                return Err(error(Code::OutsideNeighbour));
+            }
+        }
+    }
     let (start, finish) = (edge.front(), edge.back());
     let delta = finish.point() - start.point();
     let length = delta.magnitude();
@@ -192,10 +217,68 @@ pub(super) fn blend(
     if surface.normal(0.5, 0.5).dot(n + m) < 0. {
         surface.invert();
     }
-    let lines = [
+    let mut lines = [
         builder::line(&contact[0][0], &contact[1][0]),
         builder::line(&contact[0][1], &contact[1][1]),
     ];
+    let mut consumed = None;
+    if consume {
+        let outside = || error(Code::OutsideNeighbour);
+        // Only a through cut on a prism can be certified from its two cap trims.
+        if removed.len() != 2
+            || n.cross(m).dot(axis) <= 0.
+            || transitions
+                .iter()
+                .any(|(paths, walk)| !walk.is_empty() || paths.iter().any(|path| !path.is_empty()))
+            || !shell.iter().enumerate().all(|(i, face)| {
+                if end_faces.contains(&i) {
+                    return matches!(face.surface(), Surface::Plane(plane)
+                        if plane.normal().cross(axis).magnitude() <= TOLERANCE);
+                }
+                match face.surface().elementary() {
+                    Some((Elementary::Plane(plane), _)) => {
+                        plane.normal().dot(axis).abs() <= TOLERANCE
+                    }
+                    Some((Elementary::Cylinder { axis: dir, .. }, _)) => {
+                        dir.cross(axis).magnitude() <= TOLERANCE
+                    }
+                    _ => false,
+                }
+            })
+        {
+            return Err(outside());
+        }
+        for (i, side) in [a, b].into_iter().enumerate() {
+            let face = &shell[side];
+            let (v, w) = (&contact[0][i], &contact[1][i]);
+            let origin = [p, q][i];
+            // Endpoint snapping in trim_contact must never swallow a narrow strip
+            // or accept an overshoot. Require agreement up to evaluation roundoff.
+            let eps = (64.
+                * f64::EPSILON
+                * (1. + length + origin.to_vec().magnitude() + start.point().to_vec().magnitude()))
+            .min(TOLERANCE);
+            if origin.distance(v.point()) > eps || (origin + delta).distance(w.point()) > eps {
+                return Err(outside());
+            }
+            if let Some(existing) = face
+                .edge_iter()
+                .find(|e| (e.front() == v && e.back() == w) || (e.front() == w && e.back() == v))
+            {
+                if consumed.replace(side).is_some() || existing.id() == id {
+                    return Err(outside());
+                }
+                lines[i] = if existing.front() == v {
+                    existing
+                } else {
+                    existing.inverse()
+                };
+            }
+        }
+        if consumed.is_none() {
+            return Err(outside());
+        }
+    }
     let mut cross = Vec::new();
     let mut connectors = HashMap::default();
     let mut cap_patches = Vec::new();
@@ -496,6 +579,9 @@ pub(super) fn blend(
     }
     let mut result = Shell::new();
     for (f, face) in shell.iter().enumerate() {
+        if Some(f) == consumed {
+            continue;
+        }
         let mut boundaries = Vec::new();
         for boundary in face.boundaries() {
             let mut pieces = Vec::new();
@@ -569,7 +655,7 @@ pub(super) fn blend(
     if result.shell_condition() != ShellCondition::Closed {
         return Err(error(Code::InvalidOutputTopology));
     }
-    Ok(result)
+    Ok((result, consumed))
 }
 
 #[allow(clippy::type_complexity)]

@@ -74,7 +74,31 @@ fn shell_index(solid: &Solid, edge: EdgeID) -> Option<usize> {
 }
 
 fn finish(solid: &Solid, index: usize, shell: Shell, tol: f64) -> Result<BlendResult, Diagnostic> {
-    let original = &solid.boundaries()[index];
+    finish_against(solid, index, &solid.boundaries()[index], shell, tol)
+}
+
+fn consume_support(
+    solid: &Solid,
+    edge: EdgeID,
+    blend: super::planar_edge::Blend,
+    tol: f64,
+) -> Option<BlendResult> {
+    let [original] = solid.boundaries().as_slice() else {
+        return None;
+    };
+    let (shell, consumed) = super::planar_edge::blend_one(original, edge, blend, tol, true).ok()?;
+    let mut retained = original.clone();
+    retained.remove(consumed?);
+    finish_against(solid, 0, &retained, shell, tol).ok()
+}
+
+fn finish_against(
+    solid: &Solid,
+    index: usize,
+    original: &Shell,
+    shell: Shell,
+    tol: f64,
+) -> Result<BlendResult, Diagnostic> {
     for (i, face) in shell.iter().enumerate() {
         if original.get(i).is_some_and(|old| old.id() == face.id()) {
             continue;
@@ -269,6 +293,8 @@ pub fn fillet_solid_edges(
 }
 
 /// Diagnostic variant of [`fillet_solid_edges`], preserving the input on failure.
+/// A single cut on a prism can meet the opposite edge of a rectangular face
+/// exactly. That face disappears and has no entry in `modified_faces`.
 pub fn try_fillet_solid_edges(
     solid: &Solid,
     edges: &[EdgeID],
@@ -434,6 +460,16 @@ fn try_fillet_solid_edges_impl(
         Ok(shell) => finish(solid, index, shell, tol).map_err(|e| e.operation(operation)),
         Err(error) => super::additive::fillet(solid, edges, radius, tol).or_else(|_| {
             if error.code == Code::OutsideNeighbour {
+                if let [edge] = edges {
+                    if let Some(result) = consume_support(
+                        solid,
+                        *edge,
+                        super::planar_edge::Blend::Fillet(radius),
+                        tol,
+                    ) {
+                        return Ok(result);
+                    }
+                }
                 if let Some(result) = fillet_across_planar_seam(solid, index, edges, radius, tol) {
                     return Ok(result);
                 }
@@ -680,7 +716,8 @@ pub fn chamfer_solid_edges(
     try_chamfer_solid_edges(solid, edges, distance, tol).ok()
 }
 
-/// An isolated chamfer may consume short neighboring edges while retaining their support faces.
+/// An isolated chamfer may consume short neighboring edges or, on a prism,
+/// one entire rectangular face if its opposite edge is the exact contact.
 /// Planar chamfers may cross curved terminal edges within their existing parameter bounds.
 ///
 /// Diagnostic variant of [`chamfer_solid_edges`]. Unsupported junctions return
@@ -756,8 +793,17 @@ pub fn try_chamfer_solid_edges(
             Err(error)
         }
     })
-    .map_err(|e| e.shell(index))?;
-    finish(solid, index, shell, tol).map_err(|e| e.operation(operation))
+    .map_err(|e| e.shell(index));
+    match (shell, edges) {
+        (Err(error), [edge]) if error.code == Code::OutsideNeighbour => consume_support(
+            solid,
+            *edge,
+            super::planar_edge::Blend::Chamfer([distance; 2]),
+            tol,
+        )
+        .ok_or(error),
+        (shell, _) => finish(solid, index, shell?, tol).map_err(|e| e.operation(operation)),
+    }
 }
 
 /// Resolves a supported tied chamfer corner by selecting an incident edge.
@@ -798,7 +844,8 @@ pub struct ChamferCornerPreference {
 /// that trim those sections. Surviving source edges retain their per-face distances.
 /// Planar rims with perpendicular planar walls and convex cylindrical corners may also
 /// include sharp line-line junctions: adjacent strips share their miter section.
-/// An isolated chamfer may consume short neighboring edges while retaining their support faces.
+/// An isolated chamfer may consume short neighboring edges or, on a prism,
+/// one entire rectangular face if its opposite edge is the exact contact.
 /// Planar chamfers may cross curved terminal edges within their existing parameter bounds.
 /// On cylindrical supports, distances use the nearest point to the perpendicular tangent
 /// offset. Unrelated curved faces and inner boundary loops are preserved. Convex two-edge
@@ -902,8 +949,19 @@ pub fn try_chamfer_solid_edges_with_distances(
             Err(error)
         }
     })
-    .map_err(|e| e.shell(index))?;
-    finish(solid, index, shell, tol).map_err(|e| e.operation(operation))
+    .map_err(|e| e.shell(index));
+    match (shell, edges) {
+        (Err(error), [(edge, setbacks)]) if error.code == Code::OutsideNeighbour => {
+            consume_support(
+                solid,
+                *edge,
+                super::planar_edge::Blend::Chamfer(*setbacks),
+                tol,
+            )
+            .ok_or(error)
+        }
+        (shell, _) => finish(solid, index, shell?, tol).map_err(|e| e.operation(operation)),
+    }
 }
 
 fn chamfer_selection_wires(

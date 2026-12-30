@@ -283,3 +283,107 @@ fn nearby_sequential_blends_preserve_the_narrow_face_between_them() {
         }
     }
 }
+
+#[test]
+fn sequential_blends_share_the_exact_edge_when_the_strip_disappears() {
+    for (a, scale, reverse) in [(4., 1., false), (5., 0.25, true), (6., 3., true)] {
+        let transform = if reverse {
+            Matrix4::from_translation(Vector3::new(-3., 8., 9.))
+                * Matrix4::from_axis_angle(Vector3::new(2., 1., 3.).normalize(), Rad(0.43))
+                * Matrix4::from_scale(scale)
+        } else {
+            Matrix4::identity()
+        };
+        let mut input = builder::transformed(&cube(), transform);
+        if reverse {
+            input = Solid::new(vec![input.boundaries()[0].iter().rev().cloned().collect()]);
+        }
+        let tol = TOL * scale;
+        let at = |y| transform.transform_point(Point3::new(0., y, SIZE / 2.));
+        let cut = |solid: &Solid, y, d, round| {
+            let id = edge(solid, at(y));
+            if round {
+                try_fillet_solid_edges(solid, &[id], d * scale, tol)
+            } else {
+                try_chamfer_solid_edges(solid, &[id], d * scale, tol)
+            }
+        };
+        let b = SIZE - a;
+        let removed = |round, d: f64| d * d * if round { 1. - PI / 4. } else { 0.5 };
+        for first_round in [true, false] {
+            let first = cut(&input, 0., a, first_round).unwrap();
+            let solid = &first.solid;
+            let before = serde_json::to_string(&solid.compress()).unwrap();
+            let prior = first.generated_faces[0].id();
+            let seam = edge(solid, at(a));
+            let strip = solid
+                .face_iter()
+                .find(|face| face.id() != prior && face.edge_iter().any(|e| e.id() == seam))
+                .unwrap()
+                .id();
+            for second_round in [true, false] {
+                let second = cut(solid, SIZE, b, second_round).unwrap_or_else(|e| {
+                    panic!("a={a}, first round={first_round}, second round={second_round}: {e}")
+                });
+                let volume = (SIZE.powi(3)
+                    - SIZE * (removed(first_round, a) + removed(second_round, b)))
+                    * scale.powi(3);
+                common::assert_counts(&second.solid, 10, 15, 7);
+                common::assert_solid(&second.solid, volume, &[0], tol);
+                common::blend::assert_step(&second.solid, volume, tol);
+                assert!(second.solid.is_geometric_consistent());
+                assert_eq!(second.generated_faces.len(), 1);
+                assert!(second.generated_faces[0]
+                    .edge_iter()
+                    .any(|e| e.id() == seam));
+                assert!(second.solid.face_iter().any(|face| face.id() == prior));
+                for old in solid.face_iter() {
+                    let retained = second
+                        .solid
+                        .face_iter()
+                        .filter(|f| f.id() == old.id())
+                        .count();
+                    let changed = second
+                        .modified_faces
+                        .iter()
+                        .filter(|(id, _)| *id == old.id())
+                        .count();
+                    assert_eq!(retained + changed, usize::from(old.id() != strip));
+                }
+                for overshoot in [1e-8, 0.01] {
+                    assert!(cut(solid, SIZE, b + overshoot, second_round).is_err());
+                }
+            }
+            let selected = edge(solid, at(SIZE));
+            let distances = solid
+                .face_iter()
+                .filter(|face| face.edge_iter().any(|e| e.id() == selected))
+                .map(|face| {
+                    if face.id() == strip {
+                        b * scale
+                    } else {
+                        2. * scale
+                    }
+                })
+                .collect::<Vec<_>>();
+            let unequal = try_chamfer_solid_edges_with_distances(
+                solid,
+                &[(selected, [distances[0], distances[1]])],
+                &[],
+                tol,
+            )
+            .unwrap();
+            let volume = (SIZE.powi(3) - SIZE * (removed(first_round, a) + b)) * scale.powi(3);
+            common::assert_solid(&unequal.solid, volume, &[0], tol);
+            common::blend::assert_step(&unequal.solid, volume, tol);
+            assert!(unequal.generated_faces[0]
+                .edge_iter()
+                .any(|e| e.id() == seam));
+            assert_eq!(before, serde_json::to_string(&solid.compress()).unwrap());
+        }
+    }
+    let input = cube();
+    let id = edge(&input, Point3::new(0., 0., 5.));
+    assert!(try_fillet_solid_edges(&input, &[id], SIZE, TOL).is_err());
+    assert!(try_chamfer_solid_edges(&input, &[id], SIZE, TOL).is_err());
+}

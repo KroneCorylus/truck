@@ -71,20 +71,6 @@ Shares `fillet/modeling.rs` with B.
    but its largest sampled distance to OCCT is 0.07567, above 0.001.
    Compare the two corner patches and preserve the requested radii.
 
-### D. Sequential blends
-
-Owns `truck-shapeops/src/fillet/{along_wire,chamfer,chamfer_exit,modeling}.rs`.
-
-Handle intersecting selections in all four fillet and chamfer orders (W01)
-when the shared face disappears. On a 10-unit cube with parallel edges on
-one face, successive setbacks of 4 and 6 return `OutsideNeighbour` for all
-four orders. Check surviving contacts and face history at the transition.
-See `nearby_sequential_blends_preserve_the_narrow_face_between_them` for a
-positive-width control. C1 comparison discrepancies are in stream F.
-
-Preserve `tests/d_c1_continuation.rs`, `tests/d_c2_consumed_contour.rs` and the
-[C2 material oracle](audits/fillet-chamfer/oracles/d-c2-contour-material-oracle.py).
-
 ### E. STEP import and export
 
 Owns `truck-stepio` and import code in `truck-modeling`.
@@ -160,7 +146,7 @@ Each row gives a remaining case from the capability inventory.
 | J06 | Four or more blends at a vertex | partial | Fillets without a common spherical center and fillets on partially selected pyramid ridges |
 | J07 | General curved multi-blend corners | partial | Cylinder/cone or spline supports at a multi-edge corner (streams A and B) |
 | D01 | Contact collapse and singular tips | partial | Non-tangent junctions, near-equal cylindrical corners |
-| D02 | Disappearing support faces | partial | A thin face shrinking to zero under parallel and intersecting rounds |
+| D02 | Disappearing support faces | partial | A thin face shrinking to zero with both parallel edges selected at once, or under intersecting rounds |
 | D03 | Disappearing unselected edges | partial | A chamfer crossing the exact limit where an unselected edge vanishes |
 | D04 | Folded offsets and overlapping patches | partial | Radius growing through curvature and overlap limits: valid result or clear rejection |
 | D05 | Contact crossing a trim loop or hole | partial | A hole or split boundary in the contact path, clearance across tolerance |
@@ -169,8 +155,6 @@ Each row gives a remaining case from the capability inventory.
 | N02 | Rapidly changing curvature | partial | Curvature spike between samples, long/short edge ratios, tight tolerance |
 | N03 | Pcurve domains and seams | partial | Ellipsoidal polar projection branches |
 | N04 | Almost tangent, nearly coplanar edges | partial | Dihedral angle swept across each threshold at several scales |
-| W01 | Sequential fillet/chamfer composition | partial | All four fillet/chamfer orders at loss of the shared face (stream D) |
-| W04 | Stable references after topology edits | partial | Exercise a real upstream edit that removes a referenced face and check the downstream blend diagnostic |
 | W08 | Face-driven rolling ball, stopping faces | unverified | Face-pair fixture with an explicit stopping face |
 
 F05 (fillet section representation) is reference only: act on it only after an observed

@@ -6,6 +6,11 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Let successive fillets and chamfers on a prism meet at the exact edge
+  where a rectangular face disappears. Keep the earlier blend and its edge
+  in the solid, omit the vanished face from replacement history and reject
+  overlapping cuts. This also works with unequal chamfer setbacks.
+
 - Continue a trimmed spline rim on the original extruded wall and spline cap
   when a chamfer must cross a previous bevel. Fit contacts across smooth
   spline spans for equal distances, unequal distances and a distance with an
