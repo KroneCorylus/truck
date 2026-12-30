@@ -283,7 +283,8 @@ where
 {
     type Point = Point3;
     type Vector = Vector3;
-    fn subs(&self, t: f64) -> Point3 { self.search_triple(t, 100).unwrap().0 }
+    fn subs(&self, t: f64) -> Point3 { self.try_subs(t).expect("unresolved intersection") }
+    fn try_subs(&self, t: f64) -> Option<Point3> { self.search_triple(t, 100).map(|x| x.0) }
     fn der(&self, t: f64) -> Vector3 {
         let IntersectionCurve {
             surface0,
@@ -373,19 +374,36 @@ where
     type Point = Point3;
     #[inline(always)]
     fn parameter_division(&self, range: (f64, f64), tol: f64) -> (Vec<f64>, Vec<Point3>) {
+        self.try_parameter_division(range, tol)
+            .expect("unresolved intersection")
+    }
+}
+
+impl<C, S0, S1> IntersectionCurve<C, S0, S1>
+where
+    C: ParametricCurve3D,
+    S0: ParametricSurface3D + SearchNearestParameter<D2, Point = Point3>,
+    S1: ParametricSurface3D + SearchNearestParameter<D2, Point = Point3>,
+{
+    /// Returns no division if projection fails, without caching partial samples.
+    pub fn try_parameter_division(
+        &self,
+        range: (f64, f64),
+        tol: f64,
+    ) -> Option<(Vec<f64>, Vec<Point3>)> {
         let key = [range.0.to_bits(), range.1.to_bits(), tol.to_bits()];
         let mut cached = self.division.lock().unwrap();
         if let Some(division) = &*cached {
             if division.key == key {
-                return division.samples.clone();
+                return Some(division.samples.clone());
             }
         }
-        let samples = algo::curve::parameter_division(self, range, tol);
+        let samples = algo::curve::try_parameter_division(self, range, tol)?;
         *cached = Some(Division {
             key,
             samples: samples.clone(),
         });
-        samples
+        Some(samples)
     }
 }
 
@@ -437,7 +455,7 @@ where
         let t = self
             .leader()
             .search_nearest_parameter(point, hint, trials)?;
-        let pt = self.subs(t);
+        let pt = self.try_subs(t)?;
         match pt.near(&point) {
             true => Some(t),
             false => None,
@@ -495,6 +513,18 @@ mod double_projection_tests {
     use proptest::{prelude::*, property_test};
     use std::f64::consts::PI;
     type PResult = std::result::Result<(), TestCaseError>;
+
+    #[test]
+    fn disjoint_surfaces_have_no_projected_point() {
+        let p = Point3::origin();
+        let q = p + Vector3::unit_z();
+        let xy = |o| Plane::new(o, o + Vector3::unit_x(), o + Vector3::unit_y());
+        let line = Line(p, p + Vector3::unit_x());
+        let curve = IntersectionCurve::new(xy(p), xy(q), line);
+        assert_eq!(curve.try_subs(0.5), None);
+        assert!(curve.try_parameter_division((0., 1.), 0.001).is_none());
+        assert_eq!(curve.search_parameter(line.subs(0.5), None, 10), None);
+    }
 
     fn get_one_vector(u: [f64; 2]) -> Vector3 {
         let angle = 2.0 * PI * u[0];

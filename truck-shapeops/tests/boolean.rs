@@ -323,3 +323,59 @@ fn untouched_boolean_faces_keep_their_topology() {
         assert!(second.face_iter().any(|f| f == face));
     }
 }
+
+#[test]
+fn hemispherical_pocket_on_flat_face() {
+    let block = cuboid(Point3::origin(), Point3::new(10., 10., 10.));
+    let ball = sphere(Point3::new(5., 5., 10.), 2.);
+    let cut = truck_shapeops::try_subtract_with_effect(&block, &ball, TOL).unwrap();
+    assert!(cut.removed_material);
+    for original in block.face_iter() {
+        assert!(cut
+            .face_sources
+            .values()
+            .any(|&source| source == original.id()));
+    }
+    let volume = 1000. - 16. * PI / 3.;
+    assert_solid(&cut.solid, volume, &[0], 0.001);
+    common::blend::assert_step(&cut.solid, volume, 0.001);
+    assert!(cut.solid.is_geometric_consistent());
+}
+
+#[test]
+fn hemispherical_floor_on_equal_radius_bore() {
+    let block = cuboid(Point3::origin(), Point3::new(10., 10., 10.));
+    for depth in [0.5, 2., 5.] {
+        let center = Point3::new(5., 5., 10. - depth);
+        let v = builder::vertex(center + 2. * Vector3::unit_x());
+        let circle: Wire = builder::rsweep(&v, center, Vector3::unit_z(), Rad(2. * PI), 2);
+        let disc = builder::try_attach_plane(vec![circle]).unwrap();
+        let bore: Solid = builder::tsweep(&disc, Vector3::unit_z() * 7.);
+        let bored = truck_shapeops::try_subtract(&block, &bore, TOL).unwrap();
+        let ball = sphere(center, 2.);
+        let cut = truck_shapeops::try_subtract_with_effect(&bored, &ball, TOL).unwrap();
+        assert!(cut.removed_material);
+        for edge in bored.edge_iter() {
+            assert!(cut.solid.edge_iter().any(|e| e.id() == edge.id()));
+        }
+        assert_eq!(cut.face_sources.len(), bored.face_iter().count() - 1);
+        let volume = 1000. - 4. * PI * depth - 16. * PI / 3.;
+        assert_solid(&cut.solid, volume, &[0], 0.001);
+        common::blend::assert_step(&cut.solid, volume, 0.001);
+        assert!(cut.solid.is_geometric_consistent());
+    }
+}
+
+#[test]
+fn separate_hemispherical_pockets_on_a_tilted_face() {
+    let block = cuboid(Point3::origin(), Point3::new(10., 10., 10.));
+    let axis = Vector3::new(1., 2., 3.).normalize();
+    let rotate = |solid: &Solid| builder::rotated(solid, Point3::origin(), axis, Rad(0.7));
+    let mut stock = rotate(&block);
+    for x in [3., 7.] {
+        let tool = rotate(&sphere(Point3::new(x, 5., 0.), 1.5));
+        stock = truck_shapeops::try_subtract(&stock, &tool, TOL).unwrap();
+    }
+    assert_solid(&stock, 1000. - sphere_volume(1.5), &[0], 0.001);
+    assert!(stock.is_geometric_consistent());
+}

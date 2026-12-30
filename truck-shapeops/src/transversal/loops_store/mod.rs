@@ -217,13 +217,18 @@ impl<P: Copy + Tolerance + MetricSpace<Metric = f64>, C: Clone> Loops<P, C> {
         old_vertex: &Vertex<P>,
         new_vertex: &Vertex<P>,
         emap: &mut HashMap<EdgeID<C>, Edge<P, C>>,
-    ) {
+    ) -> Option<()> {
         if old_vertex == new_vertex {
-            return;
+            return Some(());
         }
         self.iter_mut()
             .flat_map(|wire| wire.iter_mut())
-            .for_each(|edge| {
+            .try_for_each(|edge| {
+                if (edge.absolute_front() == old_vertex && edge.absolute_back() == new_vertex)
+                    || (edge.absolute_back() == old_vertex && edge.absolute_front() == new_vertex)
+                {
+                    return None;
+                }
                 let mut new_edge = if edge.absolute_front() == old_vertex {
                     emap.entry(edge.id()).or_insert_with(|| {
                         Edge::new(new_vertex, edge.absolute_back(), edge.curve())
@@ -233,7 +238,7 @@ impl<P: Copy + Tolerance + MetricSpace<Metric = f64>, C: Clone> Loops<P, C> {
                         Edge::new(edge.absolute_front(), new_vertex, edge.curve())
                     })
                 } else {
-                    return;
+                    return Some(());
                 }
                 .clone();
                 if !edge.orientation() {
@@ -244,6 +249,7 @@ impl<P: Copy + Tolerance + MetricSpace<Metric = f64>, C: Clone> Loops<P, C> {
                     emap.remove(&edge.id());
                 }
                 *edge = new_edge;
+                Some(())
             })
     }
 
@@ -368,9 +374,9 @@ impl<P: Copy + Tolerance + MetricSpace<Metric = f64>, C: Clone> LoopsStore<P, C>
         old_vertex: &Vertex<P>,
         new_vertex: &Vertex<P>,
         emap: &mut HashMap<EdgeID<C>, Edge<P, C>>,
-    ) {
+    ) -> Option<()> {
         self.iter_mut()
-            .for_each(|loops| loops.change_vertex(old_vertex, new_vertex, emap));
+            .try_for_each(|loops| loops.change_vertex(old_vertex, new_vertex, emap))
     }
 
     #[inline(always)]
@@ -394,13 +400,13 @@ impl<P: Copy + Tolerance + MetricSpace<Metric = f64>, C: Clone> LoopsStore<P, C>
                 let old_vertex = self[loops_index][wire_index][edge_index]
                     .absolute_front()
                     .clone();
-                self.change_vertex(&old_vertex, v, emap);
+                self.change_vertex(&old_vertex, v, emap)?;
             }
             ParameterKind::Back => {
                 let old_vertex = self[loops_index][wire_index][edge_index]
                     .absolute_back()
                     .clone();
-                self.change_vertex(&old_vertex, v, emap);
+                self.change_vertex(&old_vertex, v, emap)?;
             }
             ParameterKind::Inner(t) => {
                 let edge = self[loops_index][wire_index][edge_index].absolute_clone();
@@ -435,14 +441,14 @@ impl<C> LoopsStore<Point3, C> {
                     .absolute_front()
                     .clone();
                 v.set_point(old_vertex.point());
-                self.change_vertex(&old_vertex, v, emap);
+                self.change_vertex(&old_vertex, v, emap)?;
             }
             ParameterKind::Back => {
                 let old_vertex = self[loops_index][wire_index][edge_index]
                     .absolute_back()
                     .clone();
                 v.set_point(old_vertex.point());
-                self.change_vertex(&old_vertex, v, emap);
+                self.change_vertex(&old_vertex, v, emap)?;
             }
             ParameterKind::Inner(_) => {
                 let edge = self[loops_index][wire_index][edge_index].absolute_clone();
@@ -768,7 +774,10 @@ where
                                 let boundary = edge.curve();
                                 let (a, b) = intersection_curve.range_tuple();
                                 [0., 0.25, 0.5, 0.75, 1.].into_iter().all(|f| {
-                                    let p = intersection_curve.subs(a + (b - a) * f);
+                                    let Some(p) = intersection_curve.try_subs(a + (b - a) * f)
+                                    else {
+                                        return false;
+                                    };
                                     curve_parameter_with_tolerance(
                                         &boundary,
                                         p,

@@ -97,6 +97,7 @@ where
     fn der_n(&self, n: usize, t: f64) -> Self::Vector { self.ic.der_n(n, t) }
     #[inline(always)]
     fn subs(&self, t: f64) -> Point3 { self.ic.subs(t) }
+    fn try_subs(&self, t: f64) -> Option<Point3> { self.ic.try_subs(t) }
     #[inline(always)]
     fn der(&self, t: f64) -> Vector3 { self.ic.der(t) }
     #[inline(always)]

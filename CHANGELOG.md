@@ -6,6 +6,21 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Breaking: `ShapeOpsCurve` and `ShapeOpsSurface` now require `'static` so the
+  Boolean solver can recognize native modeling geometry. Custom curves and
+  surfaces must own their data or share it through an owned handle. Solid
+  references remain borrowed. Pieza's modeling types already satisfy the bounds.
+- Use analytic sections for supported concurrent equal-radius cylinders, convex
+  planar intersections, tangent or bisected posts and spherical corner cuts.
+  Preserve unambiguous face sources. Newly constructed curved patches spanning
+  several source domains can be absent from Boolean face history.
+- Add fallible curve evaluation and subdivision for implicit cuts. Report failed
+  projections and collapsed edges during Boolean construction. Heal connected
+  blends between planar faces and complete cylindrical rims, including mixed
+  radii and flush lugs. Preserve the source order of modified faces.
+- Add a DRAW Boolean fixture converter and a standalone Truck replay example.
+  See the [test commands](README.md#converting-occt-boolean-tests).
+
 - Skip distant edge pairs and curve projections when matching coincident faces.
   The new `subtract_revolved_holes` benchmark checks volume and face count. For
   100 holes the local median fell from 5.772 s to 332 ms over three samples.

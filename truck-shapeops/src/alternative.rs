@@ -52,6 +52,7 @@ where
     type Point = C0::Point;
     type Vector = C0::Vector;
     derive_method!(subs, C0::Point, t: f64);
+    derive_method!(try_subs, Option<C0::Point>, t: f64);
     derive_method!(der, C0::Vector, t: f64);
     derive_method!(der2, C0::Vector, t: f64);
     derive_method!(der_n, C0::Vector, n: usize, t: f64);

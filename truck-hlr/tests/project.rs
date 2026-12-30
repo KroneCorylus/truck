@@ -413,3 +413,42 @@ fn deterministic() {
     let second = project(&plate, &plane, direction, TOL);
     assert_eq!(format!("{first:?}"), format!("{second:?}"));
 }
+
+// smAdvancedTest.cpp, my_test_sil_adv 1. Verify the whole translated outline
+// independently of the number of arcs used to represent the sphere.
+#[test]
+fn translated_sphere_silhouette() {
+    let center = Point3::new(-60., -150., 0.);
+    let radius = 2.;
+    let part = sphere(center, radius);
+    assert_solid(&part, sphere_volume(radius), &[0], TOL);
+    let direction = Vector3::unit_x();
+    let plane = view_plane(direction);
+    let projected = Point2::new(
+        center.to_vec().dot(plane.u_axis()),
+        center.to_vec().dot(plane.v_axis()),
+    );
+    let view = project(&part, &plane, direction, TOL);
+    let mut angle = 0.;
+    for (curve, visibility) in view.curves {
+        let Curve2::CircleArc(arc) = curve else {
+            continue;
+        };
+        let (a, b) = arc.range_tuple();
+        if (0..=16).all(|i| {
+            (arc.subs(a + (b - a) * f64::from(i) / 16.)
+                .distance(projected)
+                - radius)
+                .abs()
+                < 1e-6
+        }) {
+            assert_eq!(visibility, Visibility::Visible);
+            angle += b - a;
+        }
+    }
+    // With this view the silhouette coincides with a seam. project retains both.
+    assert!(
+        (angle - 4. * PI).abs() < 1e-5,
+        "outline and seam cover {angle} radians"
+    );
+}

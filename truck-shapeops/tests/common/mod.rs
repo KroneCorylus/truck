@@ -6,7 +6,7 @@ pub mod blend;
 use rustc_hash::FxHashSet as HashSet;
 use std::f64::consts::PI;
 use truck_meshalgo::prelude::*;
-use truck_topology::{Shell, Solid, shell::ShellCondition};
+use truck_topology::{shell::ShellCondition, Shell, Solid};
 
 /// Asserts that `solid` is a well-formed closed solid with the expected volume.
 ///
@@ -89,7 +89,7 @@ fn triangles(mesh: &PolygonMesh) -> impl Iterator<Item = [Point3; 3]> + '_ {
     })
 }
 
-fn surface_area(mesh: &PolygonMesh) -> f64 {
+pub fn surface_area(mesh: &PolygonMesh) -> f64 {
     triangles(mesh)
         .map(|[p, q, r]| (q - p).cross(r - p).magnitude() / 2.0)
         .sum()
@@ -154,6 +154,24 @@ pub mod modeling {
     /// Axis-aligned box.
     pub fn cuboid(min: Point3, max: Point3) -> Solid {
         primitive::cuboid(BoundingBox::from_iter([min, max]))
+    }
+
+    /// Replace a box’s linear edges and planar faces with equivalent degree-one NURBS.
+    pub fn nurbs_box(input: &Solid) -> Solid {
+        let cube = input.mapped(
+            |p| *p,
+            |c| Curve::NurbsCurve(NurbsCurve::new(c.lift_up())),
+            Clone::clone,
+        );
+        for face in cube.face_iter() {
+            let wire = &face.absolute_boundaries()[0];
+            let [a, b, c, d] = [0, 1, 2, 3].map(|i| wire[i].front().point().to_homogeneous());
+            let knots = KnotVec::bezier_knot(1);
+            let net = BSplineSurface::new((knots.clone(), knots), vec![vec![a, d], vec![b, c]]);
+            face.set_surface(Surface::NurbsSurface(NurbsSurface::new(net)));
+        }
+        assert!(cube.is_geometric_consistent(), "invalid NURBS input");
+        cube
     }
 
     /// Cylinder with the given base center, axis direction, radius and height.

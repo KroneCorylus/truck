@@ -20,6 +20,26 @@ fn circle_remove(bencher: Bencher) {
     bencher.bench(run);
 }
 
+#[divan::bench(args = [0., 5.], sample_count = 30, sample_size = 1)]
+fn hemispherical_cut(bencher: Bencher, bore_depth: f64) {
+    use std::f64::consts::{PI, TAU};
+    let mut stock = cuboid(Point3::origin(), Point3::new(10., 10., 10.));
+    let center = Point3::new(5., 5., 10. - bore_depth);
+    if bore_depth > 0. {
+        let disk = builder::try_attach_plane(vec![circle(center, 2.)]).unwrap();
+        let bore: Solid = builder::tsweep(&disk, Vector3::unit_z() * (bore_depth + 2.));
+        stock = truck_shapeops::try_subtract(&stock, &bore, TOL).expect("blind bore");
+    }
+    let start = builder::vertex(center + Vector3::unit_y() * 2.);
+    let arc: Wire = builder::rsweep(&start, center, Vector3::unit_x(), Rad(PI), 3);
+    let ball = Solid::new(vec![builder::cone(&arc, Vector3::unit_y(), Rad(TAU), 4)]);
+    let run = || {
+        truck_shapeops::try_subtract(black_box(&stock), black_box(&ball), TOL).expect("hemisphere")
+    };
+    check_volume(&run(), 1000. - 4. * PI * bore_depth - 16. * PI / 3.);
+    bencher.bench(run);
+}
+
 #[divan::bench(args = [1, 10, 30, 100], sample_count = 20, sample_size = 1, max_time = 10)]
 fn subtract_revolved_holes(bencher: Bencher, holes: usize) {
     // CAD hole tools start on the stock face and revolve a straight profile.

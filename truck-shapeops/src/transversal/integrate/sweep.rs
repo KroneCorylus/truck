@@ -105,7 +105,7 @@ fn trim_sweep_corner(
         })
         .collect::<Result<_, _>>()?;
     let joined: AltCurveShell<Curve, Surface> = selected.iter().flatten().cloned().collect();
-    let converted = convert_shell(&joined, original, &sources)?;
+    let converted = convert_shell(&joined, original, &sources, tol)?;
     let ancestry = joined
         .iter()
         .zip(&converted)

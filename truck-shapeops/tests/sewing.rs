@@ -44,6 +44,11 @@ fn tolerance_sewing_joins_near_seams_and_preserves_missing_faces() {
     let before = serde_json::to_string(&input).unwrap();
     let sewn = truck_shapeops::sew_shell(&input, 0.00002).unwrap();
     assert_eq!(serde_json::to_string(&input).unwrap(), before);
+    let again = truck_shapeops::sew_shell(&sewn, 0.00002).unwrap();
+    assert_eq!(
+        serde_json::to_value(&again).unwrap(),
+        serde_json::to_value(&sewn).unwrap()
+    );
     let shell = Shell::extract(sewn).unwrap();
     let solid = Solid::try_new(vec![shell]).unwrap();
     let replacements = solid
@@ -60,4 +65,26 @@ fn tolerance_sewing_joins_near_seams_and_preserves_missing_faces() {
     let separate = truck_shapeops::sew_shell(&input, 0.000001).unwrap();
     let shell = Shell::extract(separate).unwrap();
     assert!(!shell.extract_boundaries().is_empty());
+}
+
+#[test]
+fn sewing_rejects_a_third_face_on_an_edge() {
+    let sewn = truck_shapeops::sew_shell(&separated_box(false), 0.00002).unwrap();
+    let mut duplicate = sewn;
+    duplicate.faces.push(duplicate.faces[0].clone());
+    assert!(truck_shapeops::sew_shell(&duplicate, 0.00002).is_none());
+}
+
+#[test]
+fn malformed_sewing_inputs_are_rejected() {
+    let mut input = separated_box(false);
+    let sew = |shell: &CompressedShell| truck_shapeops::sew_shell(shell, 0.00002);
+    input.faces[0].boundaries[0][0].index = input.edges.len();
+    assert!(sew(&input).is_none());
+    let mut input = separated_box(false);
+    input.edges[0].vertices.0 = input.vertices.len();
+    assert!(sew(&input).is_none());
+    let mut input = separated_box(false);
+    input.vertices[0].x = f64::NAN;
+    assert!(sew(&input).is_none());
 }

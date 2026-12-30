@@ -12,6 +12,7 @@ license = "Apache-2.0"
 i2-reviewed-glibc = []
 default = ["step-test"]
 step-test = ["truck-stepio"]
+kernel-reference = ["step-test"]
 
 [dependencies]
 derive_more = { version = "2.1.1", features = ["full"] }

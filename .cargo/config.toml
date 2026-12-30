@@ -1,0 +1,9 @@
+[alias]
+kernel-test = [
+  "nextest", "run", "--release", "--no-fail-fast",
+  "--features", "truck-shapeops/kernel-reference",
+  "-p", "truck-base", "-p", "truck-geotrait", "-p", "truck-geometry",
+  "-p", "truck-topology", "-p", "truck-modeling", "-p", "truck-shapeops",
+  "-p", "truck-polymesh", "-p", "truck-meshalgo", "-p", "truck-stepio",
+  "-p", "truck-hlr", "-p", "truck-drafting", "-p", "truck-assembly",
+]

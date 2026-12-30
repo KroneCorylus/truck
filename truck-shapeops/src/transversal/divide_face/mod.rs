@@ -39,43 +39,41 @@ where
         })?
         .into();
     let vec = wire.edge_iter().try_fold(vec![p], |mut vec, edge| {
-        let poly = polys
-            .entry(edge.id())
-            .or_insert_with(|| match edge.curve() {
-                Alternative::FirstType(curve) => {
-                    let (a, b) = curve.range_tuple();
-                    let mut points = curve.parameter_division((a, b), tol).1;
-                    if points.len() == 2 {
-                        let middle = curve.subs(a.midpoint(b));
-                        if !middle.near2(&points[0].midpoint(points[1]))
-                            && surface.search_parameter(middle, None, 100).is_some()
-                        {
-                            points.insert(1, middle);
-                        }
+        use std::collections::hash_map::Entry;
+        let poly = match polys.entry(edge.id()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let curve = edge.curve();
+                let mut points = match &curve {
+                    Alternative::FirstType(c) => c.parameter_division(c.range_tuple(), tol).1,
+                    // Cut leaders already contain the solved samples. Replace interpolated
+                    // ends with the shared vertices.
+                    Alternative::SecondType(c) => {
+                        let leader = c.leader();
+                        let mut points = vec![edge.absolute_front().point()];
+                        points.extend(leader.iter().skip(1).take(leader.len().saturating_sub(2)));
+                        points.push(edge.absolute_back().point());
+                        points
                     }
-                    PolylineCurve(points)
-                }
-                // A cut edge's leader already runs through solved intersection points, as densely
-                // as the `tol` meshes it was found in. Cuts may have interpolated its ends, so the
-                // edge's vertices replace them.
-                Alternative::SecondType(curve) => {
-                    let leader = curve.leader();
-                    let inner = leader.iter().skip(1).take(leader.len().saturating_sub(2));
-                    let mut points = vec![edge.absolute_front().point()];
-                    points.extend(inner);
-                    points.push(edge.absolute_back().point());
-                    if points.len() == 2 {
-                        let (a, b) = curve.range_tuple();
-                        let middle = curve.subs(a.midpoint(b));
-                        if !middle.near2(&points[0].midpoint(points[1]))
-                            && surface.search_parameter(middle, None, 100).is_some()
-                        {
-                            points.insert(1, middle);
-                        }
+                };
+                if points.len() == 2 {
+                    fn midpoint(c: &impl BoundedCurve<Point = Point3>) -> Option<Point3> {
+                        let (a, b) = c.range_tuple();
+                        c.try_subs(a.midpoint(b))
                     }
-                    PolylineCurve(points)
+                    let middle = match &curve {
+                        Alternative::FirstType(c) => midpoint(c)?,
+                        Alternative::SecondType(c) => midpoint(c)?,
+                    };
+                    if !middle.near2(&points[0].midpoint(points[1]))
+                        && surface.search_parameter(middle, None, 100).is_some()
+                    {
+                        points.insert(1, middle);
+                    }
                 }
-            });
+                entry.insert(PolylineCurve(points))
+            }
+        };
         let mut p = *vec.last().unwrap();
         let closure = |q: &Point3| -> Option<Point2> {
             let mut next: Point2 = surface

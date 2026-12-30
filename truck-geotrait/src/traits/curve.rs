@@ -15,6 +15,8 @@ pub trait ParametricCurve: Clone {
     type Vector: Zero + Copy;
     /// Substitutes the parameter `t`.
     fn subs(&self, t: f64) -> Self::Point;
+    /// Evaluates a point, returning None if an implicit curve cannot be resolved.
+    fn try_subs(&self, t: f64) -> Option<Self::Point> { Some(self.subs(t)) }
     /// Returns the derivation.
     fn der(&self, t: f64) -> Self::Vector;
     /// Returns the 2nd-order derivation.
@@ -82,6 +84,7 @@ impl<C: ParametricCurve> ParametricCurve for &C {
     type Point = C::Point;
     type Vector = C::Vector;
     fn subs(&self, t: f64) -> Self::Point { (*self).subs(t) }
+    fn try_subs(&self, t: f64) -> Option<Self::Point> { (*self).try_subs(t) }
     #[inline(always)]
     fn der(&self, t: f64) -> Self::Vector { (*self).der(t) }
     #[inline(always)]
@@ -107,6 +110,7 @@ impl<C: ParametricCurve> ParametricCurve for Box<C> {
     type Point = C::Point;
     type Vector = C::Vector;
     fn subs(&self, t: f64) -> Self::Point { (**self).subs(t) }
+    fn try_subs(&self, t: f64) -> Option<Self::Point> { (**self).try_subs(t) }
     #[inline(always)]
     fn der(&self, t: f64) -> Self::Vector { (**self).der(t) }
     #[inline(always)]

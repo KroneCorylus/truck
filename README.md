@@ -46,6 +46,92 @@ git submodule update --init   # STEP fixtures in resources/
 cargo test -p truck-shapeops
 ```
 
+### CPU kernel tests
+
+Run from the Truck workspace. The first command needs only Cargo. The other two
+use `cargo-nextest` and continue after failures.
+
+```bash
+cargo test --release -p truck-shapeops --test kernel_reference
+cargo kernel-test -E 'binary(kernel_reference)'
+cargo kernel-test
+```
+
+The first command runs the regular [reference cases](truck-shapeops/tests/kernel_reference).
+The second adds the `kernel-reference` feature, including cases that expose known
+limitations. These assert the desired geometry and return a failing exit status
+on mismatches. To reproduce one without nextest, run
+`cargo test --release -p truck-shapeops --features kernel-reference --test kernel_reference crossings::three_oblique_cylinders -- --exact`.
+
+The last command runs the extended cases plus unit and integration tests across
+the twelve CPU kernel crates. GPU tests, doctests and benchmarks run separately.
+The reference cases use native Rust geometry and local fixtures. No external
+kernel, DRAW interpreter or fixture download is needed for those cases.
+
+| [SMLib v2.0.0 suites](https://github.com/NVIDIA-Omniverse/usd-brep/blob/v2.0.0/tests/prog_test/src/prog_test.cpp#L50-L68) | [OCCT V7_9_3 groups](https://github.com/Open-Cascade-SAS/OCCT/tree/V7_9_3/tests) | Where to look in Truck |
+| --- | --- | --- |
+| topology, primitives | geometry, mkface | `truck-topology`, `smlib::mirrored_*`, `prisms` |
+| booleans | boolean | `occt`, `prisms`, `crossings`, `boolean.rs` |
+| fillets, defeature | blend, chamfer | `smlib`, `modeling`, `delete_features.rs`, `chamfer.rs` |
+| offset, local-ops | offset, draft, feat | `modeling`, `local_ops.rs`, `curved_shell.rs` |
+| sweeps | pipe, prism, thrusection | `smlib`, `modeling`, `sweep.rs`, `loft.rs` |
+| healing, stitch, brep-import | heal, sewing, de/step | `modeling`, `sewing.rs`, `imported_*`, `truck-stepio` |
+| tessellation | mesh | `truck-meshalgo`, `truck-polymesh`, closed meshes and signed volumes in `common` |
+| trimmed-surfaces, ssi-analytic, ssi-advanced, section-advanced | geometry, lowalgos | `sections`, `intersect.rs`, `truck-geometry` |
+| cci-advanced | lowalgos | `sections::close_rim_crossings`, `truck-geotrait` curve solvers |
+| silhouette-advanced | hlr | [Parallel projections](truck-hlr/tests/project.rs) |
+| unit | numerical and input validation | `truck-base`, `truck-geotrait` and crate unit tests |
+
+Test IDs in `occt` and `prisms` refer to [boolean/bcommon_simple](https://github.com/Open-Cascade-SAS/OCCT/tree/V7_9_3/tests/boolean/bcommon_simple).
+Repeated geometries with the same operand order share a test, for example
+`a1_d3`. The box matrix also checks union and both subtraction orders.
+Other groups use selected examples and equivalent Truck operations. STEP exercises
+the import path, the two close curve crossings use local solver seeds, and the
+silhouette cases use parallel views. Vendor-specific file readers, a global
+curve solver and perspective projection are outside those checks.
+
+### Converting OCCT Boolean tests
+
+The [converter](truck-shapeops/scripts/occt_boolean.py) reads individual DRAW
+fixtures or directories such as `tests/boolean/bcommon_simple`. Use Python 3.9+
+with a matching OCCT checkout and `DRAWEXE` with the MODELING plugin on PATH.
+The commands below assume the default Cargo target directory. Set `OCCT` to
+the checkout root.
+
+```bash
+cargo build --release -p truck-shapeops --example replay_occt_boolean
+python3 truck-shapeops/scripts/occt_boolean.py \
+  --replay target/release/examples/replay_occt_boolean \
+  "$OCCT"/tests/boolean/*_simple > target/occt-boolean.jsonl
+```
+
+The script translates supported commands into numeric construction steps.
+It sends only reconstructed geometry commands to DRAW and checks the reference
+area against the original `checkprops`. Each JSON line stores the fixture ID,
+steps, expected area, signed volume and genus of every shell. DRAW computes
+the volume by numerical integration. Shell genus accounts for inner wires
+and degenerate edges at poles. The parser supports boxes, degree-one NURBS
+boxes, spheres, cylinders, cones, tori, straight profiles, selected revolutions,
+rigid placements and Boolean chains. Arbitrary Tcl and external models are
+outside this subset.
+
+Without `--replay` the script only converts. With it, each case runs in an
+isolated process with a timeout. Diagnostics, mismatches, timeouts and
+unsupported fixtures go to stderr and produce a nonzero exit status. A saved
+corpus can be replayed without DRAW or Python.
+
+```bash
+target/release/examples/replay_occt_boolean < target/occt-boolean.jsonl
+python3 -B -m unittest discover -s truck-shapeops/scripts
+```
+
+The [runner](truck-shapeops/examples/replay_occt_boolean.rs) checks geometry,
+shell topology, closed tessellation, signed volume and coverage of all faces.
+It compares mesh area with the upstream value within 0.2% plus the modeling
+tolerance. The mesh chord tolerance is `0.0001 * sqrt(area)` clamped to
+`[0.00025, 0.05]`. Analytic reference tests continue to use their own exact
+volumes and feature-specific tolerances.
+
 ## License
 
 Apache License 2.0, inherited from upstream. See [LICENSE](LICENSE).

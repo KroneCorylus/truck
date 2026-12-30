@@ -34,6 +34,16 @@ fn cylindrical(surface: &Surface) -> Option<(Elementary, bool)> {
     surface.elementary()
 }
 
+pub(super) fn cylinder(shell: &Shell) -> Option<(Point3, Vector3, f64, f64)> {
+    let (c, p) = Cylinder::recognize(shell)?;
+    Some((
+        c.center(p.heights[0]),
+        c.axis,
+        c.radius,
+        p.heights[1] - p.heights[0],
+    ))
+}
+
 impl Cylinder {
     fn height(&self, p: Point3) -> f64 { (p - self.origin).dot(self.axis) }
     fn center(&self, h: f64) -> Point3 { self.origin + h * self.axis }
@@ -230,7 +240,7 @@ impl CircleArc {
     }
 }
 
-fn disk_inside(face: &Face, center: Point3, axis: Vector3, radius: f64) -> Option<bool> {
+pub(super) fn disk_inside(face: &Face, center: Point3, axis: Vector3, radius: f64) -> Option<bool> {
     let angle = |p: Point3, q: Point3| {
         let (p, q) = (p - center, q - center);
         axis.dot(p.cross(q)).atan2(p.dot(q))

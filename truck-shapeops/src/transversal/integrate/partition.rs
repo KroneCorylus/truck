@@ -65,10 +65,16 @@ fn finish<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     sides: [AltCurveShell<C, S>; 2],
     sources: &HashMap<FaceID<S>, FaceID<S>>,
     cutter: &Shell<Point3, C, S>,
+    tol: f64,
 ) -> Result<ShellPartition<C, S>, Diagnostic> {
     // Map both sides together so cut and cap edges share identity.
     let joined: AltCurveShell<C, S> = sides.iter().flatten().cloned().collect();
-    let converted = altshell_to_shell(&joined)?;
+    let converted = convert_shell(
+        &joined,
+        OriginalTopology::default(),
+        &HashMap::default(),
+        tol,
+    )?;
     let cutter_ids: HashSet<_> = cutter.iter().map(Face::id).collect();
     let ancestry = joined
         .iter()
@@ -206,7 +212,7 @@ fn split<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             }
         }
     }
-    finish([negative, positive], &sources, cutter)
+    finish([negative, positive], &sources, cutter, tol)
 }
 
 /// Partitions a shell into portions inside (`negative`) and outside (`positive`) a solid.
@@ -248,7 +254,7 @@ fn trim<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         nesting.inverted,
     )
     .ok_or_else(|| Diagnostic::new(Code::ClassificationFailed, "trim_shell", "classify_faces"))?;
-    finish([inside, outside], &sources, &Shell::default())
+    finish([inside, outside], &sources, &Shell::default(), tol)
 }
 
 /// Splits by an unbounded oriented plane, constructing its trim beyond the target's mesh.

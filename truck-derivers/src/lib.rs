@@ -522,6 +522,7 @@ pub fn derive_parametric_curve(input: TokenStream) -> TokenStream {
                 variants,
                 trait_name,
                 fn subs(&self, t: f64) -> Self::Point,
+                fn try_subs(&self, t: f64) -> Option<Self::Point>,
                 fn der(&self, t: f64) -> Self::Vector,
                 fn der2(&self, t: f64) -> Self::Vector,
                 fn der_n(&self, n: usize, t: f64) -> Self::Vector,
@@ -556,6 +557,7 @@ pub fn derive_parametric_curve(input: TokenStream) -> TokenStream {
                     type Point = <#field_type as #trait_name>::Point;
                     type Vector = <#field_type as #trait_name>::Vector;
                     fn subs(&self, t: f64) -> Self::Point { self.0.subs(t) }
+                fn try_subs(&self, t: f64) -> Option<Self::Point> { self.0.try_subs(t) }
                     fn der(&self, t: f64) -> Self::Vector { self.0.der(t) }
                     fn der2(&self, t: f64) -> Self::Vector { self.0.der2(t) }
                     fn der_n(&self, n: usize, t: f64) -> Self::Vector { self.0.der_n(n, t) }

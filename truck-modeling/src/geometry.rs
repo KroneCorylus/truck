@@ -555,7 +555,11 @@ fn conic_extrusion_include(surface: &ExtrudedCurve<Curve, Vector3>, curve: &Curv
             })
     } else {
         let (a, b) = curve.range_tuple();
-        (0..=32).all(|i| includes(curve.subs(a + (b - a) * i as f64 / 32.0)))
+        (0..=32).all(|i| {
+            curve
+                .try_subs(a + (b - a) * i as f64 / 32.0)
+                .is_some_and(includes)
+        })
     }
 }
 
@@ -1320,7 +1324,9 @@ where S: SearchParameter<D2, Point = Point3> + ParametricSurface3D {
     let mut previous: Option<(f64, f64)> = None;
     let mut current: Option<(f64, f64)> = None;
     (0..=32).all(|i| {
-        let point = curve.subs(a + (b - a) * i as f64 / 32.0);
+        let Some(point) = curve.try_subs(a + (b - a) * i as f64 / 32.0) else {
+            return false;
+        };
         let hint = current.map(|(u, v)| match previous {
             Some((s, t)) => (2. * u - s, 2. * v - t),
             None => (u, v),

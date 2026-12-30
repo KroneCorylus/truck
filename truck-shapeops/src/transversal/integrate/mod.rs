@@ -4,7 +4,9 @@ mod partition;
 pub use partition::{
     try_split_shell, try_split_shell_by_plane, try_trim_shell, FaceOrigin, ShellPartition,
 };
+mod analytic;
 mod components;
+mod spherical_pocket;
 mod through_hole;
 pub use components::{solid_components, try_solid_components};
 use rustc_hash::FxHashMap as HashMap;
@@ -27,7 +29,8 @@ pub trait ShapeOpsSurface:
     + SearchNearestParameter<D2, Point = Point3>
     + Invertible
     + Send
-    + Sync {
+    + Sync
+    + 'static {
 }
 impl<S> ShapeOpsSurface for S where S: ParametricSurface3D
         + ParameterDivision2D
@@ -36,6 +39,7 @@ impl<S> ShapeOpsSurface for S where S: ParametricSurface3D
         + Invertible
         + Send
         + Sync
+        + 'static
 {
 }
 
@@ -49,7 +53,8 @@ pub trait ShapeOpsCurve<S: ShapeOpsSurface>:
     + SearchParameter<D1, Point = Point3>
     + SearchNearestParameter<D1, Point = Point3>
     + Send
-    + Sync {
+    + Sync
+    + 'static {
 }
 impl<C, S: ShapeOpsSurface> ShapeOpsCurve<S> for C where C: ParametricCurve3D
         + ParameterDivision1D<Point = Point3>
@@ -60,6 +65,7 @@ impl<C, S: ShapeOpsSurface> ShapeOpsCurve<S> for C where C: ParametricCurve3D
         + SearchNearestParameter<D1, Point = Point3>
         + Send
         + Sync
+        + 'static
 {
 }
 
@@ -67,12 +73,6 @@ type AltCurveShell<C, S> =
     Shell<Point3, Alternative<C, IntersectionCurve<PolylineCurve<Point3>, S, S>>, S>;
 type AltCurveFace<C, S> =
     Face<Point3, Alternative<C, IntersectionCurve<PolylineCurve<Point3>, S, S>>, S>;
-
-fn altshell_to_shell<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
-    altshell: &AltCurveShell<C, S>,
-) -> Result<Shell<Point3, C, S>, Diagnostic> {
-    convert_shell(altshell, OriginalTopology::default(), &HashMap::default())
-}
 
 type AltEdgeID<C, S> = EdgeID<Alternative<C, IntersectionCurve<PolylineCurve<Point3>, S, S>>>;
 
@@ -112,10 +112,30 @@ impl<C, S> OriginalTopology<C, S> {
     }
 }
 
+// A fitted leader may still cross a singularity between the solved samples.
+// Check new implicit cuts at the requested resolution and cache the division.
+fn validate_cut(curve: &dyn std::any::Any, tol: f64) -> Result<(), Diagnostic> {
+    if let Some(truck_modeling::Curve::IntersectionCurve(c)) = curve.downcast_ref() {
+        let (a, b) = c.range_tuple();
+        // Use the same stations as surface inclusion, then the adaptive mesh samples.
+        if (1..32).any(|i| c.try_subs(a + (b - a) * i as f64 / 32.).is_none())
+            || c.try_parameter_division((a, b), tol).is_none()
+        {
+            return Err(Diagnostic::new(
+                Code::ProjectionFailed,
+                "boolean",
+                "fit_curves",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn convert_shell<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     altshell: &AltCurveShell<C, S>,
     mut original: OriginalTopology<C, S>,
     sources: &HashMap<FaceID<S>, FaceID<S>>,
+    tol: f64,
 ) -> Result<Shell<Point3, C, S>, Diagnostic> {
     // A coincident-face cut and a transverse cut can name the same seam independently.
     // Only sew opposite open edges with identical vertices and numerically identical curves.
@@ -145,7 +165,9 @@ fn convert_shell<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         let other = edges[1].curve();
         let (a, b) = other.range_tuple();
         if [0., 0.25, 0.5, 0.75, 1.].into_iter().all(|f| {
-            let p = other.subs(a + (b - a) * f);
+            let Some(p) = other.try_subs(a + (b - a) * f) else {
+                return false;
+            };
             loops_store::curve_parameter_with_tolerance(
                 &source,
                 p,
@@ -189,12 +211,13 @@ fn convert_shell<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
                                     Alternative::FirstType(curve) => curve,
                                     Alternative::SecondType(ic) => {
                                         let leader = try_smooth_leader(&ic)?;
-                                        IntersectionCurve::new(
+                                        let fitted = C::from(IntersectionCurve::new(
                                             ic.surface0().clone(),
                                             ic.surface1().clone(),
                                             leader,
-                                        )
-                                        .into()
+                                        ));
+                                        validate_cut(&fitted, tol)?;
+                                        fitted
                                     }
                                 };
                                 let mapped = Edge::debug_new(&ends[0], &ends[1], curve);
@@ -480,7 +503,7 @@ fn process_boundaries<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     {
         original.faces.clear();
     }
-    let converted = convert_shell(&shell, original, &sources)?;
+    let converted = convert_shell(&shell, original, &sources, tol)?;
     if let Some(history) = history {
         history.faces.extend(
             shell
@@ -572,9 +595,28 @@ fn boolean<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         }
         return Ok((solid, false));
     }
+    let direct = |fallback: bool| -> Option<SubtractionResult<C, S>> {
+        let a: &dyn std::any::Any = solid0;
+        let b: &dyn std::any::Any = solid1;
+        let solution = analytic::solve(
+            a.downcast_ref()?,
+            b.downcast_ref()?,
+            intersection,
+            tol,
+            fallback,
+        )?;
+        let result: Box<dyn std::any::Any> = Box::new(solution);
+        result.downcast().ok().map(|x| *x)
+    };
+    if let Some(result) = direct(false) {
+        if let Some(history) = &mut history {
+            history.faces.extend(result.face_sources);
+        }
+        return Ok((result.solid, result.removed_material));
+    }
     let shell0 = solid0.face_iter().cloned().collect();
     let shell1 = solid1.face_iter().cloned().collect();
-    let (shell, removed_material) = process_boundaries(
+    let processed = process_boundaries(
         [&shell0, &shell1],
         tol,
         [&poly0, &poly1],
@@ -582,27 +624,40 @@ fn boolean<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         [nesting0.inverted, nesting1.inverted],
         intersection,
         &mut history,
-    )?;
-    let unbounded = if intersection {
-        nesting0.inverted && nesting1.inverted
-    } else {
-        nesting0.inverted || nesting1.inverted
-    };
-    if shell.is_empty() && unbounded {
-        return Err(Diagnostic::new(
-            Code::UnboundedResult,
-            "boolean",
-            "validate_output",
-        ));
-    }
+    );
+    let finish = || {
+        let (shell, removed_material) = processed?;
+        let unbounded = if intersection {
+            nesting0.inverted && nesting1.inverted
+        } else {
+            nesting0.inverted || nesting1.inverted
+        };
+        if shell.is_empty() && unbounded {
+            return Err(Diagnostic::new(
+                Code::UnboundedResult,
+                "boolean",
+                "validate_output",
+            ));
+        }
 
-    Ok((
-        Solid::try_new(shell.connected_components()).map_err(|e| {
-            Diagnostic::new(Code::InvalidOutputTopology, "boolean", "validate_output")
-                .with_coded_source(e)
-        })?,
-        removed_material,
-    ))
+        Ok((
+            Solid::try_new(shell.connected_components()).map_err(|e| {
+                Diagnostic::new(Code::InvalidOutputTopology, "boolean", "validate_output")
+                    .with_coded_source(e)
+            })?,
+            removed_material,
+        ))
+    };
+    finish().or_else(|error| {
+        let Some(result) = direct(true) else {
+            return Err(error);
+        };
+        if let Some(history) = &mut history {
+            history.faces.clear();
+            history.faces.extend(result.face_sources);
+        }
+        Ok((result.solid, result.removed_material))
+    })
 }
 
 /// Subtracts `solid1` from `solid0`, including empty operands.
@@ -611,9 +666,10 @@ fn boolean<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
 /// the cutter: `Solid::not` cannot distinguish the complement of an empty solid from empty.
 /// Modeling solids use exact circular sections for isolated cylindrical through-holes in
 /// prismatic bodies, including batches of disjoint parallel cutters, retaining unaffected
-/// faces. Other cuts use the general Boolean solver.
+/// faces. Isolated hemispherical cuts on planar faces and matching blind-bore
+/// floors also use exact circles. Other cuts use the general Boolean solver.
 /// Geometry types must own their data (`'static`); the solid references may be borrowed.
-pub fn subtract<C: ShapeOpsCurve<S> + 'static, S: ShapeOpsSurface + 'static>(
+pub fn subtract<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     solid0: &Solid<Point3, C, S>,
     solid1: &Solid<Point3, C, S>,
     tol: f64,
@@ -630,8 +686,8 @@ pub struct SubtractionResult<C, S> {
     /// False for disjoint or contact-only cutters and either empty operand.
     pub removed_material: bool,
     /// Exact output-face to operand-face correspondence. All general-solver faces are
-    /// included. The analytic through-hole path includes target faces but omits generated
-    /// bore walls, which can span several cutter-face domains.
+    /// included. Analytic cuts include target faces but omit generated bore walls and
+    /// spherical patches, which can span several cutter-face domains.
     pub face_sources: HashMap<FaceID<S>, FaceID<S>>,
 }
 
@@ -640,7 +696,7 @@ pub struct SubtractionResult<C, S> {
 /// Uses the same tolerance, nonmutation, and failure contract as [`subtract`]. No
 /// second boolean or mesh-volume comparison is performed. Shells may be disconnected
 /// or nested, including cavity boundaries, as described in [`and`].
-pub fn subtract_with_effect<C: ShapeOpsCurve<S> + 'static, S: ShapeOpsSurface + 'static>(
+pub fn subtract_with_effect<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     solid0: &Solid<Point3, C, S>,
     solid1: &Solid<Point3, C, S>,
     tol: f64,
@@ -674,6 +730,8 @@ pub fn try_or<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
 ///
 /// Unchanged faces keep their IDs. Split faces map to the operand face they were cut from,
 /// including complemented operands. Coincident regions follow the solver's retained face.
+/// New analytic patches spanning multiple input faces have no single source
+/// and are omitted from the map.
 /// Clears `face_sources` on entry; its contents describe the result only on success.
 /// Uses the same tolerance and failure contract as [`try_and`].
 pub fn try_and_with_history<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
@@ -720,7 +778,7 @@ pub fn try_or_with_history<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
 }
 
 /// Subtraction with stable diagnostics, including empty operands.
-pub fn try_subtract<C: ShapeOpsCurve<S> + 'static, S: ShapeOpsSurface + 'static>(
+pub fn try_subtract<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     solid0: &Solid<Point3, C, S>,
     solid1: &Solid<Point3, C, S>,
     tol: f64,
@@ -731,7 +789,7 @@ pub fn try_subtract<C: ShapeOpsCurve<S> + 'static, S: ShapeOpsSurface + 'static>
 }
 
 /// Subtraction with diagnostics and material-removal information from the same operation.
-pub fn try_subtract_with_effect<C: ShapeOpsCurve<S> + 'static, S: ShapeOpsSurface + 'static>(
+pub fn try_subtract_with_effect<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     solid0: &Solid<Point3, C, S>,
     solid1: &Solid<Point3, C, S>,
     tol: f64,
@@ -739,7 +797,7 @@ pub fn try_subtract_with_effect<C: ShapeOpsCurve<S> + 'static, S: ShapeOpsSurfac
     subtraction(solid0, solid1, tol).map_err(|e| e.operation("subtract_with_effect"))
 }
 
-fn subtraction<C: ShapeOpsCurve<S> + 'static, S: ShapeOpsSurface + 'static>(
+fn subtraction<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     solid0: &Solid<Point3, C, S>,
     solid1: &Solid<Point3, C, S>,
     tol: f64,
@@ -750,7 +808,10 @@ fn subtraction<C: ShapeOpsCurve<S> + 'static, S: ShapeOpsSurface + 'static>(
         target.downcast_ref::<truck_modeling::Solid>(),
         tool.downcast_ref::<truck_modeling::Solid>(),
     ) {
-        if let Some(result) = through_hole::subtract(target, tool, tol) {
+        if let Some(result) = through_hole::subtract(target, tool, tol)
+            .or_else(|| spherical_pocket::subtract(target, tool, tol))
+            .or_else(|| analytic::subtract(target, tool, tol))
+        {
             // The input downcasts establish C and S; custom geometry uses the generic solver.
             let result: Box<dyn std::any::Any> = Box::new(result);
             return Ok(*result.downcast::<SubtractionResult<C, S>>().unwrap());

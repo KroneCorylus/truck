@@ -12,6 +12,8 @@ use truck_base::diagnostics::{Code, Diagnostic};
 use truck_geometry::prelude::*;
 use truck_modeling::*;
 
+mod rounds;
+
 /// Removes `face` from `solid` and closes the hole with its neighbours: the two neighbours
 /// across a pair of opposite edges are extended to meet along a new edge, and the neighbours
 /// across the other two edges lose those edges and meet the new edge at a vertex each. That is
@@ -64,7 +66,8 @@ pub fn try_delete_face(solid: &Solid, face: FaceID) -> Result<Solid, Diagnostic>
 /// Removes a selection together, filling complete inner loops of retained planar faces.
 /// Select all walls of a through hole, walls and bottom of a blind hole, or sides and top
 /// of a boss. Partial loops, outer loops and nonplanar neighbours are unsupported by this
-/// trim-only healing. Otherwise four-edged fillet/chamfer faces are healed in selection order.
+/// trim-only healing. Connected rounds between planar walls and full cylindrical rim
+/// rounds are healed together. Other four-edged strips are healed in selection order.
 /// Retained faces keep their input order (with selected faces omitted), unchanged surfaces,
 /// and topology IDs wherever no reconstruction is necessary. Empty selections are a no-op.
 pub fn delete_faces(solid: &Solid, faces: &[FaceID]) -> Result<Solid, LocalOpError<Surface>> {
@@ -90,6 +93,11 @@ fn delete_faces_impl(solid: &Solid, selected: &[FaceID]) -> Result<Solid, Failur
     }
     if let Some(result) = delete_inner_loops(solid, selected) {
         return result;
+    }
+    if selected.len() > 1 {
+        if let Some(sharp) = rounds::heal(solid, selected) {
+            return Ok(sharp);
+        }
     }
     let mut current = solid.clone();
     for &face in selected {

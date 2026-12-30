@@ -190,6 +190,21 @@ accuracy, STEP, modeling or performance failure.
 
 ## Other kernel work
 
+- **OCCT Boolean geometry.** Use the [DRAW replay](README.md#converting-occt-boolean-tests)
+  to reproduce remaining failures. Start with box–cylinder cuts and unions, then
+  coplanar and rotated box cuts. Check tangent and unequal-radius cylinder crossings
+  (`bopcommon_simple/ZE8`) and the cone–box cut in `boptuc_simple/ZG4`. Replace a
+  diagnostic with a successful solid only when the reference topology, closed mesh,
+  volume and area agree.
+- **OCCT fixture conversion.** Extend the DRAW parser for subshape selection, curved
+  profiles and additional placements. Check singular and nonmanifold shell Euler
+  counts and discrepancies between DRAW and upstream surface-area expectations
+  before admitting those fixtures.
+- **Full-turn tolerance.** Decide whether the app should normalize sweeps just below
+  360 degrees. `smlib::full_turn_just_below` checks SMLib's closed tube at 359.99995
+  degrees. Truck keeps the slit under its current sweep contract. Preserve the
+  distinct 359.99 degree sector.
+
 - **Offsets for shell and thicken.** Thicken covers one planar, cylindrical, spherical,
   conical or ring-torus support; Shell handles plane-plane joins, spherical/toroidal seams and
   tangent sphere-cylinder equators (filleted box, capped cylinder, cone frustum). Still

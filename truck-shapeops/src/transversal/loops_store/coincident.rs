@@ -336,8 +336,8 @@ where
             *first.last_mut()? = pv.point();
             *second.first_mut()? = pv.point();
             let wire = wire![
-                Edge::new(edge.front(), pv, first),
-                Edge::new(pv, edge.back(), second)
+                Edge::try_new(edge.front(), pv, first).ok()?,
+                Edge::try_new(pv, edge.back(), second).ok()?
             ];
             into.poly.swap_edge_into_wire(edge.id(), &wire);
         }
@@ -486,7 +486,7 @@ where
 {
     let (a, b) = curve.range_tuple();
     for t in [a, b] {
-        if curve.subs(t).distance2(point) <= tolerance * tolerance {
+        if curve.try_subs(t)?.distance2(point) <= tolerance * tolerance {
             return Some(t);
         }
     }
@@ -495,7 +495,7 @@ where
         .clamp(a, b);
     // Intersection-curve searches return a leader parameter. Refine it on the exact curve.
     for _ in 0..20 {
-        let delta = point - curve.subs(t);
+        let delta = point - curve.try_subs(t)?;
         if delta.magnitude2() <= tolerance * tolerance {
             return Some(t);
         }
@@ -506,7 +506,7 @@ where
         }
         t = next;
     }
-    (curve.subs(t).distance2(point) <= tolerance * tolerance).then_some(t)
+    (curve.try_subs(t)?.distance2(point) <= tolerance * tolerance).then_some(t)
 }
 
 fn contains_curve<C>(a: &C, b: &C) -> bool

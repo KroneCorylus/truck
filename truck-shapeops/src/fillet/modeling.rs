@@ -274,6 +274,94 @@ pub fn try_fillet_solid_edges(
     try_fillet_solid_edges_impl(solid, edges, radius, tol, true)
 }
 
+// A flush boss leaves a seam between coplanar end faces. The seam is
+// internal to the cap and cannot be a limit of the round's end section.
+fn fillet_across_planar_seam(
+    solid: &Solid,
+    index: usize,
+    edges: &[EdgeID],
+    radius: f64,
+    tol: f64,
+) -> Option<BlendResult> {
+    use truck_modeling::{InnerSpace, MetricSpace};
+    let input = &solid.boundaries()[index];
+    let ends: HashSet<_> = input
+        .edge_iter()
+        .filter(|e| edges.contains(&e.id()))
+        .flat_map(|e| [e.front().id(), e.back().id()])
+        .collect();
+    let mut owner = HashMap::default();
+    let selected = edges.iter().copied().collect();
+    for (i, face) in input.iter().enumerate() {
+        let Surface::Plane(plane) = face.oriented_surface() else {
+            continue;
+        };
+        if face.absolute_boundaries().len() != 1 {
+            continue;
+        }
+        for seam in face.edge_iter() {
+            if edges.contains(&seam.id())
+                || ![seam.front(), seam.back()]
+                    .iter()
+                    .any(|v| ends.contains(&v.id()))
+            {
+                continue;
+            }
+            let Some(j) = owner.insert(seam.id(), i) else {
+                continue;
+            };
+            let other: &Face = &input[j];
+            let Surface::Plane(second) = other.oriented_surface() else {
+                continue;
+            };
+            if plane.normal().distance(second.normal()) > 1e-10
+                || (plane.origin() - second.origin()).dot(plane.normal()).abs() > 1e-9
+            {
+                continue;
+            }
+            let open = |f: &Face| {
+                let mut w = f.boundaries().pop()?;
+                let k = w.iter().position(|e| e.id() == seam.id())?;
+                w.rotate_left(k);
+                w.pop_front()?;
+                Some(w)
+            };
+            let mut wire = open(face)?;
+            wire.extend(open(other)?);
+            let cap = Face::try_new(vec![wire], Surface::Plane(plane)).ok()?;
+            let mut shell = input.clone();
+            shell[j] = cap;
+            shell.remove(i);
+            let rounded = super::planar_fillet::fillet(&shell, &selected, radius, tol)
+                .or_else(|_| {
+                    // Two concave edges and one convex edge form the reverse of a
+                    // two-convex, one-concave toroidal corner.
+                    let reversed: Shell = shell.iter().map(Face::inverse).collect();
+                    super::planar_fillet::fillet(&reversed, &selected, radius, tol)
+                        .map(|rounded| rounded.iter().map(Face::inverse).collect())
+                })
+                .ok()?;
+            let mut boundaries = solid.boundaries().clone();
+            boundaries[index] = shell;
+            let merged = Solid::try_new(boundaries).ok()?;
+            let mut result = finish(&merged, index, rounded, tol).ok()?;
+            // Both halves of the cap name the same surviving face. Removing
+            // input i shifted every subsequent face back by one position.
+            result.modified_faces = input
+                .iter()
+                .enumerate()
+                .filter_map(|(k, source)| {
+                    let slot = if k == i { j } else { k - usize::from(k > i) };
+                    let new = &result.solid.boundaries()[index][slot];
+                    (source.id() != new.id()).then(|| (source.id(), new.clone()))
+                })
+                .collect();
+            return Some(result);
+        }
+    }
+    None
+}
+
 fn try_fillet_solid_edges_impl(
     solid: &Solid,
     edges: &[EdgeID],
@@ -341,6 +429,11 @@ fn try_fillet_solid_edges_impl(
     match shell {
         Ok(shell) => finish(solid, index, shell, tol).map_err(|e| e.operation(operation)),
         Err(error) => super::additive::fillet(solid, edges, radius, tol).or_else(|_| {
+            if error.code == Code::OutsideNeighbour {
+                if let Some(result) = fillet_across_planar_seam(solid, index, edges, radius, tol) {
+                    return Ok(result);
+                }
+            }
             if matches!(
                 error.code,
                 Code::UnsupportedGeometry | Code::UnsupportedTopology | Code::NonPlanarFace
