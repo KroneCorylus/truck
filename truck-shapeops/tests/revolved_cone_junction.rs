@@ -3,11 +3,13 @@ use std::collections::HashSet;
 use truck_modeling::*;
 use truck_shapeops::fillet::try_fillet_solid_edges_with_radii;
 
-fn fixture() -> (Solid, Vec<EdgeID>) {
+fn fixture() -> (Solid, Vec<EdgeID>) { sector(std::f64::consts::FRAC_PI_2, 5.) }
+
+fn sector(theta: f64, ridge: f64) -> (Solid, Vec<EdgeID>) {
     let vertices = [
         Point3::new(0., 0., 0.),
         Point3::new(10., 0., 0.),
-        Point3::new(5., 0., 5.),
+        Point3::new(ridge, 0., 5.),
     ]
     .map(Vertex::new);
     let profile = builder::try_attach_plane(&[wire![
@@ -20,12 +22,15 @@ fn fixture() -> (Solid, Vec<EdgeID>) {
         &profile.inverse(),
         Point3::new(-20., 0., 0.),
         Vector3::unit_z(),
-        Rad(std::f64::consts::FRAC_PI_2),
+        Rad(theta),
         1,
     );
     let endpoints = [
-        (Point3::new(0., 0., 0.), Point3::new(-20., 20., 0.)),
-        (Point3::new(10., 0., 0.), Point3::new(5., 0., 5.)),
+        (
+            Point3::new(0., 0., 0.),
+            Point3::new(-20. + 20. * theta.cos(), 20. * theta.sin(), 0.),
+        ),
+        (Point3::new(10., 0., 0.), Point3::new(ridge, 0., 5.)),
         (Point3::new(0., 0., 0.), Point3::new(10., 0., 0.)),
     ];
     let mut seen = HashSet::new();
@@ -93,6 +98,8 @@ fn three_selected_cone_junction_preserves_residual_edges() {
     }
 }
 
+#[path = "../src/fillet/cone_section.rs"]
+mod cone_section;
 #[path = "../src/fillet/i2.rs"]
 mod private_candidate;
 
@@ -143,7 +150,7 @@ fn private_candidate_material_and_step() {
                 file,
                 &serde_json::json!({
                     "radius": radius, "input": input.compress(), "candidate": result.compress(),
-                    "ledgers": ledgers, "builder_source": include_str!("../src/fillet/i2.rs"), "full_admission": false
+                    "ledgers": ledgers, "builder_source": concat!(include_str!("../src/fillet/i2.rs"), include_str!("../src/fillet/cone_section.rs")), "full_admission": false
                 }),
             )
             .unwrap();
@@ -378,7 +385,6 @@ fn public_transforms_preserve_material_and_scale_budget() {
     }
 }
 
-#[cfg(feature = "i2-reviewed-glibc")]
 #[test]
 fn public_dc_plane_charts_preserve_material() {
     for (u, v) in [(30., 30.), (-60., 15.)] {
@@ -405,4 +411,121 @@ fn public_dc_plane_charts_preserve_material() {
         common::blend::assert_step(&result, 937.7409690789835, 0.001);
         assert_eq!(before, serde_json::to_string(&input.compress()).unwrap());
     }
+}
+
+#[cfg(not(feature = "i2-reviewed-glibc"))]
+#[test]
+fn cone_sector_angle_scale_and_history() {
+    // Changing the sweep adds a sector with only the inner rim rounded.
+    // Integrate ((30-z)^2 - inner(z)^2)/2 over the height. At the bottom
+    // inner(z) = ring - sqrt(2z-z²) until contact with the sloped wall.
+    let ring = 21. + 2_f64.sqrt();
+    let z = 1. + 0.5_f64.sqrt();
+    let arc = 0.5 * (0.5 + 3. * std::f64::consts::FRAC_PI_4);
+    let removed = (ring * ring - 400.) * z - 2. * ring * arc - 19. * z * z - 2. * z.powi(3) / 3.;
+    let per_radian = 625. - 0.5 * removed;
+    for (degrees, scale) in [(55_f64, 1.), (90., 10.), (125., 0.5)] {
+        let theta = degrees.to_radians();
+        let (source, ids) = sector(theta, 5.);
+        let transform = Matrix4::from_translation(Vector3::new(18., -7., 0.5))
+            * Matrix4::from_angle_x(Rad(0.34))
+            * Matrix4::from_scale(scale);
+        let transformed = builder::transformed(&source, transform);
+        let mut seen = HashSet::new();
+        let mut selected: Vec<_> = source
+            .edge_iter()
+            .zip(transformed.edge_iter())
+            .filter(|(e, _)| ids.contains(&e.id()) && seen.insert(e.id()))
+            .map(|(_, e)| (e.id(), scale))
+            .collect();
+        selected.reverse();
+        let shell: Shell = transformed.boundaries()[0].iter().rev().cloned().collect();
+        let solid = Solid::new(vec![shell]);
+        let before = serde_json::to_string(&solid.compress()).unwrap();
+        let result = try_fillet_solid_edges_with_radii(&solid, &selected, 0.001).unwrap();
+        assert_eq!(before, serde_json::to_string(&solid.compress()).unwrap());
+        assert_eq!(result.modified_faces.len(), 5);
+        assert_eq!(result.generated_faces.len(), 3);
+        for (original, (id, face)) in solid.face_iter().zip(&result.modified_faces) {
+            assert_eq!(original.id(), *id);
+            assert_eq!(
+                serde_json::to_string(&original.oriented_surface()).unwrap(),
+                serde_json::to_string(&face.oriented_surface()).unwrap()
+            );
+        }
+        let expected = (937.7409690789835 + (theta - std::f64::consts::FRAC_PI_2) * per_radian)
+            * scale.powi(3);
+        common::assert_counts(&result.solid, 12, 18, 8);
+        common::assert_solid(&result.solid, expected, &[0], 0.001 * scale);
+        common::blend::assert_step(&result.solid, expected, 0.001 * scale);
+    }
+}
+
+#[cfg(not(feature = "i2-reviewed-glibc"))]
+#[test]
+fn different_cone_slopes_allow_either_radial_end() {
+    // Independent integration of horizontal sections. For each z integrate
+    // the annulus remaining beyond the rounded end, clipping its outer X at
+    // the rolling-ball envelope. Changing the end reflects the same volume.
+    for (ridge, expected) in [(3., 929.021612), (7., 942.278891)] {
+        let (input, ids) = sector(std::f64::consts::FRAC_PI_2, ridge);
+        let far = input
+            .face_iter()
+            .find(|f| f.vertex_iter().all(|v| (v.point().x + 20.).abs() < 1e-10))
+            .unwrap();
+        let mut other = vec![ids[0]];
+        other.extend(
+            far.edge_iter()
+                .filter(|e| {
+                    [e.front(), e.back()]
+                        .iter()
+                        .any(|v| (v.point().y - 30.).abs() < 1e-10)
+                })
+                .map(|e| e.id()),
+        );
+        for selected in [ids, other] {
+            let result =
+                truck_shapeops::fillet::try_fillet_solid_edges(&input, &selected, 1., 0.001)
+                    .unwrap();
+            common::assert_counts(&result.solid, 12, 18, 8);
+            common::assert_solid(&result.solid, expected, &[0], 0.001);
+            common::blend::assert_step(&result.solid, expected, 0.001);
+        }
+    }
+}
+
+#[test]
+fn end_blends_must_clear_the_far_end_and_each_other() {
+    for (degrees, radius) in [(1_f64, 1.), (90., 3.)] {
+        let (input, ids) = sector(degrees.to_radians(), 5.);
+        let before = serde_json::to_string(&input.compress()).unwrap();
+        assert!(
+            truck_shapeops::fillet::try_fillet_solid_edges(&input, &ids, radius, 0.001).is_err()
+        );
+        assert_eq!(before, serde_json::to_string(&input.compress()).unwrap());
+    }
+}
+
+#[test]
+fn cone_junction_rejects_a_distorted_rim_with_matching_endpoints() {
+    let (input, ids) = fixture();
+    let rim = input.edge_iter().find(|edge| edge.id() == ids[0]).unwrap();
+    // x + y vanishes at both ends of this arc, but not in its interior.
+    let mut shear = Matrix4::identity();
+    shear.x.x += 0.01;
+    shear.y.x += 0.01;
+    let mut curve = rim.oriented_curve();
+    let (lo, hi) = curve.range_tuple();
+    let mid = curve.subs((lo + hi) / 2.);
+    curve.transform_by(shear);
+    assert!(curve.subs(lo).near(&rim.front().point()));
+    assert!(curve.subs(hi).near(&rim.back().point()));
+    assert!(curve.subs((lo + hi) / 2.).distance(mid) > 0.01);
+    if !rim.orientation() {
+        curve.invert();
+    }
+    rim.set_curve(curve);
+    let before = serde_json::to_string(&input.compress()).unwrap();
+    assert!(truck_shapeops::fillet::try_fillet_solid_edges(&input, &ids, 1., 0.001).is_err());
+    assert_eq!(before, serde_json::to_string(&input.compress()).unwrap());
 }

@@ -102,3 +102,34 @@ fn rolling_fillet(bencher: Bencher) {
     check_solid(&run().solid);
     bencher.bench(run);
 }
+
+#[divan::bench(sample_count = 20, sample_size = 1, max_time = 10)]
+fn cone_junction(bencher: Bencher) {
+    let a = Point3::new(20., 0., 0.);
+    let b = Point3::new(30., 0., 0.);
+    let c = Point3::new(25., 0., 5.);
+    let [p, q, r] = [a, b, c].map(Vertex::new);
+    let profile = builder::try_attach_plane(&[wire![
+        builder::line(&p, &q),
+        builder::line(&q, &r),
+        builder::line(&r, &p),
+    ]])
+    .unwrap();
+    let solid: Solid = builder::rsweep(
+        &profile.inverse(),
+        Point3::origin(),
+        Vector3::unit_z(),
+        Rad(std::f64::consts::FRAC_PI_2),
+        1,
+    );
+    let selected = [(Point3::new(0., 20., 0.), a), (a, b), (b, c)].map(|(u, v)| {
+        solid
+            .edge_iter()
+            .find(|e| e.front().point().near(&u) && e.back().point().near(&v))
+            .unwrap()
+            .id()
+    });
+    let run = || try_fillet_solid_edges(black_box(&solid), &selected, 1., 0.001).unwrap();
+    check_volume(&run().solid, 937.7409690789835);
+    bencher.bench(run);
+}

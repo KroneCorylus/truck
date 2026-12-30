@@ -4,9 +4,6 @@ mod f9;
 mod g4;
 #[path = "g8.rs"]
 mod g8;
-#[cfg(any(test, feature = "i2-reviewed-glibc"))]
-#[path = "i2.rs"]
-pub(super) mod i2;
 use super::planar::{neighborhood, valid_boundaries};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::result::Result;

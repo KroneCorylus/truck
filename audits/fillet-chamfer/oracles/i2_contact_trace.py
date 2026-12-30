@@ -121,7 +121,7 @@ def main():
     p=argparse.ArgumentParser(); p.add_argument('--evidence',type=Path,required=True); args=p.parse_args()
     c=coefficients(Path('target/i2-representation-budget-20261104/results.json'))
     source=Path('truck-shapeops/src/fillet/i2.rs')
-    source_bytes=source.read_bytes()
+    source_bytes=source.read_bytes()+source.with_name('cone_section.rs').read_bytes()
     data={'candidate_source_sha256':hashlib.sha256(source_bytes).hexdigest(),
         'circle_builder_sha256':hashlib.sha256(Path('truck-modeling/src/geom_impls.rs').read_bytes()).hexdigest(),
         'full_admission':False,'radii':{}}

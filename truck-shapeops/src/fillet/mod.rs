@@ -1,11 +1,11 @@
-//! The off-by-default `i2-reviewed-glibc` feature permits a bounded complete
-//! revolved junction through the ordinary solid API on reviewed x86_64 GNU/Linux
+//! Default builds fit revolved cone junctions using the modeling tolerance.
+//! The opt-in `i2-reviewed-glibc` feature replaces this solver with the
+//! interval-checked quarter-turn construction on reviewed x86_64 GNU/Linux
 //! builds only. It requires matched scalar glibc error <= 2^-40 on [-4,4], faithful
 //! compilation without fast/reassociated/vector math or symbol interposition,
 //! and callees preserving thread FP controls throughout the synchronous call.
 //! Entry/exit reads reject incompatible FP controls; they do not establish those
-//! build assumptions. Default builds keep this route disabled. Enabling tests
-//! does not approve production deployment or launcher activation.
+//! build assumptions. Running tests does not approve deployment.
 //!
 //! Fillets and chamfers, including operations on [`truck_modeling::Solid`].
 //!
@@ -514,8 +514,13 @@ mod additive;
 mod chamfer_edges;
 mod chamfer_extrusion;
 mod chamfer_miter;
+#[cfg(not(feature = "i2-reviewed-glibc"))]
+mod cone;
+mod cone_section;
 mod convex;
 mod edges;
+#[cfg(any(test, feature = "i2-reviewed-glibc"))]
+mod i2;
 pub(crate) mod planar;
 mod planar_edge;
 mod planar_fillet;

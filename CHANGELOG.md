@@ -6,6 +6,12 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Fillet the inner rim, radial base and outer slope of a revolved triangular
+  section together in default builds. The solver fits the curves to the
+  modeling tolerance on either end of the sweep, including unequal cone
+  slopes. It preserves both short edges, the five original supports and
+  face history. The optional interval checks still require a reviewed build.
+
 - Check chamfer distances, angles and material on acute and obtuse wedges
   from either reference face. Verify the remaining edge length and volume
   before, at and past the setback that consumes an unselected edge. PiezaCAD

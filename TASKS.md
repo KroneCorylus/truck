@@ -32,26 +32,21 @@ Genuine ties require an explicit `ChamferCornerPreference`. Preserve the `chosen
 
 ### B. Fillet junctions on curved supports
 
-Owns `truck-shapeops/src/fillet/planar_fillet.rs`, `planar.rs`, `g4.rs`, `i2.rs`.
+Owns `truck-shapeops/src/fillet/planar_fillet.rs`, `planar.rs`, `g4.rs`,
+`cone.rs` and `cone_section.rs`.
 
-1. **I2 activation** (quarter-revolved triangle, cone network). The test
-   `three_selected_cone_junction_preserves_residual_edges` requires `i2-reviewed-glibc`,
-   which defaults off. Activation needs independent certificate review, a hermetic supported
-   artifact rebuild with ledger/hull/folded-constant correspondence, renderer/hook/signal
-   audit, and explicit user authorization. See `target/combined-validation-20261107`
-   and `target/i2-whole-boundary-validation-20261105`.
-2. **F9 classifier.** Resolve the 28 wrong-side imported classifications that vanish
+1. **F9 classifier.** Resolve the 28 wrong-side imported classifications that vanish
    on a 10× chart.
    `audits/fillet-chamfer/oracles/f9_classifier.py` must pass on both charts to close it.
    F9 native BREP fails exact BRepCheck; matched timing stays blocked.
-3. **Remaining construction failures.** Start at the failing stage for each capture.
+2. **Remaining construction failures.** Start at the failing stage for each capture.
    - Input validation rejects `blend/simple/{H3,H5,I4,I8}` and `blend/tolblend_simple/D3`.
    - Chain or wire validation rejects `blend/tolblend_simple/D5`, `bugs/modalg_4/bug828`
      and `bugs/modalg_7/bug30940_{2,4,5,6}`.
    - Check local construction in `blend/simple/H9`, surface approximation in
      `blend/simple/X1/002`, blend construction in `bugs/modalg_5/bug25657_1` and
      face trimming in `blend/complex/G9/002`.
-4. F5 follow-up, only once a failing case exists: the extrusion branch samples blend
+3. F5 follow-up, only once a failing case exists: the extrusion branch samples blend
    orientation at chart point (0.5, 0.5), outside the fitted domain on short bodies.
 
 Preserve `tests/extrusion_remote_junction.rs`, `quartic_remote_junction.rs` and the G2/G4/G6/G8
@@ -116,7 +111,13 @@ only for cases listed below.
   the [14 cone chamfers](truck-shapeops/tests/fixtures/chamfer-cone-setbacks/)
   and the [cylinder corner tests](truck-shapeops/tests/chamfer_curved_network.rs)
   for `chamfer/dist_angle_complex/{A6,A8}`. Keep the native comparison visible.
-- Activating `i2-reviewed-glibc` and `ellipse-reviewed-glibc` once their blockers clear.
+- Decide whether to activate `i2-reviewed-glibc` in place of the portable solver.
+  The optional interval checks for quarter turns still require
+  independent review of the error bounds, a reproducible build matching the
+  bounds and compiled constants, review of renderer, hooks and signals, and
+  explicit authorization. Recheck the shared geometry in `cone_section.rs`.
+  See `target/combined-validation-20261107` and `target/i2-whole-boundary-validation-20261105`.
+- Decide whether to activate `ellipse-reviewed-glibc` once its blockers clear.
 
 ### H. Capability families
 

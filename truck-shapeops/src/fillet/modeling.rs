@@ -30,8 +30,11 @@ fn fillet_solid_revolved_junction(
 ) -> Option<BlendResult> {
     #[cfg(not(feature = "i2-reviewed-glibc"))]
     {
-        let _ = (solid, edges, radius, tol);
-        None
+        let [shell] = solid.boundaries().as_slice() else {
+            return None;
+        };
+        let shell = super::cone::build(shell, edges, radius, tol)?;
+        finish(solid, 0, shell, tol).ok()
     }
     #[cfg(feature = "i2-reviewed-glibc")]
     {
@@ -43,8 +46,7 @@ fn fillet_solid_revolved_junction(
         Solid::try_new(solid.boundaries().clone()).ok()?;
         validate_selection(solid, edges, "fillet_solid_edges").ok()?;
         let selected = edges.iter().copied().collect();
-        let shell =
-            super::planar_fillet::i2::build_for_solid(&solid.boundaries()[0], &selected, radius)?;
+        let shell = super::i2::build_for_solid(&solid.boundaries()[0], &selected, radius)?;
         let result = finish(solid, 0, shell, tol).ok()?;
         i2_runtime::eligible().then_some(result)
     }
@@ -280,6 +282,11 @@ pub fn try_fillet_solid_along_wire<R: ScalarFunctionD1>(
 /// radius. A curved two-blend end needs a radial planar wall; other curved end valences,
 /// nonmatching internal contacts, and support seams requiring continuation reject with a
 /// diagnostic. Chain subdivisions are retained with no fixed edge-count limit.
+/// A solid with a triangular section revolved by less than half a turn may
+/// select its inner base arc, the base of either radial end and the outer
+/// slope of that end together. The rounds must clear the opposite end and
+/// each other. This requires one shell, two conical walls and three planes.
+///
 /// The operation must not intersect distant faces or another boundary. Returns `None` on
 /// unsupported input without modifying it. An empty selection returns the original solid
 /// and empty history.
@@ -397,7 +404,7 @@ fn try_fillet_solid_edges_impl(
     edges: &[EdgeID],
     radius: f64,
     tol: f64,
-    allow_i2: bool,
+    allow_revolved: bool,
 ) -> Result<BlendResult, Diagnostic> {
     let operation = "fillet_solid_edges";
     validate_tolerance(tol, operation)?;
@@ -415,7 +422,7 @@ fn try_fillet_solid_edges_impl(
         });
     };
     let index = validate_selection(solid, edges, operation)?;
-    if allow_i2 {
+    if allow_revolved {
         if let Some(result) = fillet_solid_revolved_junction(solid, edges, radius, tol) {
             return Ok(result);
         }
