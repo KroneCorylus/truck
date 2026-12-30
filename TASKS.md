@@ -191,11 +191,12 @@ accuracy, STEP, modeling or performance failure.
 ## Other kernel work
 
 - **OCCT Boolean geometry.** Use the [DRAW replay](README.md#converting-occt-boolean-tests)
-  to reproduce remaining failures. Start with box–cylinder cuts and unions, then
-  coplanar and rotated box cuts. Check tangent and unequal-radius cylinder crossings
-  (`bopcommon_simple/ZE8`) and the cone–box cut in `boptuc_simple/ZG4`. Replace a
-  diagnostic with a successful solid only when the reference topology, closed mesh,
-  volume and area agree.
+  to reproduce remaining failures. Check partial-depth cuts where prongs meet
+  at a corner (`bopcut_simple/Z5`), face contact in `bopfuse_simple/N3`, and
+  overlapping pockets in `bcut_simple/K8`. Cover unequal-radius cylinder crossings
+  (`bopcommon_simple/ZE8`), toroidal grooves (`bopcut_simple/ZL2`), cone–box
+  cuts (`boptuc_simple/ZG4`) and drilling through a capped post (`bcut_simple/G9`).
+  Require the reference topology, closed mesh, volume and area to agree.
 - **OCCT fixture conversion.** Extend the DRAW parser for subshape selection, curved
   profiles and additional placements. Check singular and nonmanifold shell Euler
   counts and discrepancies between DRAW and upstream surface-area expectations

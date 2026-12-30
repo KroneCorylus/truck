@@ -201,13 +201,35 @@ def parse(text):
     return steps, draw, area
 
 
-# Each inner wire reduces the Euler characteristic by one. DRAW also
-# counts zero-length pole edges, which Truck represents with vertices.
+# A trimmed face contributes 2 minus its number of connected boundary
+# components. Wires touching at vertices belong to the same component.
+# DRAW also counts zero-length pole edges, represented by vertices in Truck.
 ORACLE = r"""
 proc mass {cmd} {
     global result
     if {![regexp {Mass\s*:\s*(\S+)} [$cmd result 1e-10 -full] -> m]} {error "mass missing"}
     return $m
+}
+proc boundary_count {face} {
+    upvar 1 $face $face
+    set groups {}
+    foreach wire [explode $face W] {
+        set separate {}
+        set merged $wire
+        set i 0
+        foreach group $groups {
+            set total [expr {[llength [explode $group V]] + [llength [explode $merged V]]}]
+            set pair ${wire}_pair[incr i]
+            compound $group $merged $pair
+            if {[llength [explode $pair V]] < $total} {
+                set merged $pair
+            } else {
+                lappend separate $group
+            }
+        }
+        set groups [linsert $separate end $merged]
+    }
+    return [llength $groups]
 }
 proc measure {} {
     global result
@@ -215,13 +237,16 @@ proc measure {} {
     set genera {}
     foreach shell [explode result Sh] {
         set stats [nbshapes $shell -t]
-        foreach key {VERTEX EDGE FACE WIRE} {
+        foreach key {VERTEX EDGE} {
             if {![regexp [format {%s\s*:\s*(\d+)} $key] $stats -> n($key)]} {error "topology missing"}
         }
         foreach edge [explode $shell E] {
             if {[string match "*degenerated*" [dump $edge]]} {incr n(EDGE) -1}
         }
-        set chi [expr {$n(VERTEX)-$n(EDGE)+2*$n(FACE)-$n(WIRE)}]
+        set chi [expr {$n(VERTEX)-$n(EDGE)}]
+        foreach face [explode $shell F] {
+            incr chi [expr {2 - [boundary_count $face]}]
+        }
         if {$chi > 2 || $chi % 2} {error "inconsistent Euler characteristic"}
         lappend genera [expr {1-$chi/2}]
     }

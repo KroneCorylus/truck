@@ -109,8 +109,9 @@ The script translates supported commands into numeric construction steps.
 It sends only reconstructed geometry commands to DRAW and checks the reference
 area against the original `checkprops`. Each JSON line stores the fixture ID,
 steps, expected area, signed volume and genus of every shell. DRAW computes
-the volume by numerical integration. Shell genus accounts for inner wires
-and degenerate edges at poles. The parser supports boxes, degree-one NURBS
+the volume by numerical integration. For shell genus, the converter counts
+connected boundary components on each face, grouping wires that share vertices
+and discounting degenerate edges at poles. The parser supports boxes, degree-one NURBS
 boxes, spheres, cylinders, cones, tori, straight profiles, selected revolutions,
 rigid placements and Boolean chains. Arbitrary Tcl and external models are
 outside this subset.

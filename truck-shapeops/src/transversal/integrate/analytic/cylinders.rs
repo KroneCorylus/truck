@@ -1,4 +1,4 @@
-//! Intersections and unions of cylinders with equal radii and concurrent axes.
+//! Booleans on cylinders with equal radii and concurrent axes.
 //! On wall d, |x|² - (x·d)² = r². Wall e cuts it in the two planes
 //! x·d = ±x·e. In a half-cylinder chart x = radial(t) + z d these
 //! sections, and every end-plane cut, are affine in cos(t), sin(t).
@@ -151,6 +151,10 @@ impl Chart {
         }
         let mut panels = Vec::new();
         for (a, b, k) in spans {
+            if common && k == 0 {
+                // A cutting wall only bounds the half facing the retained arm.
+                continue;
+            }
             let h = heights[k];
             let zero = Height::constant(0.);
             let (low, high) = if common {
@@ -255,20 +259,22 @@ impl Cap {
     }
 }
 
-fn assemble(p: Point3, r: f64, arms: &[Arm], common: bool) -> Option<Solution> {
+fn assemble(p: Point3, r: f64, arms: &[Arm], op: Op) -> Option<Solution> {
     let mut panels = Vec::new();
     let mut caps: Vec<_> = arms.iter().map(|_| Cap::default()).collect();
     let mut brep = Assembly::default();
     for (i, arm) in arms.iter().enumerate() {
-        panels.extend(Chart::new(p, arm.d, r).panels(arms, i, common)?);
+        let inward = op == Op::Cut && i != 0;
+        let wall = Chart::new(p, arm.d, r).panels(arms, i, inward || op == Op::Common)?;
+        panels.extend(wall.into_iter().map(|panel| (panel, inward)));
     }
-    for panel in &panels {
+    for (panel, _) in &panels {
         for curve in [&panel.low, &panel.high] {
             brep.vertex(curve.front());
             brep.vertex(curve.back());
         }
     }
-    for panel in panels {
+    for (panel, inward) in panels {
         let mut w = arc(&mut brep, &panel.low)?;
         let top = arc(&mut brep, &panel.high)?;
         if let Some(j) = panel.inner {
@@ -285,9 +291,12 @@ fn assemble(p: Point3, r: f64, arms: &[Arm], common: bool) -> Option<Solution> {
             w.push_back(e);
         }
         brep.add(w, panel.surface, None)?;
+        if inward {
+            brep.shell.last_mut()?.invert();
+        }
     }
-    if !common {
-        for (cap, arm) in caps.into_iter().zip(arms) {
+    for (cap, arm) in caps.into_iter().zip(arms) {
+        if arm.cap.is_some() {
             cap.close(&mut brep, *arm)?;
         }
     }
@@ -364,7 +373,51 @@ fn matches_prior(shell: &Shell, prior: &Solid) -> bool {
     edges.is_empty()
 }
 
-pub(super) fn solve(a: &Shell, b: &Shell, common: bool, tol: f64) -> Option<Solution> {
+// Beyond both bisector ellipses the stock survives in two components.
+// Assemble them separately so the two points of tangency stay distinct.
+fn subtract(a: &Shell, b: &Shell, center: Point3, r: f64) -> Option<Solution> {
+    let (base, d, _, h) = through_hole::cylinder(a)?;
+    let (origin, e, _, height) = through_hole::cylinder(b)?;
+    let cosine = d.dot(e).abs();
+    let reach = r * ((1. + cosine) / (1. - cosine)).sqrt();
+    let (u, v) = ((center - base).dot(d), (center - origin).dot(e));
+    if u.min(h - u).min(v).min(height - v) <= reach + TOLERANCE {
+        return None;
+    }
+    let mut shells = Vec::new();
+    let mut face_sources = HashMap::default();
+    for (dir, length) in [(d, h - u), (-d, u)] {
+        let cap = a.iter().find(|f| matches!(f.oriented_surface(), Surface::Plane(p) if (p.normal()-dir).magnitude() < 1e-9))?;
+        let arms = [
+            Arm {
+                d: dir,
+                length,
+                cap: Some(cap.id()),
+            },
+            Arm {
+                d: e,
+                length: height - v,
+                cap: None,
+            },
+            Arm {
+                d: -e,
+                length: v,
+                cap: None,
+            },
+        ];
+        let part = assemble(center, r, &arms, Op::Cut)?;
+        shells.extend(part.solid.into_boundaries());
+        face_sources.extend(part.face_sources);
+    }
+    Some(SubtractionResult {
+        solid: Solid::try_new(shells).ok()?,
+        face_sources,
+        removed_material: true,
+    })
+}
+
+pub(super) fn solve(a: &Shell, b: &Shell, op: Op, tol: f64) -> Option<Solution> {
+    let common = op == Op::Common;
     let mut axes0 = axes(a)?;
     let axes1 = axes(b)?;
     let count = axes0.len();
@@ -388,6 +441,9 @@ pub(super) fn solve(a: &Shell, b: &Shell, common: bool, tol: f64) -> Option<Solu
         {
             return None;
         }
+    }
+    if op == Op::Cut {
+        return subtract(a, b, p, r);
     }
     let mut arms = Vec::new();
     for (shell, axes) in [(a, &axes0[..count]), (b, &axes0[count..])] {
@@ -442,7 +498,7 @@ pub(super) fn solve(a: &Shell, b: &Shell, common: bool, tol: f64) -> Option<Solu
             }
         }
         if axes.len() > 1 {
-            let prior = assemble(p, r, &arms[first..], common)?;
+            let prior = assemble(p, r, &arms[first..], op)?;
             if !matches_prior(shell, &prior.solid) {
                 return None;
             }
@@ -451,5 +507,5 @@ pub(super) fn solve(a: &Shell, b: &Shell, common: bool, tol: f64) -> Option<Solu
     if !common && arms.len() <= axes0.len() {
         return None;
     }
-    assemble(p, r, &arms, common)
+    assemble(p, r, &arms, op)
 }

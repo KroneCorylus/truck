@@ -2,7 +2,7 @@ use super::*;
 
 // Intersect each convex face polygon with the half-spaces of the opposite
 // shell. Section edges then have the same two endpoints in both polygons.
-fn planes(shell: &Shell) -> Option<Vec<(Vector3, Point3, FaceID)>> {
+pub(super) fn planes(shell: &Shell) -> Option<Vec<(Vector3, Point3, FaceID)>> {
     if shell.len() > 48 {
         return None;
     }
@@ -164,14 +164,6 @@ pub(super) fn post(stock: &Shell, tool: &Shell) -> Option<Solution> {
     })
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Region {
-    Common,
-    Union,
-    StockMinusBall,
-    BallMinusStock,
-}
-
 fn quarter(center: Point3, x: Vector3, y: Vector3) -> Curve {
     Curve::Conic(Processor::with_transform(
         TrimmedCurve::new(UnitCircle::new(), (0., std::f64::consts::FRAC_PI_2)),
@@ -188,7 +180,7 @@ fn quarter(center: Point3, x: Vector3, y: Vector3) -> Curve {
 // planes induce eight octants, irrespective of the sphere's original poles.
 pub(super) fn corner(stock: &Shell, ball: &Shell, region: Region, tol: f64) -> Option<Solution> {
     use Region::*;
-    let (center, r) = super::super::spherical_pocket::sphere(ball)?;
+    let (center, r) = spherical_pocket::sphere(ball)?;
     if r <= tol.max(TOLERANCE) {
         return None;
     }

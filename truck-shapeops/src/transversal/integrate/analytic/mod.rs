@@ -1,9 +1,25 @@
 //! Exact intersections for supports with closed-form sections.
-use super::{through_hole, HashMap, SubtractionResult};
+use super::{spherical_pocket, through_hole, HashMap, SubtractionResult};
 use truck_modeling::*;
 mod convex;
 mod cylinders;
+mod prisms;
 type Solution = SubtractionResult<Curve, Surface>;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Op {
+    Common,
+    Union,
+    Cut,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Region {
+    Common,
+    Union,
+    StockMinusBall,
+    BallMinusStock,
+}
 
 pub(super) fn solve(
     a: &Solid,
@@ -18,12 +34,12 @@ pub(super) fn solve(
     let [b] = b.boundaries().as_slice() else {
         return None;
     };
+    let region = if intersection {
+        Region::Common
+    } else {
+        Region::Union
+    };
     if fallback {
-        let region = if intersection {
-            convex::Region::Common
-        } else {
-            convex::Region::Union
-        };
         return convex::corner(a, b, region, tol)
             .or_else(|| convex::corner(b, a, region, tol))
             .or_else(|| {
@@ -35,7 +51,11 @@ pub(super) fn solve(
                     .or_else(|| convex::post(b, a))
             });
     }
-    cylinders::solve(a, b, intersection, tol)
+    let op = if intersection { Op::Common } else { Op::Union };
+    cylinders::solve(a, b, op, tol)
+        .or_else(|| prisms::solve(a, b, op))
+        .or_else(|| spherical_pocket::solve(a, b, region, tol))
+        .or_else(|| spherical_pocket::solve(b, a, region, tol))
 }
 
 #[derive(Default)]
@@ -110,8 +130,12 @@ pub(super) fn subtract(a: &Solid, b: &Solid, tol: f64) -> Option<Solution> {
     let [b] = b.boundaries().as_slice() else {
         return None;
     };
-    let result = convex::corner(a, b, convex::Region::StockMinusBall, tol)
-        .or_else(|| convex::corner(b, a, convex::Region::BallMinusStock, tol))?;
+    let result = spherical_pocket::solve(a, b, Region::StockMinusBall, tol)
+        .or_else(|| spherical_pocket::solve(b, a, Region::BallMinusStock, tol))
+        .or_else(|| cylinders::solve(a, b, Op::Cut, tol))
+        .or_else(|| prisms::solve(a, b, Op::Cut))
+        .or_else(|| convex::corner(a, b, Region::StockMinusBall, tol))
+        .or_else(|| convex::corner(b, a, Region::BallMinusStock, tol))?;
     Solid::try_new(vec![a.clone()]).ok()?;
     Solid::try_new(vec![b.clone()]).ok()?;
     Some(result)

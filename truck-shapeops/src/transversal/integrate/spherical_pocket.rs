@@ -1,4 +1,8 @@
-use super::{through_hole::disk_inside, HashMap, SubtractionResult, BOOLEAN_IDENTITY};
+use super::{
+    analytic::Region,
+    through_hole::{cylinder, disk_inside},
+    HashMap, SubtractionResult, BOOLEAN_IDENTITY,
+};
 use rustc_hash::FxHashSet;
 use std::f64::consts::{PI, TAU};
 use truck_modeling::*;
@@ -157,48 +161,101 @@ fn hemisphere(rim: &Wire, center: Point3, normal: Vector3, radius: f64) -> Optio
         .collect()
 }
 
-pub(super) fn subtract(
-    target: &Solid,
-    tool: &Solid,
+pub(super) fn solve(
+    stock: &Shell,
+    ball: &Shell,
+    region: Region,
     tol: f64,
 ) -> Option<SubtractionResult<Curve, Surface>> {
-    let [ball] = tool.boundaries().as_slice() else {
-        return None;
-    };
-    let [stock] = target.boundaries().as_slice() else {
-        return None;
-    };
+    use Region::*;
     let (center, radius) = sphere(ball)?;
     if radius <= tol.max(TOLERANCE) {
         return None;
     }
-    let (index, plane) = opening(stock, center, radius)?;
+    let (index, plane) = if let Some((base, axis, r, height)) = cylinder(stock) {
+        if radius > r + BOOLEAN_IDENTITY
+            || height <= radius + TOLERANCE
+            || (center - base).cross(axis).magnitude() > BOOLEAN_IDENTITY
+        {
+            return None;
+        }
+        stock.iter().enumerate().find_map(|(i, f)| {
+            let Surface::Plane(p) = f.oriented_surface() else {
+                return None;
+            };
+            ((center - p.origin()).dot(p.normal()).abs() <= BOOLEAN_IDENTITY).then_some((i, p))
+        })?
+    } else if region == StockMinusBall {
+        opening(stock, center, radius)?
+    } else {
+        return None;
+    };
     let normal = plane.normal();
-    Solid::try_new(tool.boundaries().clone()).ok()?;
-    Solid::try_new(target.boundaries().clone()).ok()?;
-    let mut shell = stock.clone();
     let original = &stock[index];
-    let mut face_sources: HashMap<_, _> = stock.iter().map(|f| (f.id(), f.id())).collect();
-    face_sources.remove(&original.id());
-    let rim = if let Some(rim) = floor_rim(original, center, normal, radius) {
-        shell.remove(index);
-        rim
+    let full = floor_rim(original, center, normal, radius);
+    let rim = if let Some(rim) = &full {
+        rim.clone()
     } else {
         if !disk_inside(original, center, normal, radius)? {
             return None;
         }
         let start = builder::vertex(center + radius * plane.u_axis().normalize());
-        let rim: Wire = builder::rsweep(&start, center, normal, Rad(TAU), 4);
-        shell[index].try_add_boundary(rim.inverse()).ok()?;
-        face_sources.insert(shell[index].id(), original.id());
-        rim
+        builder::rsweep(&start, center, normal, Rad(TAU), 4)
     };
-    shell.extend(hemisphere(&rim, center, normal, radius)?);
-    Some(SubtractionResult {
-        solid: Solid::try_new(vec![shell]).ok()?,
-        removed_material: true,
-        face_sources,
-    })
+    let mut face_sources = HashMap::default();
+    let mut shell = if matches!(region, Common | BallMinusStock) {
+        let mut cap = if full.is_some() {
+            original.clone()
+        } else {
+            let wire = if original.orientation() {
+                rim.clone()
+            } else {
+                rim.inverse()
+            };
+            let mut face = Face::try_new(vec![wire], original.surface()).ok()?;
+            if !original.orientation() {
+                face.invert();
+            }
+            face
+        };
+        if region == BallMinusStock {
+            cap.invert();
+        }
+        face_sources.insert(cap.id(), original.id());
+        Shell::from(vec![cap])
+    } else {
+        let mut shell = stock.clone();
+        face_sources.extend(stock.iter().map(|f| (f.id(), f.id())));
+        face_sources.remove(&original.id());
+        if full.is_some() {
+            shell.remove(index);
+        } else {
+            shell[index].try_add_boundary(rim.inverse()).ok()?;
+            face_sources.insert(shell[index].id(), original.id());
+        }
+        shell
+    };
+    // The pocket builder points into the ball. For an exposed dome the
+    // other hemisphere meets the same equator with the opposite winding.
+    let mut patches = if matches!(region, Union | BallMinusStock) {
+        hemisphere(&rim.inverse(), center, -normal, radius)?
+    } else {
+        hemisphere(&rim, center, normal, radius)?
+    };
+    if region != StockMinusBall {
+        for face in patches.iter_mut() {
+            face.invert();
+        }
+    }
+    shell.extend(patches);
+    let solid = Solid::try_new(vec![shell]).ok()?;
+    solid
+        .is_geometric_consistent()
+        .then_some(SubtractionResult {
+            solid,
+            removed_material: true,
+            face_sources,
+        })
 }
 
 #[cfg(test)]
@@ -215,7 +272,14 @@ mod tests {
         let start = builder::vertex(center + Vector3::unit_y());
         let arc: Wire = builder::rsweep(&start, center, Vector3::unit_x(), Rad(PI), 3);
         let mut ball = Solid::new(vec![builder::cone(&arc, Vector3::unit_y(), Rad(TAU), 4)]);
-        let cut = |tool: &Solid| subtract(&block, tool, 0.01);
+        let cut = |tool: &Solid| {
+            solve(
+                &block.boundaries()[0],
+                &tool.boundaries()[0],
+                Region::StockMinusBall,
+                0.01,
+            )
+        };
         let pocket = cut(&ball).unwrap();
         for offset in [
             Vector3::new(0., 0., 0.0001),
@@ -227,7 +291,13 @@ mod tests {
         }
         assert!(cut(&builder::scaled(&ball, center, Vector3::new(1., 1., 1.1))).is_none());
         assert!(cut(&builder::scaled(&ball, center, Vector3::new(2., 2., 2.))).is_none());
-        assert!(subtract(&pocket.solid, &ball, 0.01).is_none());
+        assert!(solve(
+            &pocket.solid.boundaries()[0],
+            &ball.boundaries()[0],
+            Region::StockMinusBall,
+            0.01
+        )
+        .is_none());
         ball.not();
         assert!(cut(&ball).is_none());
     }

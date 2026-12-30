@@ -379,3 +379,157 @@ fn separate_hemispherical_pockets_on_a_tilted_face() {
     assert_solid(&stock, 1000. - sphere_volume(1.5), &[0], 0.001);
     assert!(stock.is_geometric_consistent());
 }
+
+// OCCT bopcommon_simple/Z7 used to report ProjectionFailed in divide_faces.
+#[test]
+fn rotated_box_clips_the_disk_at_two_corners() {
+    let r = 3f64.sqrt() / 2.;
+    let stock = cuboid(Point3::new(-0.5, -r, 0.), Point3::new(-0.5 + 1.4, r, 1.));
+    let stock = builder::rotated(&stock, Point3::origin(), Vector3::unit_z(), Deg(60.).into());
+    let wire: Wire = primitive::circle(
+        Point3::new(0., 1., 0.),
+        Point3::origin(),
+        Vector3::unit_z(),
+        2,
+    );
+    let disk: Face = builder::try_attach_plane(&[wire]).unwrap();
+    let post: Solid = builder::tsweep(&disk, Vector3::unit_z() * 2.);
+    let tol = 10.3712f64.sqrt() * 0.0001;
+    let common = truck_shapeops::try_and(&post, &stock, tol).unwrap();
+    let segment = |x: f64| x.acos() - x * (1. - x * x).sqrt();
+    assert_solid(
+        &common,
+        PI - segment(0.5) - 2. * segment(r) - segment(0.9),
+        &[0],
+        tol,
+    );
+}
+
+#[test]
+fn inscribed_through_cut_separates_four_corner_solids() {
+    let block = cuboid(Point3::new(-1., -1., 0.), Point3::new(1., 1., 2.));
+    let post = cylinder(Point3::origin(), Vector3::unit_z(), 1., 2.);
+    let cut = truck_shapeops::try_subtract_with_effect(&block, &post, 0.0005).unwrap();
+    assert!(cut.removed_material);
+    assert_solid(&cut.solid, 2. * (4. - PI), &[0; 4], 0.0005);
+    for shell in cut.solid.boundaries() {
+        assert_solid(
+            &Solid::new(vec![shell.clone()]),
+            (4. - PI) / 2.,
+            &[0],
+            0.0005,
+        );
+    }
+    let reverse = truck_shapeops::try_subtract_with_effect(&post, &block, 0.0005).unwrap();
+    assert!(reverse.removed_material);
+    assert_solid(&reverse.solid, 0., &[], 0.0005);
+}
+
+#[test]
+fn diagonal_strip_ending_at_opposite_corners_splits_the_block() {
+    let diagonal = 2f64.sqrt();
+    let tool = cuboid(Point3::origin(), Point3::new(diagonal, 0.25, 1.));
+    let tool = builder::rotated(&tool, Point3::origin(), Vector3::unit_z(), Deg(45.).into());
+    let cut = truck_shapeops::try_subtract(&unit_cube(), &tool, 0.00025).unwrap();
+    let leg = 1. - 0.25 * diagonal;
+    assert_solid(&cut, (1. + leg * leg) / 2., &[0, 0], 0.00025);
+}
+
+#[test]
+fn equatorial_cylinder_end_sections_are_independent_of_sphere_seams() {
+    let axis = Vector3::new(1., 2., -2.).normalize();
+    let center = Point3::new(3., -1., 5.);
+    let post = cylinder(center - 4. * axis, axis, 2., 4.);
+    for r in [2., 1.] {
+        let ball = sphere(center, r);
+        let half = 2. * PI * r.powi(3) / 3.;
+        let volume = 16. * PI;
+        let tol = 0.003;
+        let common = truck_shapeops::try_and(&ball, &post, tol).unwrap();
+        assert_solid(&common, half, &[0], tol);
+        let union = truck_shapeops::try_or(&post, &ball, tol).unwrap();
+        assert_solid(&union, volume + half, &[0], tol);
+        let pocket = truck_shapeops::try_subtract(&post, &ball, tol).unwrap();
+        assert_solid(&pocket, volume - half, &[0], tol);
+        let dome = truck_shapeops::try_subtract(&ball, &post, tol).unwrap();
+        assert_solid(&dome, half, &[0], tol);
+    }
+}
+
+#[test]
+fn contained_rotated_box_touching_one_wall_preserves_union_faces() {
+    let outer = unit_cube();
+    let pivot = Point3::new(0.25, 0.25, 0.);
+    let inner = cuboid(pivot, Point3::new(0.75, 0.75, 1.));
+    let inner = builder::rotated(&inner, pivot, Vector3::unit_z(), Deg(30.).into());
+    for (a, b) in [(&outer, &inner), (&inner, &outer)] {
+        let union = truck_shapeops::try_or(a, b, 0.00025).unwrap();
+        assert_solid(&union, 1., &[0], 0.00025);
+        assert_eq!(union, outer);
+    }
+}
+
+#[test]
+fn partial_height_quadrant_preserves_both_ends_of_a_tilted_post() {
+    let tilt = |solid: &Solid| {
+        builder::rotated(
+            solid,
+            Point3::new(2., 1., -1.),
+            Vector3::new(1., 1., 0.).normalize(),
+            Deg(75.).into(),
+        )
+    };
+    let post = tilt(&cylinder(Point3::origin(), Vector3::unit_z(), 1., 3.));
+    let block = tilt(&cuboid(
+        Point3::new(0., 0., 0.75),
+        Point3::new(2., 2., 1.75),
+    ));
+    let tol = 0.001;
+    let quarter = PI / 4.;
+    let cut = truck_shapeops::try_subtract_with_effect(&post, &block, tol).unwrap();
+    assert_solid(&cut.solid, 3. * PI - quarter, &[0], tol);
+    assert!(cut.removed_material);
+    for face in cut.solid.face_iter() {
+        let id = cut.face_sources[&face.id()];
+        let input = post
+            .face_iter()
+            .chain(block.face_iter())
+            .find(|f| f.id() == id)
+            .unwrap();
+        assert_eq!(
+            face.orientation() == input.orientation(),
+            post.face_iter().any(|f| f.id() == id)
+        );
+        assert_eq!(
+            serde_json::to_string(&face.surface()).unwrap(),
+            serde_json::to_string(&input.surface()).unwrap()
+        );
+    }
+    let union = truck_shapeops::try_or(&block, &post, tol).unwrap();
+    assert_solid(&union, 4. + 3. * PI - quarter, &[0], tol);
+    let common = truck_shapeops::try_and(&block, &post, tol).unwrap();
+    assert_solid(&common, quarter, &[0], tol);
+}
+
+// OCCT boptuc_simple/ZE1 used to subdivide the section past machine precision.
+#[test]
+fn equal_radius_cross_cut_leaves_two_independent_ends() {
+    let p = Point3::new(0., 0., 2.);
+    let z = Vector3::unit_z();
+    let wire: Wire = primitive::circle(Point3::new(0., 1., 0.), Point3::origin(), z, 2);
+    let disk: Face = builder::try_attach_plane(&[wire]).unwrap();
+    let stock: Solid = builder::tsweep(&disk, 4. * z);
+    let tool = builder::rotated(&stock, p, Vector3::unit_x(), Deg(90.).into());
+    let tool = builder::rotated(&tool, p, Vector3::unit_y(), Deg(180.).into());
+    let tol = 31.4159f64.sqrt() * 0.0001;
+    let cut = truck_shapeops::try_subtract(&tool, &stock, tol).unwrap();
+    let volume = 4. * PI - 16. / 3.;
+    assert_solid(&cut, volume, &[0, 0], tol);
+    for shell in cut.boundaries() {
+        assert_solid(&Solid::new(vec![shell.clone()]), volume / 2., &[0], tol);
+    }
+    let inclined = builder::rotated(&stock, p, Vector3::unit_x(), Deg(60.).into());
+    let cut = truck_shapeops::try_subtract(&stock, &inclined, tol).unwrap();
+    let common = 16. / (3. * Deg(60f64).sin());
+    assert_solid(&cut, 4. * PI - common, &[0, 0], tol);
+}

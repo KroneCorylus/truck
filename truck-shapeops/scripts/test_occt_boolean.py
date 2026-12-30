@@ -1,9 +1,30 @@
+import shutil
+import tempfile
 import unittest
+from pathlib import Path
 
-from occt_boolean import parse
+from occt_boolean import convert, draw_environment, parse
 
 
 class Conversion(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("DRAWEXE"), "needs OCCT DRAW")
+    def test_touching_trim_wires_do_not_make_handles(self):
+        with tempfile.TemporaryDirectory() as folder:
+            env = draw_environment("DRAWEXE", folder)
+            path = Path(folder) / "case"
+            for commands, area, genus in [
+                ("""pcylinder a 1 2
+                    dset r sqrt(2)/2
+                    box b -r -r 0 2*r 2*r 1
+                    bfuse result a b""", 18.8496, 0),
+                ("""box a 4 4 4
+                    pcylinder b 1 6
+                    ttranslate b 2 2 -1
+                    bcut result a b""", 114.8496, 1),
+            ]:
+                path.write_text(f"{commands}\ncheckprops result -s {area}\n")
+                self.assertEqual(convert(path, "DRAWEXE", env)["genera"], [genus])
+
     def test_reverse_cut_preserves_draw_and_swaps_truck_inputs(self):
         steps, commands, area = parse("""
             dset r sqrt(2)/2

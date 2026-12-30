@@ -6,6 +6,15 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Split parallel extrusions at tangent and corner contacts. Preserve separate
+  solids after through cuts and use the original cap and wall surfaces for
+  face history. Ordinary transverse cuts keep their existing topology.
+- Handle spheres centered on cylinder ends and equal-radius cylinders that
+  cut completely through each other. The OCCT Z7 and ZE1 regression tests
+  now check closed solids and exact volumes in place of projection errors.
+- Count connected boundary components when computing shell genus in the
+  OCCT converter. Trimming wires meeting at a vertex can share a boundary.
+
 - Breaking: `ShapeOpsCurve` and `ShapeOpsSurface` now require `'static` so the
   Boolean solver can recognize native modeling geometry. Custom curves and
   surfaces must own their data or share it through an owned handle. Solid

@@ -255,11 +255,10 @@ fn an_empty_surface_intersection_is_success_but_required_missing_boundaries_are_
     assert!(result.is_empty());
 }
 
-// OCCT bopcommon_simple/Z7 and ZE8 reach different stages of projection.
+// OCCT bopcommon_simple/ZE8 has a singular curve fit.
 // A bad cut must be reported before it reaches the tessellator.
 #[test]
 fn singular_cuts_report_the_projection_stage() {
-    use truck_base::diagnostics::Diagnostic;
     fn cylinder(r: f64, h: f64) -> Solid {
         let wire: Wire = primitive::circle(
             Point3::new(0., r, 0.),
@@ -270,35 +269,11 @@ fn singular_cuts_report_the_projection_stage() {
         let disk: Face = builder::try_attach_plane(&[wire]).unwrap();
         builder::tsweep(&disk, Vector3::unit_z() * h)
     }
-    let check = |out: std::result::Result<Solid, Diagnostic>, stage| {
-        let err = out.expect_err("unresolved cut");
-        assert_eq!(err.code, Code::ProjectionFailed);
-        assert_eq!(err.stage, stage);
-    };
-    let r = 3f64.sqrt() / 2.;
-    let stock = primitive::cuboid(BoundingBox::from_iter([
-        Point3::new(-0.5, -r, 0.),
-        Point3::new(-0.5 + 1.4, r, 1.),
-    ]));
-    let stock = builder::rotated(&stock, Point3::origin(), Vector3::unit_z(), Deg(60.).into());
-    check(
-        try_and(&cylinder(1., 2.), &stock, 10.3712f64.sqrt() * 0.0001),
-        "divide_faces",
-    );
     let p = Point3::new(0., 0., 2.);
     let tool = builder::rotated(&cylinder(0.5, 4.), p, Vector3::unit_x(), Deg(90.).into());
     let tool = builder::rotated(&tool, p, Vector3::unit_y(), Deg(90.).into());
     let tool = builder::translated(&tool, 0.5 * Vector3::unit_x());
-    check(
-        try_and(&cylinder(1., 4.), &tool, 6.72254f64.sqrt() * 0.0001),
-        "fit_curves",
-    );
-
-    // boptuc_simple/ZE1 used to subdivide a discontinuity past machine precision.
-    let tool = builder::rotated(&cylinder(1., 4.), p, Vector3::unit_x(), Deg(90.).into());
-    let tool = builder::rotated(&tool, p, Vector3::unit_y(), Deg(180.).into());
-    check(
-        try_subtract(&tool, &cylinder(1., 4.), 31.4159f64.sqrt() * 0.0001),
-        "fit_curves",
-    );
+    let err = try_and(&cylinder(1., 4.), &tool, 6.72254f64.sqrt() * 0.0001).unwrap_err();
+    assert_eq!(err.code, Code::ProjectionFailed);
+    assert_eq!(err.stage, "fit_curves");
 }

@@ -809,7 +809,6 @@ fn subtraction<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
         tool.downcast_ref::<truck_modeling::Solid>(),
     ) {
         if let Some(result) = through_hole::subtract(target, tool, tol)
-            .or_else(|| spherical_pocket::subtract(target, tool, tol))
             .or_else(|| analytic::subtract(target, tool, tol))
         {
             // The input downcasts establish C and S; custom geometry uses the generic solver.
