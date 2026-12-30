@@ -213,43 +213,65 @@ where
     }))
 }
 
-/// Samples the contact curves of a chamfer along `edge` using the requested section constraints.
-#[allow(clippy::type_complexity)]
-fn sample_contact_points<C, S>(
-    edge: &C,
-    surface0: &S,
-    surface1: &S,
-    (d0, d1): (f64, f64),
-    params: &[f64],
-    mode: DistanceMode,
-) -> Option<[Vec<(Point2, Point3)>; 2]>
-where
-    C: FilletedCurve<S> + ParameterDivision1D<Point = Point3>,
-    S: FilletedSurface<C> + SearchNearestParameter<D2, Point = Point3>,
-{
-    let mut samples = [
-        Vec::with_capacity(params.len()),
-        Vec::with_capacity(params.len()),
-    ];
-    let mut hints = [None; 2];
-    for &t in params {
-        let pair = contact_pair(
-            surface0,
-            surface1,
-            edge.subs(t),
-            edge.der(t).normalize(),
-            (d0, d1),
-            &mut hints,
-            mode,
-        )?;
-        for (samples, contact) in samples.iter_mut().zip(pair) {
-            samples.push(contact);
-        }
-    }
-    Some(samples)
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum ContactExtent<'a> {
+    Bounded,
+    Cap,
+    Supports(&'a [f64]),
 }
 
-fn interpolate<P>(params: &[f64], points: impl Iterator<Item = P>) -> BSplineCurve<P>
+impl ContactExtent<'_> {
+    pub(super) fn follows_supports(self) -> bool { matches!(self, Self::Supports(_)) }
+}
+
+/// Outside a trimmed spline, intersect both supports with a plane normal to
+/// the endpoint tangent. The tangent line only locates the plane.
+fn station<C, S>(
+    edge: &C,
+    [s0, s1]: [&S; 2],
+    t: f64,
+    extent: ContactExtent<'_>,
+) -> Option<(Point3, Vector3)>
+where
+    C: ParametricCurve3D + BoundedCurve,
+    S: ParametricSurface3D
+        + SearchParameter<D2, Point = Point3>
+        + SearchNearestParameter<D2, Point = Point3>,
+{
+    if !extent.follows_supports() {
+        return Some((edge.subs(t), edge.der(t).normalize()));
+    }
+    let (a, b) = edge.range_tuple();
+    let end = t.clamp(a, b);
+    let p = edge.subs(end);
+    let d = edge.der(end);
+    if !d.magnitude2().is_finite() || d.magnitude2() == 0. {
+        return None;
+    }
+    let direction = d.normalize();
+    let target = p + d * (t - end);
+    let section = IntersectionCurve::new(s0, s1, Line(target, target + direction));
+    let (point, uv0, uv1) = section.search_triple_with_hints(
+        0.,
+        Some(s0.search_parameter(p, None, 100)?),
+        Some(s1.search_parameter(p, None, 100)?),
+        100,
+    )?;
+    let tangent = s0.normal(uv0.x, uv0.y).cross(s1.normal(uv1.x, uv1.y));
+    let alignment = direction.dot(tangent);
+    if !alignment.is_finite()
+        || alignment.abs() < 1e-8
+        || !point.near(&s0.subs(uv0.x, uv0.y))
+        || !point.near(&s1.subs(uv1.x, uv1.y))
+        || (point - target).dot(direction).abs() > TOLERANCE
+        || point.distance(target) > p.distance(target) + TOLERANCE
+    {
+        return None;
+    }
+    Some((point, tangent.normalize() * alignment.signum()))
+}
+
+fn interpolate<P>(params: &[f64], points: impl Iterator<Item = P>) -> Option<BSplineCurve<P>>
 where P: ControlPoint<f64> + Copy {
     let (t0, t1) = (params[0], params[params.len() - 1]);
     let averaged_knots = params[1..params.len() - 1]
@@ -263,17 +285,16 @@ where P: ControlPoint<f64> + Copy {
             .collect::<Vec<_>>(),
     );
     let parameter_points: Vec<_> = params.iter().copied().zip(points).collect();
-    BSplineCurve::interpole(knot_vec, parameter_points)
+    BSplineCurve::try_interpole(knot_vec, parameter_points).ok()
 }
 
 #[allow(clippy::type_complexity)]
 fn fit_contact_curves<C, S>(
     edge: &C,
-    surface0: &S,
-    surface1: &S,
+    [surface0, surface1]: [&S; 2],
     distances: (f64, f64),
     tol: f64,
-    range: Option<(f64, f64)>,
+    extent: ContactExtent<'_>,
     mode: DistanceMode,
 ) -> Option<(
     Vec<f64>,
@@ -284,12 +305,66 @@ where
     C: FilletedCurve<S> + ParameterDivision1D<Point = Point3>,
     S: FilletedSurface<C> + SearchNearestParameter<D2, Point = Point3>,
 {
-    let (t0, t1) = range.unwrap_or_else(|| edge.range_tuple());
-    let count = edge
-        .parameter_division((t0, t1), tol)
-        .0
-        .len()
-        .max(MIN_SAMPLES);
+    let contact = |t, hints: &mut [Option<(f64, f64)>; 2]| {
+        let (p, tangent) = station(edge, [surface0, surface1], t, extent)?;
+        if extent.follows_supports() {
+            *hints = [None; 2];
+        }
+        let pair = contact_pair(surface0, surface1, p, tangent, distances, hints, mode)?;
+        if extent.follows_supports()
+            && mode == DistanceMode::TangentProjection
+            && (pair[0].1.distance(p) > distances.0 + TOLERANCE
+                || pair[1].1.distance(p) > distances.1 + TOLERANCE)
+        {
+            return None;
+        }
+        Some(pair)
+    };
+    let (a, b) = edge.range_tuple();
+    let limit = |end: f64, sign: f64| {
+        if extent == ContactExtent::Bounded {
+            return Some(end);
+        }
+        let speed = edge.der(end).magnitude();
+        let distance = match mode {
+            DistanceMode::NormalSectionAngle { radians, .. } if extent.follows_supports() => {
+                distances.0 * radians.tan().max(1.)
+            }
+            _ => distances.0.max(distances.1),
+        };
+        if !speed.is_finite() || speed <= 0. {
+            return None;
+        }
+        let delta = sign * 2. * distance / speed;
+        if !delta.is_finite() || !(end + delta).is_finite() {
+            return None;
+        }
+        if extent == ContactExtent::Cap {
+            return Some(end + delta);
+        }
+        let mut last = end;
+        for i in 1..=32 {
+            let t = end + delta * i as f64 / 32.;
+            if contact(t, &mut [None; 2]).is_none() {
+                break;
+            }
+            last = t;
+        }
+        Some(last)
+    };
+    let (t0, t1) = (limit(a, -1.)?, limit(b, 1.)?);
+    if t0 >= t1 {
+        return None;
+    }
+    // Sample both extensions before fitting, leaving room for local refinement.
+    let count = if extent.follows_supports() {
+        65
+    } else {
+        edge.parameter_division((t0, t1), tol)
+            .0
+            .len()
+            .max(MIN_SAMPLES)
+    };
     let budget = count.max(257);
     let fit_tolerance2 = tol.min(TOLERANCE * 0.1).powi(2);
     let uniform = |count: usize| {
@@ -298,20 +373,34 @@ where
             .collect::<Vec<_>>()
     };
     let mut params = uniform(count);
+    if let ContactExtent::Supports(knots) = extent {
+        *params.last_mut()? = t1;
+        // Anchor each change of span so a short span cannot escape validation.
+        if knots.len() > 2 {
+            params.extend_from_slice(knots);
+            params.sort_by(f64::total_cmp);
+            params.dedup();
+            if params.len() > budget {
+                return None;
+            }
+        }
+    }
     let mut local_refinements = 0;
     loop {
-        let samples = sample_contact_points(edge, surface0, surface1, distances, &params, mode)?;
-        let pcurves = std::array::from_fn(|i| {
-            PCurve::new(
-                interpolate(&params, samples[i].iter().map(|s| s.0)),
-                if i == 0 {
-                    surface0.clone()
-                } else {
-                    surface1.clone()
-                },
-            )
-        });
-        let curves = std::array::from_fn(|i| interpolate(&params, samples[i].iter().map(|s| s.1)));
+        let mut hints = [None; 2];
+        let samples = params
+            .iter()
+            .map(|&t| contact(t, &mut hints))
+            .collect::<Option<Vec<_>>>()?;
+        let fit = |i: usize, surface: &S| {
+            let uv = interpolate(&params, samples.iter().map(|s| s[i].0))?;
+            let rail = interpolate(&params, samples.iter().map(|s| s[i].1))?;
+            Some((PCurve::new(uv, surface.clone()), rail))
+        };
+        let (pc0, c0) = fit(0, surface0)?;
+        let (pc1, c1) = fit(1, surface1)?;
+        let pcurves = [pc0, pc1];
+        let curves = [c0, c1];
         // The ruled surface must contain its support pcurves at kernel consistency tolerance.
         let fits = |pair: &[f64]| {
             (0..=4).all(|i| {
@@ -333,7 +422,7 @@ where
             return Some((params, pcurves, curves));
         }
         let count = params.len().checked_mul(2)?.checked_sub(1)?;
-        if count <= budget {
+        if count <= budget && !extent.follows_supports() {
             params = uniform(count);
         } else {
             if local_refinements == 8 {
@@ -439,9 +528,8 @@ fn fit_trimmed_contacts<C: ParametricCurve3D + BoundedCurve>(
     let mut local = false;
     let mut refinements = 0;
     loop {
-        let fit: [BSplineCurve<Point3>; 2] = std::array::from_fn(|side| {
-            interpolate(&params, params.iter().map(|&t| point(side, t)))
-        });
+        let fit = |side| interpolate(&params, params.iter().map(|&t| point(side, t)));
+        let fit = [fit(0)?, fit(1)?];
         let good = |w: &[f64]| {
             (0..=4).all(|i| {
                 let t = w[0] + (w[1] - w[0]) * i as f64 / 4.;
@@ -521,11 +609,10 @@ where
 
     let (params, [pcurve0, pcurve1], [curve0, curve1]) = fit_contact_curves(
         &edge_curve,
-        &surface0,
-        &surface1,
+        [&surface0, &surface1],
         (d0, d1),
         tol,
-        None,
+        ContactExtent::Bounded,
         DistanceMode::TangentProjection,
     )?;
 
@@ -655,7 +742,7 @@ where
         (d0, d1),
         tol,
         along_wire::trim_contact_edge,
-        (false, |_, _| None, None),
+        (ContactExtent::Bounded, |_, _| None, None),
         DistanceMode::TangentProjection,
     )
 }
@@ -775,8 +862,8 @@ pub(super) fn try_chamfer_along_wire_with_trim<C, S>(
     (d0, d1): (f64, f64),
     tol: f64,
     trim: impl Fn(&mut C, &Edge<Point3, C>, bool) -> Option<along_wire::TrimmedContact<C>>,
-    (continue_contacts, intersect_exit, continuation): (
-        bool,
+    (extent, intersect_exit, continuation): (
+        ContactExtent<'_>,
         impl Fn(&C, &S) -> Option<Option<Point3>>,
         Option<&ContactContinuation<C, S>>,
     ),
@@ -789,6 +876,7 @@ where
     BSplineSurface<Point3>: ToSameGeometry<S>,
     IntersectionCurve<C, S, S>: ToSameGeometry<C>,
 {
+    let continue_contacts = extent == ContactExtent::Cap;
     let operation = "chamfer_along_wire";
     validate_tolerance(tol, operation)?;
     let failed = || Diagnostic::new(Code::BlendConstructionFailed, operation, "construct_blend");
@@ -860,24 +948,8 @@ where
             [s0, s1] = prepared.supports.clone();
         }
         let (a, b) = curve.range_tuple();
-        let range = if continue_contacts {
-            let speeds = [curve.der(a).magnitude(), curve.der(b).magnitude()];
-            if speeds.iter().any(|s| !s.is_finite() || *s <= 0.) {
-                return Err(failed().stage("continue_contacts").selection(index));
-            }
-            let range = (
-                a - 2. * d0.max(d1) / speeds[0],
-                b + 2. * d0.max(d1) / speeds[1],
-            );
-            if !range.0.is_finite() || !range.1.is_finite() || range.0 >= range.1 {
-                return Err(failed().stage("continue_contacts").selection(index));
-            }
-            Some(range)
-        } else {
-            None
-        };
         let (params, pcurves, [c0, c1]) =
-            fit_contact_curves(&curve, &s0, &s1, (d0, d1), tol, range, mode)
+            fit_contact_curves(&curve, [&s0, &s1], (d0, d1), tol, extent, mode)
                 .ok_or_else(|| failed().stage("find_contact").selection(index))?;
         if continuation.is_some_and(|prepared| !prepared.chart.accepts([&c0, &c1])) {
             return Err(failed().stage("validate_continuation").selection(index));
@@ -888,8 +960,7 @@ where
         for pair in params.windows(2) {
             for i in 0..=4 {
                 let t = pair[0] + (pair[1] - pair[0]) * i as f64 / 4.0;
-                let p = curve.subs(t);
-                let tangent = curve.der(t).normalize();
+                let (p, tangent) = station(&curve, [&s0, &s1], t, extent).ok_or_else(failed)?;
                 let expected = contact_pair(&s0, &s1, p, tangent, (d0, d1), &mut [None; 2], mode)
                     .ok_or_else(failed)?;
                 for (side, spline) in [(0, &c0), (1, &c1)] {
@@ -1265,11 +1336,10 @@ mod contact_interpolation_tests {
             for distances in [(0.01, 0.01), (0.01, 0.006), (0.006, 0.01)] {
                 let (params, contacts, fits) = fit_contact_curves(
                     &curve,
-                    &surface0,
-                    &surface1,
+                    [&surface0, &surface1],
                     distances,
                     0.001,
-                    None,
+                    ContactExtent::Bounded,
                     DistanceMode::TangentProjection,
                 )
                 .expect("localized contact error fits within the existing sample budget");
@@ -1319,7 +1389,7 @@ mod contact_interpolation_tests {
                     .map(|i| a + (b - a) * i as f64 / (count - 1) as f64)
                     .collect();
                 let point = |t: f64| Point3::new(1. + 2. * t, -3. + 0.5 * t, 5. - 4. * t);
-                let curve = interpolate(&params, params.iter().map(|&t| point(t)));
+                let curve = interpolate(&params, params.iter().map(|&t| point(t))).unwrap();
                 assert_eq!(curve.range_tuple(), (a, b));
                 for i in 0..=1024 {
                     let t = a + (b - a) * i as f64 / 1024.;

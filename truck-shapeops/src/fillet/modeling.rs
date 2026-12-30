@@ -11,6 +11,8 @@ use truck_modeling::{
     not(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu"))
 ))]
 compile_error!("i2-reviewed-glibc requires the audited x86_64 GNU/Linux deployment");
+#[path = "chamfer_exit.rs"]
+mod chamfer_exit;
 #[cfg(feature = "i2-reviewed-glibc")]
 #[path = "i2_runtime.rs"]
 mod i2_runtime;
@@ -1240,6 +1242,9 @@ fn chamfer_disjoint_wires(
 /// A single quadratic extrusion rim with a perpendicular planar cap may continue past a
 /// prior planar bevel. This requires a convex source, polynomial boundaries, monotone planar
 /// terminations, and certified clearance and injectivity; distance-angle continuation is excluded.
+/// A trimmed spline rim between an extruded spline wall and a spline cap can also follow
+/// their intersection past a prior bevel. The guide and wall profile must be smooth across
+/// knots. Curved terminal edges need a single transverse crossing or a proven miss.
 pub fn chamfer_solid_along_wire(
     solid: &Solid,
     wire: &Wire,
@@ -1386,14 +1391,20 @@ fn chamfer_solid_wire(
             super::along_wire::trim_contact_edge::<_, Surface>(curve, edge, start)
         }
     };
-    let build = |continued| {
+    use super::chamfer::ContactExtent;
+    let build = |extent: ContactExtent<'_>| {
+        let exit = if extent.follows_supports() {
+            chamfer_exit::crossing
+        } else {
+            consumed_chamfer_exit
+        };
         super::chamfer::try_chamfer_along_wire_with_trim(
             &solid.boundaries()[index],
             wire,
             (d0, d1),
             tol,
             trim,
-            (continued, consumed_chamfer_exit, None),
+            (extent, exit, None),
             mode,
         )
     };
@@ -1403,7 +1414,7 @@ fn chamfer_solid_wire(
         .flatten();
     let shell = exact
         .ok_or_else(|| Diagnostic::new(Code::BlendConstructionFailed, operation, "exact_rim"))
-        .or_else(|_| build(false))
+        .or_else(|_| build(ContactExtent::Bounded))
         .or_else(|error| {
             if solid.boundaries().len() != 1
                 || error.stage != "trim_faces"
@@ -1425,7 +1436,11 @@ fn chamfer_solid_wire(
                 (d0, d1),
                 tol,
                 trim,
-                (false, consumed_chamfer_exit, Some(&continuation)),
+                (
+                    ContactExtent::Bounded,
+                    consumed_chamfer_exit,
+                    Some(&continuation),
+                ),
                 mode,
             )
         })
@@ -1434,10 +1449,17 @@ fn chamfer_solid_wire(
                 && error.stage == "trim_faces"
                 && can_continue_chamfer_contacts(&solid.boundaries()[index], wire)
             {
-                build(true)
+                build(ContactExtent::Cap)
             } else {
                 Err(error)
             }
+        })
+        .or_else(|error| {
+            if error.stage != "trim_faces" || solid.boundaries().len() != 1 {
+                return Err(error);
+            }
+            let knots = spline_rim_knots(&solid.boundaries()[index], wire).ok_or(error)?;
+            build(ContactExtent::Supports(&knots))
         })
         .map_err(|e| e.operation(operation).shell(index))?;
     let shell = shell
@@ -1463,6 +1485,50 @@ fn chamfer_solid_wire(
         })
         .collect();
     finish(solid, index, shell, tol).map_err(|e| e.operation(operation))
+}
+
+// A normal section has to be continuous through every interior knot.
+fn spline_rim_knots(shell: &Shell, wire: &Wire) -> Option<Vec<f64>> {
+    use truck_modeling::*;
+    let smooth_knots = |c: &BSplineCurve<Point3>| {
+        let (knots, mult) = c.knot_vec().to_single_multi();
+        (c.is_clamped()
+            && mult.len() >= 2
+            && mult[1..mult.len() - 1].iter().all(|&m| m < c.degree()))
+        .then_some(knots)
+    };
+    if wire.len() != 1 || wire.is_cyclic() {
+        return None;
+    }
+    let edge = &wire[0];
+    let Curve::BSplineCurve(guide) = edge.oriented_curve() else {
+        return None;
+    };
+    if guide.degree() < 2 {
+        return None;
+    }
+    let mut wall = false;
+    let mut cap = false;
+    for face in shell
+        .iter()
+        .filter(|f| f.edge_iter().any(|e| e.id() == edge.id()))
+    {
+        match face.surface() {
+            Surface::Extruded(surface) => {
+                let Curve::BSplineCurve(profile) = surface.entity_curve() else {
+                    return None;
+                };
+                smooth_knots(profile)?;
+                wall = true;
+            }
+            Surface::BSplineSurface(_) => cap = true,
+            _ => return None,
+        }
+    }
+    if !wall || !cap {
+        return None;
+    }
+    smooth_knots(&guide)
 }
 
 // Straight single-span exits are certified against planar or cubic ruled blends.

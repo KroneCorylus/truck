@@ -510,28 +510,36 @@ fn affine_boundary(
 }
 
 fn fit_procedural_curve(curve: &Curve, tol: f64) -> Option<BSplineCurve<Point3>> {
-    if let Curve::IntersectionCurve(intersection) = curve {
-        if let Curve::BSplineCurve(leader) = intersection.leader().as_ref() {
-            let (knots, _) = leader.knot_vec().to_single_multi();
-            let (a, b) = curve.range_tuple();
-            let mut remaining = curve.clone();
-            let mut fitted: Option<BSplineCurve<Point3>> = None;
-            // Cut the guide as well, so each span uses its own endpoint derivatives.
-            for knot in knots.into_iter().filter(|&t| a < t && t < b).chain([b]) {
-                let next = (knot < b).then(|| remaining.cut(knot));
-                let piece = fit_procedural_span(&remaining, tol * 0.5)?;
-                fitted = Some(match fitted {
-                    None => piece,
-                    Some(previous) => join_procedural_spans(&previous, piece, curve, tol)?,
-                });
-                if let Some(next) = next {
-                    remaining = next;
-                }
+    let knots = match curve {
+        Curve::IntersectionCurve(intersection) => match intersection.leader().as_ref() {
+            Curve::BSplineCurve(leader) => leader.knot_vec(),
+            _ => return fit_procedural_span(curve, tol),
+        },
+        Curve::PCurve(pc) => {
+            if let Some(fit) = fit_procedural_span(curve, tol) {
+                return Some(fit);
             }
-            return fitted.filter(|spline| supports_agree(spline, curve, tol));
+            pc.curve().knot_vec()
+        }
+        _ => return fit_procedural_span(curve, tol),
+    };
+    let (knots, _) = knots.to_single_multi();
+    let (a, b) = curve.range_tuple();
+    let mut remaining = curve.clone();
+    let mut fitted: Option<BSplineCurve<Point3>> = None;
+    // Cut the guide as well, so each span uses its own endpoint derivatives.
+    for knot in knots.into_iter().filter(|&t| a < t && t < b).chain([b]) {
+        let next = (knot < b).then(|| remaining.cut(knot));
+        let piece = fit_procedural_span(&remaining, tol * 0.5)?;
+        fitted = Some(match fitted {
+            None => piece,
+            Some(previous) => join_procedural_spans(&previous, piece, curve, tol)?,
+        });
+        if let Some(next) = next {
+            remaining = next;
         }
     }
-    fit_procedural_span(curve, tol)
+    fitted.filter(|spline| supports_agree(spline, curve, tol))
 }
 
 fn join_procedural_spans(
@@ -1814,6 +1822,26 @@ mod tests {
                     fitted.subs(u, v).distance(surface.subs(u, v)) <= tol,
                     "{u} {v}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn extrusion_trim_with_multiple_knot_intervals_survives_export() {
+        let curve: Curve = serde_json::from_str(include_str!(
+            "../../tests/fixtures/import-repair/equal-dist-c1-006-trim.json"
+        ))
+        .unwrap();
+        let tol = 1e-7;
+        let prepared = prepare_curve(&curve, tol).expect("C1 equal-distance operation 006");
+        let Curve::PCurve(pc) = &curve else {
+            unreachable!()
+        };
+        let (knots, _) = pc.curve().knot_vec().to_single_multi();
+        for span in knots.windows(2) {
+            for i in 0..=256 {
+                let t = span[0] + (span[1] - span[0]) * i as f64 / 256.;
+                assert!(prepared.subs(t).distance(curve.subs(t)) <= tol);
             }
         }
     }

@@ -71,25 +71,18 @@ Shares `fillet/modeling.rs` with B.
    but its largest sampled distance to OCCT is 0.07567, above 0.001.
    Compare the two corner patches and preserve the requested radii.
 
-### D. Chamfer sequences (21 cases)
+### D. Sequential blends
 
-Owns `truck-shapeops/src/fillet/along_wire.rs`.
+Owns `truck-shapeops/src/fillet/{along_wire,chamfer,chamfer_exit,modeling}.rs`.
 
-Fix `trim_faces` in `chamfer/{dist_angle,dist_dist,equal_dist}_sequence/C1` captures
-002–008. Check the replay's `input_repairs` for the 13 inputs that need STEP
-reconstruction before trimming (all seven angle cases, two-distance 004–006 and
-equal 004, 005, 008). Verify the contact against the reconstructed trims.
-For the other eight, the moved contact must continue beyond the fitted spine interval
-to intersect the neighbouring curved trim. Start at `trim_run_end` and
-`intersect_trimmed_curves`.
+Handle intersecting selections in all four fillet and chamfer orders (W01)
+when the shared face disappears. On a 10-unit cube with parallel edges on
+one face, successive setbacks of 4 and 6 return `OutsideNeighbour` for all
+four orders. Check surviving contacts and face history at the transition.
+See `nearby_sequential_blends_preserve_the_narrow_face_between_them` for a
+positive-width control. C1 comparison discrepancies are in stream F.
 
-The rejected continuation experiment in `target/stream-d-20261120/` still needs
-independent material checks for equal 002 and two-distance 008. The other cases
-need a crossing certificate for consumed curved terminals, better contact fitting
-or STEP preparation (equal 006). See `findings.txt` and
-`rejected-continuation-experiment.txt` in that directory.
-
-Preserve `tests/d_c2_consumed_contour.rs` and the
+Preserve `tests/d_c1_continuation.rs`, `tests/d_c2_consumed_contour.rs` and the
 [C2 material oracle](audits/fillet-chamfer/oracles/d-c2-contour-material-oracle.py).
 
 ### E. STEP import and export
@@ -102,13 +95,25 @@ Owns `truck-stepio` and import code in `truck-modeling`.
    which defaults off. See `target/trimmed-conic-reader-20261106` and
    `target/ellipse-consumer-runtime-20261106`.
 
-### F. Discrepancies (28 cases, analysis first)
+### F. Discrepancies (36 cases, analysis first)
 
 Produce independent witnesses for the remaining cases and route each fix to the owning
 stream. Use the [historical classification](audits/fillet-chamfer/notes/discrepancies.txt)
 only for cases listed below.
 
-- The eight chamfer cases are `chamfer/dist_angle/A2`,
+- Resolve seven multi-span C1 differences. Check `chamfer/dist_angle_sequence/C1/003`
+  and `chamfer/{dist_dist,equal_dist}_sequence/C1` captures 003, 005 and 007.
+  Compare each native fitted bevel with the normal sections on the original
+  supports. Use `multi_span_rim_preserves_the_projected_setback_across_knots`
+  as a witness for equal 003. At 88% of the edge, compare the two disputed
+  STEP classifications with the winding number of the tessellated boundary.
+  Keep the distance and angle contracts intact.
+- Check the STEP face classifier on `chamfer/equal_dist_sequence/C1/006`.
+  The only sample above 0.001 is on face 12 at (0.0810307333, 1).
+  The upper edge starts at u = 0.0974315379. Moving v up or down by 1e-8
+  changes the classification from inside to outside. Keep the failed comparison
+  until the sample can be checked against the actual trim.
+- The other eight chamfer cases are `chamfer/dist_angle/A2`,
   `chamfer/{dist_angle,dist_dist,equal_dist}_sequence/C1/001` and
   `chamfer/dist_angle_sequence/{A6,A8}` captures 005 and 006.
 - The 20 blend cases are `blend/simple/{C2,C6,C8,D1,D9,E4,E6,E8,F3,F5,G1,G5,H4,H7,J6,J8,K2,K3,K4}`
@@ -164,7 +169,7 @@ Each row gives a remaining case from the capability inventory.
 | N02 | Rapidly changing curvature | partial | Curvature spike between samples, long/short edge ratios, tight tolerance |
 | N03 | Pcurve domains and seams | partial | Ellipsoidal polar projection branches |
 | N04 | Almost tangent, nearly coplanar edges | partial | Dihedral angle swept across each threshold at several scales |
-| W01 | Sequential fillet/chamfer composition | partial | All four fillet/chamfer orders with nearby and intersecting selections (stream D) |
+| W01 | Sequential fillet/chamfer composition | partial | All four fillet/chamfer orders at loss of the shared face (stream D) |
 | W04 | Stable references after topology edits | partial | Exercise a real upstream edit that removes a referenced face and check the downstream blend diagnostic |
 | W08 | Face-driven rolling ball, stopping faces | unverified | Face-pair fixture with an explicit stopping face |
 

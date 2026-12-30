@@ -242,3 +242,44 @@ fn chamfer_then_fillet_keeps_the_opposite_three_edge_spherical_corner() {
         assert_eq!(before, serde_json::to_string(&bevelled.compress()).unwrap());
     }
 }
+
+#[test]
+fn nearby_sequential_blends_preserve_the_narrow_face_between_them() {
+    let apply = |input: &Solid, y, setback, round| {
+        let selected = [edge(input, Point3::new(0., y, SIZE * 0.5))];
+        if round {
+            try_fillet_solid_edges(input, &selected, setback, TOL)
+        } else {
+            try_chamfer_solid_edges(input, &selected, setback, TOL)
+        }
+    };
+    let area = |round, d: f64| d * d * if round { 1. - PI / 4. } else { 0.5 };
+    let (a, b) = (4.99, 4.98);
+    for first_round in [true, false] {
+        let first = apply(&cube(), 0., a, first_round).unwrap();
+        let before = serde_json::to_string(&first.solid.compress()).unwrap();
+        for second_round in [true, false] {
+            let second = apply(&first.solid, SIZE, b, second_round).unwrap();
+            let volume = SIZE.powi(3) - SIZE * (area(first_round, a) + area(second_round, b));
+            common::assert_solid(&second.solid, volume, &[0], TOL);
+            common::blend::assert_step(&second.solid, volume, TOL);
+            assert!(second.solid.is_geometric_consistent());
+            let land = second
+                .solid
+                .face_iter()
+                .find(|f| f.vertex_iter().all(|v| v.point().x.abs() < TOLERANCE))
+                .unwrap();
+            let mut ys: Vec<_> = land.vertex_iter().map(|v| v.point().y).collect();
+            ys.sort_by(f64::total_cmp);
+            assert_eq!(ys.len(), 4);
+            for (actual, expected) in ys.iter().zip([a, a, SIZE - b, SIZE - b]) {
+                assert!((actual - expected).abs() < TOLERANCE);
+            }
+            assert!(apply(&first.solid, SIZE, 2. * SIZE, second_round).is_err());
+            assert_eq!(
+                before,
+                serde_json::to_string(&first.solid.compress()).unwrap()
+            );
+        }
+    }
+}

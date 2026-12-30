@@ -6,6 +6,13 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Continue a trimmed spline rim on the original extruded wall and spline cap
+  when a chamfer must cross a previous bevel. Fit contacts across smooth
+  spline spans for equal distances, unequal distances and a distance with an
+  angle. Reject ambiguous crossings without changing the input.
+- Fit STEP trim curves one knot interval at a time when a single fit misses the
+  requested tolerance. This preserves an existing extrusion trim during export
+  of the C1 equal-distance chamfer sequence.
 - Extend `try_fillet_solid_edges_with_radii` to shared corners on single-shell
   solids. Three-edge junctions roll two rounds around the third. Two perpendicular
   edges of the same sense meet at a crease. Four selected ridges of a convex

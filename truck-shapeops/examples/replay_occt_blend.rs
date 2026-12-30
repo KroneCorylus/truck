@@ -5625,7 +5625,7 @@ mod replay_error_tests {
     use super::*;
 
     #[test]
-    fn captured_repairs_are_visible_even_when_the_chamfer_fails() {
+    fn repaired_input_can_be_chamfered_across_the_previous_bevel() {
         let directory =
             std::env::temp_dir().join(format!("truck-replay-repair-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
@@ -5648,7 +5648,11 @@ mod replay_error_tests {
         let report = replay(prefix, &Cell::new("start")).unwrap();
         std::fs::remove_dir_all(directory).unwrap();
         assert_eq!(report["input_unchanged"], true, "{report}");
-        assert!(report["selected_edges"].as_u64().unwrap() > 0);
+        assert_eq!(report["selected_edges"], 1);
+        assert_eq!(report["status"], "operation-succeeded", "{report}");
+        for key in ["geometry_consistent", "mesh_closed", "step_prepared"] {
+            assert_eq!(report[key], true, "{key}: {report}");
+        }
         let repairs = report["input_repairs"].as_array().unwrap();
         for entity in ["VERTEX_POINT", "EDGE_CURVE", "FACE_SURFACE"] {
             let budget = if entity == "VERTEX_POINT" {
@@ -5707,5 +5711,150 @@ mod replay_error_tests {
         assert_eq!(report["attempt_errors"][1]["code"], report["code"]);
         assert_eq!(report["attempt_errors"][1]["error"], report["error"]);
         std::fs::remove_dir_all(directory).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod continued_chamfer_tests {
+    use super::*;
+
+    fn check(name: &str, volume: f64, probes: [(Point3, Vector3); 2]) {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/chamfer-sequence"
+        );
+        let input = import(&format!("{dir}/{name}.step")).unwrap();
+        let task: Value =
+            serde_json::from_str(&std::fs::read_to_string(format!("{dir}/{name}.json")).unwrap())
+                .unwrap();
+        let selection = task["selection"].as_array().unwrap();
+        let chosen = chamfer_selection(&input, selection, true).unwrap();
+        let [(edge, ChamferParameters::Distances(distances))] = chosen.as_slice() else {
+            panic!("expected one edge")
+        };
+        let first = input
+            .face_iter()
+            .find_map(|face| face.edge_iter().find(|e| e.id() == edge.id()))
+            .unwrap();
+        let before = serde_json::to_string(&input.compress()).unwrap();
+        for edge in [first.clone(), first.inverse()] {
+            let mut d = *distances;
+            if edge.front() != first.front() {
+                d.swap(0, 1);
+            }
+            let wire: Wire = vec![edge].into();
+            let result = if selection[0]["mode"] == "two-distances" {
+                try_chamfer_solid_along_wire_chord(&input, &wire, d[0], d[1], TOL)
+            } else {
+                try_chamfer_solid_along_wire(&input, &wire, d[0], d[1], TOL)
+            };
+            let output = result.unwrap().solid;
+            assert_eq!(before, serde_json::to_string(&input.compress()).unwrap());
+            assert!(output.is_geometric_consistent());
+            replay_common::assert_solid(&output, volume, &[0], 0.00002);
+            // Points and outward normals on the native bevel near opposite ends.
+            // Straddle the cut more tightly than the 0.001 replay distance.
+            let mesh = output.triangulation(0.00002).to_polygon();
+            for (point, normal) in probes {
+                assert!(mesh.inside(point - normal * 0.0004));
+                assert!(!mesh.inside(point + normal * 0.0004));
+            }
+            assert!(prepare_for_step(&output.compress(), CHAMFER_STEP_TOL).is_some());
+        }
+    }
+
+    #[test]
+    fn multi_span_rim_preserves_the_projected_setback_across_knots() {
+        let prefix = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/adaptive-chamfer-contacts/003.input"
+        );
+        let input = import(&format!("{prefix}.step")).unwrap();
+        let task: Value =
+            serde_json::from_str(&std::fs::read_to_string(format!("{prefix}.json")).unwrap())
+                .unwrap();
+        let chosen =
+            chamfer_selection(&input, task["selection"].as_array().unwrap(), true).unwrap();
+        let [(edge, ChamferParameters::Distances([d0, d1]))] = chosen.as_slice() else {
+            panic!("expected one edge")
+        };
+        assert_eq!((*d0, *d1), (0.01, 0.01));
+        let wire: Wire = vec![edge.clone()].into();
+        let before = serde_json::to_string(&input.compress()).unwrap();
+        let result = try_chamfer_solid_along_wire(&input, &wire, *d0, *d1, TOL).unwrap();
+        assert_eq!(before, serde_json::to_string(&input.compress()).unwrap());
+        let output = result.solid;
+        replay_common::assert_topology(&output, &[0]);
+        replay_common::assert_mesh_closed(&output, 0.00002);
+        let [face] = result.generated_faces.as_slice() else {
+            panic!("expected a single bevel")
+        };
+        let surface = face.oriented_surface();
+        let mesh = output.triangulation(0.00002).to_polygon();
+        // Project 0.01 tangent offsets onto the two original BREP supports at
+        // 28%, 58% and 86% of the edge parameter range. These are the midpoints
+        // of the resulting rulings, independent of the native fitted bevel.
+        for p in [
+            Point3::new(0.0112955281924, -0.0543966178533, 0.155256439051),
+            Point3::new(0.0459086513171, -0.0450894014854, 0.155503367904),
+            Point3::new(0.0730308245695, -0.0224880750686, 0.155270015363),
+        ] {
+            let (u, v) = surface.search_parameter(p, None, 100).unwrap();
+            assert!(p.distance(surface.subs(u, v)) < 1e-6);
+            assert!(mesh.inside(p - Vector3::unit_z() * 0.0001));
+            assert!(!mesh.inside(p + Vector3::unit_z() * 0.0001));
+        }
+        // OCCT's STEP classifier places both interior probes outside at 88%.
+        // Check the actual mesh on both sides of that same section.
+        for (center, inside) in [
+            (
+                Point3::new(0.0748275572845, -0.0194365028273, 0.155195114371),
+                Point3::new(0.0748844486835, -0.0194674531001, 0.155118920872),
+            ),
+            (
+                Point3::new(0.0782950236073, -0.0213228930538, 0.15855120344),
+                Point3::new(0.0783797061147, -0.0213689624168, 0.158524623622),
+            ),
+        ] {
+            assert!(mesh.inside(inside));
+            assert!(!mesh.inside(center + (center - inside)));
+        }
+        assert!(prepare_for_step(&output.compress(), CHAMFER_STEP_TOL).is_some());
+    }
+
+    #[test]
+    fn inset_top_edge_meets_both_curved_terminals() {
+        check(
+            "equal_dist-002",
+            0.0029485470528981847,
+            [
+                (
+                    Point3::new(-0.099535509, -0.126617628, 0.132640580),
+                    Vector3::new(-0.670613312, 0.196663435, 0.715263084),
+                ),
+                (
+                    Point3::new(-0.035345539, -0.049040111, 0.156504938),
+                    Vector3::new(-0.578018008, 0.385929694, 0.718994752),
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn unequal_setbacks_on_a_previously_trimmed_rim() {
+        check(
+            "dist_dist-008",
+            0.0029150276447921313,
+            [
+                (
+                    Point3::new(0.161966870, -0.005999940, 0.035221978),
+                    Vector3::new(-0.366180102, 0.557169982, -0.745301110),
+                ),
+                (
+                    Point3::new(0.094631752, -0.005999965, 0.060415869),
+                    Vector3::new(-0.210099316, 0.556484817, -0.803855040),
+                ),
+            ],
+        );
     }
 }

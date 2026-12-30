@@ -43,3 +43,6 @@ WIP/
 !truck-shapeops/tests/fixtures/chamfer-cone-setbacks/*.step
 !truck-shapeops/tests/fixtures/dist-angle-c1-004.input.json
 !truck-stepio/tests/fixtures/import-repair/*.step
+!truck-shapeops/tests/fixtures/chamfer-sequence/*.json
+!truck-shapeops/tests/fixtures/chamfer-sequence/*.step
+!truck-stepio/tests/fixtures/import-repair/equal-dist-c1-006-trim.json
