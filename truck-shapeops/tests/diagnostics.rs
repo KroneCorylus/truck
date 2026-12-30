@@ -254,26 +254,3 @@ fn an_empty_surface_intersection_is_success_but_required_missing_boundaries_are_
     .unwrap();
     assert!(result.is_empty());
 }
-
-// OCCT bopcommon_simple/ZE8 has a singular curve fit.
-// A bad cut must be reported before it reaches the tessellator.
-#[test]
-fn singular_cuts_report_the_projection_stage() {
-    fn cylinder(r: f64, h: f64) -> Solid {
-        let wire: Wire = primitive::circle(
-            Point3::new(0., r, 0.),
-            Point3::origin(),
-            Vector3::unit_z(),
-            2,
-        );
-        let disk: Face = builder::try_attach_plane(&[wire]).unwrap();
-        builder::tsweep(&disk, Vector3::unit_z() * h)
-    }
-    let p = Point3::new(0., 0., 2.);
-    let tool = builder::rotated(&cylinder(0.5, 4.), p, Vector3::unit_x(), Deg(90.).into());
-    let tool = builder::rotated(&tool, p, Vector3::unit_y(), Deg(90.).into());
-    let tool = builder::translated(&tool, 0.5 * Vector3::unit_x());
-    let err = try_and(&cylinder(1., 4.), &tool, 6.72254f64.sqrt() * 0.0001).unwrap_err();
-    assert_eq!(err.code, Code::ProjectionFailed);
-    assert_eq!(err.stage, "fit_curves");
-}

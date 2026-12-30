@@ -17,22 +17,61 @@ use truck_shapeops::{try_and, try_or, try_subtract};
 fn point(p: &[f64]) -> Point3 { Point3::new(p[0], p[1], p[2]) }
 fn vector(p: &[f64]) -> Vector3 { point(p).to_vec() }
 
-fn prism(p: &[f64]) -> Solid {
-    let direction = vector(p);
-    let v: Vec<_> = p[3..]
-        .as_chunks::<3>()
-        .0
-        .iter()
+fn outline(p: &[f64], curved: bool) -> Wire {
+    let width = if curved { 6 } else { 3 };
+    let v: Vec<_> = p
+        .chunks_exact(width)
         .map(|p| builder::vertex(point(p)))
         .collect();
-    let wire: Wire = (0..v.len())
-        .map(|i| builder::line(&v[i], &v[(i + 1) % v.len()]))
-        .collect();
+    (0..v.len())
+        .map(|i| {
+            let (a, b) = (&v[i], &v[(i + 1) % v.len()]);
+            if curved {
+                let mid = point(&p[3 + width * i..]);
+                if !mid.near(&a.point().midpoint(b.point())) {
+                    return builder::circle_arc(a, b, mid);
+                }
+            }
+            builder::line(a, b)
+        })
+        .collect()
+}
+
+fn prism(p: &[f64], curved: bool) -> Solid {
+    let direction = vector(p);
+    let wire = outline(&p[3..], curved);
     let mut face: Face = builder::try_attach_plane(&[wire]).unwrap();
     if face.oriented_surface().normal(0., 0.).dot(direction) < 0. {
         face.invert();
     }
     builder::tsweep(&face, direction)
+}
+
+fn revol(p: &[f64], curved: bool) -> Solid {
+    let (origin, d) = (point(p), vector(&p[3..]).normalize());
+    let mut profile = outline(&p[7..], curved);
+    let axial = |v: &Vertex| (v.point() - origin).cross(d).magnitude() < TOLERANCE;
+    if let Some(i) = profile
+        .iter()
+        .position(|e| axial(e.front()) && axial(e.back()))
+    {
+        assert_eq!(p[6].abs(), 360.);
+        profile.rotate_left(i);
+        profile.pop_front();
+        if (profile.front_vertex().unwrap().point() - profile.back_vertex().unwrap().point()).dot(d)
+            < 0.
+        {
+            profile.invert();
+        }
+        return Solid::new(vec![builder::cone(&profile, d, Rad(TAU), 4)]);
+    }
+    let tangent = d.cross(profile.front_vertex().unwrap().point() - origin) * p[6].signum();
+    let mut face: Face = builder::try_attach_plane(&[profile]).unwrap();
+    if face.oriented_surface().normal(0., 0.).dot(tangent) < 0. {
+        face.invert();
+    }
+    // Three patches keep full-turn spans below pi without a seam at each quadrant.
+    builder::rsweep(&face, origin, d, Deg(p[6]), 3)
 }
 
 fn torus(major: f64, minor: f64) -> Solid {
@@ -103,7 +142,28 @@ fn replay(case: Value) -> std::result::Result<(), Diagnostic> {
                 let d = vector(&p[3..]);
                 cylinder(point(&p), d.normalize(), p[6], d.magnitude())
             }
-            "prism" => prism(&p),
+            "prism" | "arcprism" => prism(&p, op == "arcprism"),
+            "clip" => {
+                let mut plane = Plane::new(point(&p), point(&p[3..]), point(&p[6..]));
+                let positive = (point(&p[9..]) - plane.origin()).dot(plane.normal()) > 0.;
+                if positive != (p[12] != 0.) {
+                    plane.invert();
+                }
+                let [shell] = a().boundaries().as_slice() else {
+                    panic!("expected one shell")
+                };
+                Solid::new(truck_shapeops::try_split_shell_by_plane(shell, plane, tol)?.negative)
+            }
+            "placed_cylinder" => {
+                let (o, d, x) = (
+                    point(&p),
+                    vector(&p[3..]).normalize(),
+                    vector(&p[6..]).normalize(),
+                );
+                let rim: Wire = primitive::circle(o + p[9] * x, o, d, 2);
+                let face: Face = builder::try_attach_plane(&[rim]).unwrap();
+                builder::tsweep(&face, p[10] * d)
+            }
             "trotate" => builder::rotated(
                 a(),
                 point(&p),
@@ -113,8 +173,30 @@ fn replay(case: Value) -> std::result::Result<(), Diagnostic> {
             "ttranslate" => builder::translated(a(), vector(&p)),
             "nurbsconvert" => nurbs_box(a()),
             "copy" => a().mapped(|p| *p, Clone::clone, Clone::clone),
+            "revol" | "arcrevol" => revol(&p, op == "arcrevol"),
+            "fillet" => {
+                let (v, w) = (point(&p[1..]), point(&p[4..]));
+                let edge = a()
+                    .edge_iter()
+                    .find(|e| {
+                        let (l, r) = (e.front().point(), e.back().point());
+                        (l.near(&v) && r.near(&w)) || (l.near(&w) && r.near(&v))
+                    })
+                    .unwrap();
+                truck_shapeops::fillet::try_fillet_solid_edges(a(), &[edge.id()], p[0], tol)?.solid
+            }
+            "cavity" => {
+                let parts = truck_shapeops::try_solid_components(a(), tol)?;
+                assert_eq!(parts.len(), 1);
+                let [_, shell] = parts[0].boundaries().as_slice() else {
+                    panic!("expected one cavity")
+                };
+                let mut result = Solid::new(vec![shell.clone()]);
+                result.not();
+                result
+            }
             "single" => {
-                assert_eq!(a().boundaries().len(), 1);
+                assert_eq!(truck_shapeops::try_solid_components(a(), tol)?.len(), 1);
                 a().clone()
             }
             "bfuse" => try_or(a(), b(), tol)?,
@@ -167,19 +249,35 @@ fn main() {
 mod tests {
     use super::*;
     #[test]
-    fn ring() { common::assert_solid(&torus(4., 1.), 2. * TAU * TAU, &[1], 0.005); }
-    // boptuc_simple/ZG4 coalesces both vertices of a short edge.
+    fn revolved_slot_on_a_box_face() {
+        // bcut_simple/G6 rotates a rounded slot about an axis above the stock.
+        replay(serde_json::json!({
+            "steps": [
+                ["box", "b", [], [100, 100, 40]],
+                ["arcrevol", "r", [], [0, 0, 50, 0, 1, 0, 360,
+                    50, 20, 40, 50, 45, 40, 50, 70, 40, 40, 80, 40,
+                    30, 70, 40, 30, 45, 40, 30, 20, 40, 40, 10, 40]],
+                ["bcut", "result", ["b", "r"], []]
+            ],
+            "area": 41187.4, "volume": 330656.7793183683, "genera": [1]
+        }))
+        .unwrap();
+    }
+
     #[test]
-    fn collapsed_intersection_edge_is_diagnosed() {
+    fn ring() { common::assert_solid(&torus(4., 1.), 2. * TAU * TAU, &[1], 0.005); }
+    // boptuc_simple/ZG4 previously collapsed a short section edge.
+    #[test]
+    fn rotated_frustum_preserves_the_two_side_sections() {
         let p = Point3::new(2., 0., 0.);
         let frustum = builder::translated(&cone(&[3., 2., 4.]), p.to_vec());
         let frustum = builder::rotated(&frustum, p, Vector3::unit_z(), Deg(30.).into());
         let stock = cuboid(Point3::origin(), Point3::new(4., 4., 4.));
-        let error = try_subtract(&frustum, &stock, 96.1059f64.sqrt() * 0.0001).unwrap_err();
-        assert_eq!(
-            error.code,
-            truck_base::diagnostics::Code::IntersectionFailed
-        );
+        let tol = 96.1059f64.sqrt() * 0.0001;
+        let cut = try_subtract(&frustum, &stock, tol).unwrap();
+        common::assert_solid(&cut, 44.56074371718726, &[0], tol);
+        let area = common::surface_area(&cut.triangulation(tol).to_polygon());
+        assert!((area - 96.1059).abs() < 0.002 * 96.1059);
     }
     #[test]
     fn frusta_and_poles() {

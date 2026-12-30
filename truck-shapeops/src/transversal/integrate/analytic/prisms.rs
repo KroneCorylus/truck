@@ -298,6 +298,41 @@ fn regions<'a>(profiles: &[Profile<'a>; 2], axis: Vector3) -> Option<[Vec<Bounda
             }
         }
     }
+    // A hole touching the outer rim at just one vertex has a pinched
+    // boundary. A second, interior bridge makes two simple cap wires.
+    if points.len() == 1 && a.sides[0].center.is_none() && b.sides[0].center.is_none() {
+        for (outer, inner, mask) in [(a, b, A), (b, a, B)] {
+            if !regions[BOTH ^ mask].is_empty() {
+                continue;
+            }
+            let mut bridges = Vec::new();
+            for u in &outer.sides {
+                for v in &inner.sides {
+                    if u.a.distance(points[0]) < EPS || v.a.distance(points[0]) < EPS {
+                        continue;
+                    }
+                    if (v.b - v.a).cross(u.a - v.a).dot(axis) < -EPS {
+                        bridges.push(Side {
+                            a: u.a,
+                            b: v.a,
+                            center: None,
+                            face: u.face,
+                        });
+                    }
+                }
+            }
+            let side = bridges
+                .into_iter()
+                .min_by(|x, y| x.a.distance(x.b).total_cmp(&y.a.distance(y.b)))?;
+            for reverse in [true, false] {
+                regions[mask].push(Boundary {
+                    side,
+                    reverse,
+                    neighbor: mask,
+                });
+            }
+        }
+    }
     (!regions[BOTH].is_empty()).then_some(regions)
 }
 
@@ -311,7 +346,12 @@ fn take_loop<'a>(edges: &mut Vec<Boundary<'a>>, axis: Vector3) -> Option<Vec<Bou
         let (i, _) = edges
             .iter()
             .enumerate()
-            .filter(|(_, e)| current.end().distance(e.start()) < EPS)
+            .filter(|(_, e)| {
+                current.end().distance(e.start()) < EPS
+                    && !(current.start().distance(e.end()) < EPS
+                        && e.side.center.is_none()
+                        && current.side.center.is_none())
+            })
             .min_by(|(_, x), (_, y)| turn(x).total_cmp(&turn(y)))?;
         current = edges.swap_remove(i);
         ring.push(current);
@@ -342,8 +382,21 @@ fn lift(
     caps: [Option<(&Face, bool)>; 2],
 ) -> Option<()> {
     let mut wires = [Wire::new(), Wire::new()];
+    // Blind cuts can leave two disjoint tips with a common root. Only
+    // the vertices on the root plane belong to the adjoining layer.
+    let isolated =
+        ring.iter().all(|e| !occupied[e.neighbor]) && caps[0].is_some() != caps[1].is_some();
+    let mut end = Assembly::default();
+    let mut rails = HashMap::default();
     for &e in ring {
-        let [lower, upper] = z.map(|h| out.edge(e.side.curve(h * axis, axis)));
+        let [lower, upper] = [0, 1].map(|i| {
+            let curve = e.side.curve(z[i] * axis, axis);
+            if isolated && caps[i].is_some() {
+                end.edge(curve)
+            } else {
+                out.edge(curve)
+            }
+        });
         let (lower, upper) = (lower?, upper?);
         let (lower, upper) = if e.reverse {
             (lower.inverse(), upper.inverse())
@@ -351,9 +404,35 @@ fn lift(
             (lower, upper)
         };
         if !occupied[e.neighbor] {
-            let up = out.line(lower.back().point(), upper.back().point())?;
-            let down = out.line(upper.front().point(), lower.front().point())?;
-            let wall = Wire::from(vec![lower.clone(), up, upper.inverse(), down]);
+            let mut rail = |a: &Vertex, b: &Vertex| -> Option<Wire> {
+                if !isolated {
+                    return Some(vec![out.line(a.point(), b.point())?].into());
+                }
+                let key = (a.id(), b.id());
+                if let Some(w) = rails.remove(&key) {
+                    return Some(w);
+                }
+                // Distinct rails can occupy the same line. Subdivide the
+                // second one so welding mesh positions preserves both fans.
+                let same = out.edges.iter().any(|e| {
+                    e.front().point().distance(a.point()) < EPS
+                        && e.back().point().distance(b.point()) < EPS
+                });
+                let w: Wire = if same {
+                    let mid = builder::vertex(a.point().midpoint(b.point()));
+                    vec![builder::line(a, &mid), builder::line(&mid, b)].into()
+                } else {
+                    let line = builder::line(a, b);
+                    out.edges.push(line.clone());
+                    vec![line].into()
+                };
+                rails.insert(key, w.clone());
+                Some(w)
+            };
+            let mut wall = Wire::from(vec![lower.clone()]);
+            wall.extend(rail(lower.back(), upper.back())?);
+            wall.push_back(upper.inverse());
+            wall.extend(rail(lower.front(), upper.front())?.inverse());
             add_face(out, wall, e.side.face, e.reverse)?;
         }
         wires[0].push_back(lower);
@@ -475,4 +554,132 @@ pub(super) fn solve(a: &Shell, b: &Shell, op: Op) -> Option<Solution> {
             face_sources: sources,
             removed_material: overlap > EPS,
         })
+}
+
+// Coplanar blind pockets sharing a wall. Cancel the common interval in
+// their outlines before sweeping, so no interior wall survives the cut.
+pub(super) fn adjacent_pockets(stock: &Shell, tool: &Shell) -> Option<Solution> {
+    let cap = stock.iter().find(|f| f.absolute_boundaries().len() == 2)?;
+    let Surface::Plane(pl) = cap.oriented_surface() else {
+        return None;
+    };
+    let d = pl.normal();
+    let z = pl.origin().to_vec().dot(d);
+    convex::planes(tool)?;
+    let new = Profile::new(tool, d, None)?;
+    if new.z[0] >= z - EPS || new.z[1] < z - EPS {
+        return None;
+    }
+    let depth = z - new.z[0];
+    let mut wires = cap.boundaries();
+    let inner = wires.pop()?.inverse();
+    let mut sides = new.sides;
+    let mut walls = Vec::new();
+    for edge in &inner {
+        let face = stock
+            .iter()
+            .find(|f| *f != cap && f.edge_iter().any(|e| e.id() == edge.id()))?;
+        let Surface::Plane(wall) = face.oriented_surface() else {
+            return None;
+        };
+        let a = edge.front().point() - z * d;
+        let b = edge.back().point() - z * d;
+        if wall.normal().dot(d).abs() > 1e-10
+            || face.edge_iter().count() != 4
+            || ![a, b].iter().all(|p| {
+                face.vertex_iter()
+                    .any(|v| v.point().distance(*p + new.z[0] * d) < EPS)
+            })
+        {
+            return None;
+        }
+        sides.push(Side {
+            a,
+            b,
+            face,
+            center: None,
+        });
+        walls.push(face.id());
+    }
+    let floor = stock.iter().find(|f| {
+        f.edge_iter().count() == inner.len()
+            && inner.iter().all(|e| {
+                f.vertex_iter()
+                    .any(|v| v.point().distance(e.front().point() - depth * d) < EPS)
+            })
+    })?;
+    let mut out = Assembly::default();
+    for f in stock
+        .iter()
+        .filter(|f| *f != cap && *f != floor && !walls.contains(&f.id()))
+    {
+        let Surface::Plane(plane) = f.oriented_surface() else {
+            return None;
+        };
+        if sides.iter().any(|s| {
+            [z, new.z[0]]
+                .iter()
+                .any(|h| (s.a + d * (*h) - plane.origin()).dot(plane.normal()) >= -EPS)
+        }) {
+            return None;
+        }
+        out.shell.push(f.clone());
+        out.sources.insert(f.id(), f.id());
+    }
+    let mut links: Vec<Side<'_>> = Vec::new();
+    let mut joined = false;
+    for side in &sides {
+        let mut cuts = sides
+            .iter()
+            .filter_map(|v| Some((side.parameter(v.a, d)?, v.a)))
+            .collect::<Vec<_>>();
+        cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        cuts.dedup_by(|a, b| a.1.distance(b.1) < EPS);
+        for pair in cuts.windows(2) {
+            let (a, b) = (pair[0].1, pair[1].1);
+            if let Some(i) = links
+                .iter()
+                .position(|s| s.a.distance(b) < EPS && s.b.distance(a) < EPS)
+            {
+                links.swap_remove(i);
+                joined = true;
+            } else {
+                links.push(Side { a, b, ..*side });
+            }
+        }
+    }
+    if !joined {
+        return None;
+    }
+    let mut ring = Vec::new();
+    let mut at = links.first()?.a;
+    while !links.is_empty() {
+        let i = links.iter().position(|s| s.a.distance(at) < EPS)?;
+        let side = links.swap_remove(i);
+        at = side.b;
+        ring.push(side);
+    }
+    let mut opening = Wire::new();
+    let mut bottom = Wire::new();
+    for side in ring {
+        let top = out.line(side.a + z * d, side.b + z * d)?;
+        let low = out.line(side.a + new.z[0] * d, side.b + new.z[0] * d)?;
+        let a = out.line(low.front().point(), top.front().point())?;
+        let b = out.line(top.back().point(), low.back().point())?;
+        let cut = !walls.contains(&side.face.id());
+        add_face(
+            &mut out,
+            vec![top.clone(), b, low.inverse(), a].into(),
+            side.face,
+            cut,
+        )?;
+        opening.push_back(top);
+        bottom.push_back(low);
+    }
+    add_face(&mut out, bottom, floor, false)?;
+    wires.push(opening.inverse());
+    let top = Face::try_new(wires, cap.oriented_surface()).ok()?;
+    out.sources.insert(top.id(), cap.id());
+    out.shell.push(top);
+    out.finish()
 }

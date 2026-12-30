@@ -1,3 +1,6 @@
+pub use crate::boundary::{try_boundary, try_boundary_with_tangency};
+pub use crate::curved_fill::try_fill;
+pub use crate::tangent_fill::try_fill_with_tangency;
 use crate::{
     errors::Error,
     geom_impls::{self, ArcConnector, ExtrudeConnector, LineConnector, RevoluteConnector},
@@ -7,9 +10,6 @@ use crate::{
 };
 use truck_geometry::prelude::*;
 use truck_topology::*;
-pub use crate::curved_fill::try_fill;
-pub use crate::tangent_fill::try_fill_with_tangency;
-pub use crate::boundary::{try_boundary, try_boundary_with_tangency};
 
 const PI: Rad<f64> = Rad(std::f64::consts::PI);
 type Vertex = truck_topology::Vertex<Point3>;
@@ -497,9 +497,9 @@ where T: Sweep<Matrix4, LineConnector, ExtrudeConnector, Swept> {
 
 /// Sweeps a vertex, an edge, a wire, a face, or a shell by the rotation.
 /// # Details
-/// If the absolute value of `angle` is more than 2π rad, then the result is closed shape.
-/// For example, the result of sweeping a disk is a bent cylinder if `angle` is less than 2π rad
-/// and a solid torus if `angle` is no less than 2π rad.
+/// Angles of at least one revolution, or less than 0.0001 degrees short
+/// of it in either direction, produce a closed sweep. Smaller sweeps keep
+/// two separate ends.
 /// # Remarks
 /// `axis` must be normalized. If not, panics occurs in debug mode.
 /// # Panics
@@ -615,11 +615,11 @@ where
     debug_assert!(axis.magnitude().near(&1.0));
     let angle = angle.into();
     let sign = f64::signum(angle.0);
-    if angle.0.abs() >= 2.0 * PI.0 {
-        if division < 2 {
+    if is_full_turn(angle) {
+        if division == 0 || (division < 2 && angle.0.abs() >= 2.0 * PI.0) {
             panic!("division must be 2 or greater for whole rsweep.");
         }
-        whole_rsweep(elem, origin, sign * axis, division)
+        whole_rsweep(elem, origin, sign * axis, division.max(2))
     } else {
         if division == 0 {
             panic!("division must be 1 or greater.");
@@ -649,6 +649,11 @@ fn partial_rsweep<T: MultiSweep<Matrix4, ArcConnector, RevoluteConnector, Swept>
         RevoluteConnector { origin, axis },
         division,
     )
+}
+
+/// Whether a rotational sweep closes, including gaps smaller than 0.0001 degrees.
+pub fn is_full_turn(angle: Rad<f64>) -> bool {
+    angle.0.abs() > 2.0 * PI.0 - 0.0001_f64.to_radians()
 }
 
 fn whole_rsweep<T: ClosedSweep<Matrix4, ArcConnector, RevoluteConnector, Swept>, Swept>(
@@ -709,7 +714,7 @@ where
     Processor<TrimmedCurve<UnitCircle<Point3>>, Matrix4>: ToSameGeometry<C>,
     RevolutedCurve<C>: ToSameGeometry<S>, {
     let angle = angle.into();
-    let closed = angle.0.abs() >= 2.0 * PI.0;
+    let closed = is_full_turn(angle);
     let mut wire = wire.clone();
     if wire.is_empty() {
         return Shell::new();

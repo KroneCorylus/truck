@@ -6,6 +6,20 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Breaking: `builder::rsweep` and `builder::cone` now close revolutions less
+  than 0.0001 degrees short of a full turn in either direction. Previously
+  only angles of at least one turn closed. Leave a gap of 0.0001 degrees
+  or more for an open sector. Use `builder::is_full_turn` when constructing
+  the end caps separately.
+- Handle blind cuts at rim contacts, adjacent pockets, internally tangent
+  crossing cylinders, axial frustum cuts, toroidal grooves and tangent
+  drilling through conical bosses. The ZE8 and ZG4 regressions now require
+  closed solids with the expected volume because their sections no longer
+  fail during projection or face intersection.
+- Extend the OCCT Boolean replay to placed primitives, curved profiles,
+  revolutions, selected edge fillets, clipping and cavity shells. Keep
+  checking the upstream area before admitting a reference.
+
 - Split parallel extrusions at tangent and corner contacts. Preserve separate
   solids after through cuts and use the original cap and wall surfaces for
   face history. Ordinary transverse cuts keep their existing topology.

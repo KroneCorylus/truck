@@ -190,21 +190,16 @@ accuracy, STEP, modeling or performance failure.
 
 ## Other kernel work
 
-- **OCCT Boolean geometry.** Use the [DRAW replay](README.md#converting-occt-boolean-tests)
-  to reproduce remaining failures. Check partial-depth cuts where prongs meet
-  at a corner (`bopcut_simple/Z5`), face contact in `bopfuse_simple/N3`, and
-  overlapping pockets in `bcut_simple/K8`. Cover unequal-radius cylinder crossings
-  (`bopcommon_simple/ZE8`), toroidal grooves (`bopcut_simple/ZL2`), cone–box
-  cuts (`boptuc_simple/ZG4`) and drilling through a capped post (`bcut_simple/G9`).
-  Require the reference topology, closed mesh, volume and area to agree.
-- **OCCT fixture conversion.** Extend the DRAW parser for subshape selection, curved
-  profiles and additional placements. Check singular and nonmanifold shell Euler
-  counts and discrepancies between DRAW and upstream surface-area expectations
-  before admitting those fixtures.
-- **Full-turn tolerance.** Decide whether the app should normalize sweeps just below
-  360 degrees. `smlib::full_turn_just_below` checks SMLib's closed tube at 359.99995
-  degrees. Truck keeps the slit under its current sweep contract. Preserve the
-  distinct 359.99 degree sector.
+- **Revolution seams.** The [DRAW replay](README.md#converting-occt-boolean-tests)
+  constructs revolved faces in three spans. In `bcut_simple/G6`, the same
+  cutter fails in `intersect_faces` with four spans and in `divide_faces`
+  with two or eight. Make the cut independent of angular subdivision.
+- **OCCT fixture conversion.** Resolve 15 DRAW versus upstream area discrepancies
+  in ZK5–ZL1 and `bopfuse_simple/ZP6`. Check singular shell topology in
+  `bopcut_simple/{H9,ZE7,ZE8,ZE9,ZF1}` before assigning a genus. Separate
+  checks are needed for face sewing and composite solids (`bcut_simple/L9,M1`),
+  per-subshape tolerances (`bfuse_simple/L1`) and face-only cuts
+  (`bopcut_simple/ZQ1`).
 
 - **Offsets for shell and thicken.** Thicken covers one planar, cylindrical, spherical,
   conical or ring-torus support; Shell handles plane-plane joins, spherical/toroidal seams and

@@ -58,9 +58,8 @@ cargo kernel-test
 ```
 
 The first command runs the regular [reference cases](truck-shapeops/tests/kernel_reference).
-The second adds the `kernel-reference` feature, including cases that expose known
-limitations. These assert the desired geometry and return a failing exit status
-on mismatches. To reproduce one without nextest, run
+The second adds the `kernel-reference` feature, including oblique cylinders,
+additional prism intersections and SMLib modeling cases. To run one without nextest, use
 `cargo test --release -p truck-shapeops --features kernel-reference --test kernel_reference crossings::three_oblique_cylinders -- --exact`.
 
 The last command runs the extended cases plus unit and integration tests across
@@ -112,8 +111,12 @@ steps, expected area, signed volume and genus of every shell. DRAW computes
 the volume by numerical integration. For shell genus, the converter counts
 connected boundary components on each face, grouping wires that share vertices
 and discounting degenerate edges at poles. The parser supports boxes, degree-one NURBS
-boxes, spheres, cylinders, cones, tori, straight profiles, selected revolutions,
-rigid placements and Boolean chains. Arbitrary Tcl and external models are
+boxes, spheres, cylinders, cones, tori, placed primitives, straight and circular
+profiles, selected revolutions, rigid placements and Boolean chains. It also
+handles selected box edges for fillets, half-space clipping and extraction of
+a single reversed cavity shell. A mismatch between DRAW and the upstream area
+or an invalid shell genus rejects the fixture before replay. Arbitrary Tcl,
+per-subshape tolerance changes, face-only outputs and composite solids are
 outside this subset.
 
 Without `--replay` the script only converts. With it, each case runs in an

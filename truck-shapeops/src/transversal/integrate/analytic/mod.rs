@@ -3,7 +3,10 @@ use super::{spherical_pocket, through_hole, HashMap, SubtractionResult};
 use truck_modeling::*;
 mod convex;
 mod cylinders;
+mod frustum;
 mod prisms;
+mod tangent;
+mod turned;
 type Solution = SubtractionResult<Curve, Surface>;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -53,6 +56,9 @@ pub(super) fn solve(
     }
     let op = if intersection { Op::Common } else { Op::Union };
     cylinders::solve(a, b, op, tol)
+        .or_else(|| frustum::solve(a, b, op, false))
+        .or_else(|| frustum::solve(b, a, op, false))
+        .or_else(|| tangent::solve(a, b, op, tol))
         .or_else(|| prisms::solve(a, b, op))
         .or_else(|| spherical_pocket::solve(a, b, region, tol))
         .or_else(|| spherical_pocket::solve(b, a, region, tol))
@@ -131,9 +137,17 @@ pub(super) fn subtract(a: &Solid, b: &Solid, tol: f64) -> Option<Solution> {
         return None;
     };
     let result = spherical_pocket::solve(a, b, Region::StockMinusBall, tol)
+        .or_else(|| turned::drill(a, b))
+        .or_else(|| turned::pockets(a, b))
+        .or_else(|| frustum::solve(a, b, Op::Cut, false))
+        .or_else(|| frustum::solve(b, a, Op::Cut, true))
+        .or_else(|| turned::groove(a, b, false))
+        .or_else(|| turned::groove(b, a, true))
         .or_else(|| spherical_pocket::solve(b, a, Region::BallMinusStock, tol))
         .or_else(|| cylinders::solve(a, b, Op::Cut, tol))
+        .or_else(|| tangent::solve(a, b, Op::Cut, tol))
         .or_else(|| prisms::solve(a, b, Op::Cut))
+        .or_else(|| prisms::adjacent_pockets(a, b))
         .or_else(|| convex::corner(a, b, Region::StockMinusBall, tol))
         .or_else(|| convex::corner(b, a, Region::BallMinusStock, tol))?;
     Solid::try_new(vec![a.clone()]).ok()?;

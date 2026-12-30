@@ -141,9 +141,7 @@ fn slit_stays_open() { tube(0., 359.99); }
 #[test]
 fn quarter_turn_shifted() { tube(45., 90.); }
 
-// SMLib uses 1e-4 degrees for a full turn. The lower boundary differs from
-// Truck's explicit rsweep rule, which closes only at or above a full turn.
-#[cfg(feature = "kernel-reference")]
+// SMLib closes sweeps less than 1e-4 degrees short of a revolution.
 #[test]
 fn full_turn_just_below() { tube(0., 359.99995); }
 #[test]
