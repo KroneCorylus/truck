@@ -97,7 +97,9 @@ where
                 return Err(error(Code::DegenerateCurve).face(i));
             }
             for k in 0..=4 {
-                let point = curve.subs(a + (b - a) * k as f64 / 4.0);
+                let point = curve
+                    .try_subs(a + (b - a) * k as f64 / 4.0)
+                    .ok_or_else(|| error(Code::UnsupportedGeometry).face(i))?;
                 if (point - start).cross(direction.normalize()).magnitude() > TOLERANCE {
                     return Err(error(Code::UnsupportedGeometry).face(i));
                 }

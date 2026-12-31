@@ -170,18 +170,34 @@ its stage rather than claiming an unproven mathematical cause. For example, fail
 an intersection is not reported as proof that surfaces do not meet. Only diagnostics with
 an identified source include a `cause`.
 
-Every public solid chamfer compares its bevels with the faces of the solid that share no
-vertex with them, including those of other shells. A bevel that cuts into one, or that cannot
-be told apart from it, returns `TRUCK_OUTSIDE_NEIGHBOUR` at `validate_clearance`. The check
-compares meshes at the requested tolerance. It does not cover faces that share a vertex with
-the bevel or a cavity wholly inside the removed material. Fillets and the generic shell blends
-have no such check.
+Every public solid fillet and chamfer compares its new faces with the faces of the solid that
+share no vertex with them, including those of other shells. A new face that cuts into one, or
+that cannot be told apart from it, returns `TRUCK_OUTSIDE_NEIGHBOUR` at `validate_clearance`. So
+does a blend that takes away all the material around a cavity, or that fills the space around
+an island inside one. The check compares meshes at the requested tolerance. A face that has no
+mesh is replaced by its whole surface. If the new face comes within a few tolerances of that,
+the result is `TRUCK_PROJECTION_FAILED` at `sample_boundary` where a boundary could not be
+sampled, and `TRUCK_TESSELLATION_FAILED` at `validate_clearance` otherwise. Faces that share a
+vertex with the new one are not covered, and the generic shell blends have no such check.
+
+A blend that trims a planar or curved face past one of its holes returns
+`TRUCK_OUTSIDE_NEIGHBOUR` at `validate_trims`. On curved faces this needs an outer loop that
+closes in the parameters of the surface, unlike the rims of an unsplit cylinder.
 
 A chamfer that trims a planar face returns `TRUCK_PROJECTION_FAILED` at `sample_boundary` when
 an intersection curve in the boundary has no point at some parameter. So does
 `try_fillet_solid_edges_with_radii` when such a curve bounds a round of a selection with a
 crease, because it cannot tell whether the ends of that round cross. Ends that do cross return
-`TRUCK_OUTSIDE_NEIGHBOUR` at `separate_ends`.
+`TRUCK_OUTSIDE_NEIGHBOUR` at `separate_ends`. Fillets along a wire return the same
+`sample_boundary` error, with the index of the face, when a contact runs off a planar support
+onto a face with such a boundary, and when they need that boundary to tell the two sides of the
+seam of a closed spline support apart.
+
+Every fillet and chamfer of a solid first samples the selected edges that are intersection curves,
+and those that end on them, because it has to cut them. One without a point at a sampled
+parameter returns `TRUCK_PROJECTION_FAILED` at `sample_boundary` with the index of the selection
+or of a face beside it. Errors in the selection and the sizes come first. A gap between the
+samples for the given tolerance is not found.
 
 `try_fillet_solid_edges_with_history` and `try_chamfer_solid_edges_with_history` map each round
 or bevel to its selected edge. Faces that only fill a corner have no entry.

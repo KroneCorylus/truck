@@ -33,11 +33,13 @@ rejected there. Preserve the `chosen>2`, `unequal_triangle_relations` and A6 pre
    is a separate question for stream G.
 2. Extend C2 to elliptic procedural fillers and independently varying slopes
    (quartics). See `target/c2-unequal-validation-20261105/`.
-3. Extend `validate_clearance`, which only finds faces that cross a bevel and share no
-   vertex with it. A cavity wholly inside the removed corner is accepted and its shell is
-   left outside the body: block (0, 0, 0)–(4, 3.6, 3), cavity (1, 3.3, 2.7)–(3, 3.5, 2.9),
-   chamfer 1 on the edge y = 3.6, z = 3. Faces that share a vertex with the bevel are
-   unchecked; no failing case is known.
+3. **Clearance limits.** No failing case is known. The shell functions, which have no checks,
+   are in stream D.
+   - `validate_clearance` does not compare a round or bevel with the faces that share a vertex
+     with it.
+   - `validate_trims` does not check the holes of a curved wall whose outer loop does not close in
+     the surface parameters, such as an unsplit cylinder between two full rims (`keeps_holes`
+     in `continued_support.rs`). No test blends such a rim past a hole.
 
 ### B. Fillet junctions on curved supports
 
@@ -50,29 +52,29 @@ Owns `truck-shapeops/src/fillet/planar_fillet.rs`, `planar.rs`, `g4.rs`,
    witness correctly on [four chart scales](truck-shapeops/tests/f9_imported_classification.rs).
    `audits/fillet-chamfer/oracles/f9_classifier.py` still fails and must pass on both charts
    to close it. F9 native BREP fails exact BRepCheck; matched timing stays blocked.
-2. **Remaining construction failures.** Start at the failing stage for each capture.
-   - Input validation rejects `blend/simple/{H3,H5,I4,I8}` and `blend/tolblend_simple/D3`.
-   - Chain or wire validation rejects `blend/tolblend_simple/D5` and
-     `bugs/modalg_7/bug30940_{2,4,5,6}`.
-   - Check local construction in `blend/simple/H9`, surface approximation in
-     `blend/simple/X1/002`, blend construction in `bugs/modalg_5/bug25657_1` and
-     face trimming in `blend/complex/G9/002`.
+2. **Remaining construction failures.**
+   - `blend/complex/G9/002` fails in `trim_faces`. A slanted seam splits the boss, another the
+     round around it, and both end at one vertex with five edges. The contacts of the new round
+     cross the two seams at different stations. Merge the split faces or move the seams first.
+   - `blend/simple/X1/002` fails in `approximate_surface`. Its radius of 15 exceeds that of the
+     round of 10 it follows, so the contact folds. The exact round is a wedge of a spindle torus
+     that closes at (-40, 40, 99.14), with a crease from there to (-35, 35, 100). It needs its
+     own patch.
+   - One ridge alone of a pyramid with four ridges fails in `validate_geometry`, although two or
+     more of them build. Use the pyramid in `tests/r11_corners.rs`.
+   - A seam that ends at a round is only continued along its own curve. It has to lead towards
+     the round, as in `a_round_ends_on_the_seam_of_a_split_face`; from other sides
+     `fillet_solid_along_wire` returns `BlendConstructionFailed`.
 3. F5 follow-up, only once a failing case exists: the extrusion branch samples blend
    orientation at chart point (0.5, 0.5), outside the fitted domain on short bodies.
-4. **Round rim panic.** A fillet selection that includes a round rim can fail the debug
-   assertion on `duv0` in `truck-geometry/src/decorators/rbf_surface/algo.rs:945`. It is
-   intermittent, 20 of 2,400 random selections, and older than the current changes. Pieza
-   reports a failed feature. Return a diagnostic, and check what builds without debug
-   assertions produce.
-5. **Fillet clearance.** Fillets do not check for faces away from the round. On the block
-   (0, 0, 0)–(4, 3.6, 3), radius 1.5 on the edge y = 3.6, z = 3 is accepted although it cuts
-   into the cavity (1, 2, 2)–(3, 3.4, 2.9).
-6. **Unresolved boundaries.** `planar::sample_wire` still panics on an intersection curve
-   without a point at some parameter in `continued_support.rs`. Found by reading the code;
-   no failing input is known.
+4. **Unresolved boundaries.** `try_or` and `try_and` panic on every solid with an edge that is
+   an intersection curve without a point at some parameter, because they mesh the whole body.
+   `try_fillet_along_wire` on a shell can panic beside such an edge. Return a diagnostic, as
+   the [blends of solids](truck-shapeops/tests/unresolved_boundaries.rs) do.
 
 Preserve `tests/extrusion_remote_junction.rs`, `quartic_remote_junction.rs` and the G2/G4/G6/G8
-oracles. G2/G6 native comparisons remain failed.
+oracles. G2/G6 native comparisons remain failed, as do those of `blend/simple/{H9,I4}` and
+`blend/tolblend_simple/{D3,D5}`, where Truck matches the exact rolling ball and OCCT does not.
 
 ### C. Unequal radii at a junction
 
@@ -106,6 +108,38 @@ Shares `fillet/modeling.rs` with B.
    round consumes the other edge, when the edges are nearly parallel, and when the corner
    is so far from the origin that roundoff exceeds the crease's accuracy.
 
+### D. Shells and open surfaces (96 captures, counted separately)
+
+Owns `truck-shapeops/examples/replay_occt_blend.rs` and
+`audits/fillet-chamfer/capture/replay_chamfers.py`. Shares `fillet/along_wire.rs` and
+`fillet/chamfer.rs` with A and B.
+
+[88 original captures](audits/fillet-chamfer/notes/no-solid-scope.json) and
+[eight additional ones](audits/fillet-chamfer/capture/2026-10-24-nine-case-cohort/REPORT.md),
+`blend/simple/{Q9,R1,R2,R3,R5,R6,U9,V7}`, have a shell and no solid. OCCT gives a valid input
+and result for each. The 96 captures use 44 distinct input shapes: 94 captures start from 42
+open shells and two from one closed shell each. Report them apart from the solid captures and
+never add the two counts.
+
+1. Accept a shell in the replay, which now requires one manifold solid. A pass needs a valid
+   shell, sampled two-way distance ≤ 0.001 also along the free boundary, and the same area and
+   number of free edges as OCCT's result.
+2. Test blends that end on a free boundary against an analytic area. `create_simple_fillet` in
+   `tests/fillet.rs` builds one and checks nothing. 25 captures are such strips or closed loops:
+   `chamfer/{dist_angle,dist_dist,equal_dist}/{A1,A7,E6,E7,E8,E9,F1}` except `dist_angle/A1`,
+   and `blend/simple/{Q9,R2,R3,R5,R6}`. The six distance-angle ones need step 3; the others fit
+   `try_fillet_along_wire` and `try_chamfer_along_wire`.
+3. Add a distance-angle chamfer for shells. 30 captures need it.
+4. Turn the closed shells `blend/complex/B5` and `blend/simple/J7` into solids on import and use
+   the functions for solids.
+5. Blend an edge with one free end and one end at an interior corner: 23 captures, such as
+   `chamfer/*/E4`, the first steps of the sequences and `blend/simple/{U9,V7}`.
+6. Join two or three edges at a corner of a shell: 21 captures, `chamfer/*_complex/B*` and
+   `blend/simple/R1`. The corner constructions only accept solids.
+7. Replay the 25 later steps of the sequences.
+8. The shell functions do not check clearance or trimmed holes and can panic beside an edge
+   without a point at some parameter (stream B). Give them the checks of the solid functions.
+
 ### E. STEP import and export
 
 Owns `truck-stepio` and import code in `truck-modeling`.
@@ -133,8 +167,10 @@ Owns `truck-stepio` and import code in `truck-modeling`.
 
 Produce independent witnesses for the remaining cases and route each fix to the owning
 stream. Use the [historical classification](audits/fillet-chamfer/notes/discrepancies.txt)
-only for cases listed below. Of the 648 captures, 59 construct without passing the limited
-comparison: these 35 and 24 under streams B (F9, G2, G6), C (A2) and G.
+only for cases listed below. Of the 648 captures, 560 have a solid. The current kernel builds
+553 of them and 490 pass the limited comparison. The other 63 are these 35 and 28 under
+streams B (F9, G2, G6, H9, I4, D3, D5), C (A2) and G. The seven failures are the five tied corners
+in stream A and G9/002 and X1/002 in stream B.
 
 OCCT's classifier can keep a sample that lies off the trimmed face when it falls exactly on
 the edge of the chart. Check a failing sample against the actual trim first.
@@ -154,10 +190,6 @@ the edge of the chart. Check a failing sample against the actual trim first.
 
 ### G. Decisions for the user
 
-- Decide which shell and open-surface tasks are in scope. There are
-  [88 original captures](audits/fillet-chamfer/notes/no-solid-scope.json) and
-  [eight additional captures](audits/fillet-chamfer/capture/2026-10-24-nine-case-cohort/REPORT.md)
-  without a solid, including `blend/simple/{Q9,R1,R2,R3,R5,R6,U9,V7}`.
 - Decide how to count cases where Truck matches an independent calculation and
   OCCT disagrees. These include F5, the [local H1 checks](audits/fillet-chamfer/oracles/h1_local_witness.sh),
   the [14 cone chamfers](truck-shapeops/tests/fixtures/chamfer-cone-setbacks/)
@@ -167,6 +199,14 @@ the edge of the chart. Check a failing sample against the actual trim first.
   edges; see the [volume oracle](audits/fillet-chamfer/oracles/spline_network_volume.py))
   and `bugs/modalg_4/bug828` (0.168, on two OCCT corner patches that leave the
   [exact sphere](truck-shapeops/tests/near_equal_corner_contacts.rs)).
+  The latest are `blend/simple/{H9,I4}` and `blend/tolblend_simple/{D3,D5}`, 1.31, 0.40, 0.64
+  and 1.03 from OCCT. At sampled points their rounds follow the ball within 1.2e-5. They meet in
+  creases, as in the [curved](truck-shapeops/tests/rolled_corners.rs) and
+  [pyramid](truck-shapeops/tests/high_valence_fillets.rs) corner tests. OCCT fills the corner
+  with a patch that leaves the ball by up to 8.2, 10.0, 1.3 and 0.41 there. The volumes of D3
+  and D5 are within 1e-6 (absolute) of a numerical estimate for the creased pyramid, 29084.36766
+  and 29111.63332. It cuts the pyramid with up to 192 planes per round and extrapolates; tangent
+  and chord planes agree within 1e-7. H9 and I4 have no independent volume yet.
   `bugs/moddata_1/bug119` has no OCCT result to compare with; Truck builds it with its
   analytic volume. Keep the native comparison visible.
 - Decide whether to activate `i2-reviewed-glibc` in place of the portable solver.
@@ -193,20 +233,20 @@ Each row gives a remaining case from the capability inventory.
 | G02 | Plane/cone and drafted rims | partial | Oblique plane/cone intersections, varied cone angles toward apex/contact collapse |
 | G03 | Cylinder/cylinder, sphere, torus, spline pairs | partial | Non-coaxial cylinder/spline pairs and the G9 trimming failure in stream B |
 | G04 | Analytic versus NURBS representations | partial | Non-cylindrical curved support pairs and split faces across analytic/NURBS/STEP |
-| G05 | Curved and closed spline spines | partial | Resolve G1 in stream F, check the closed shell in `bug30940_1` and the four chain failures in stream B |
+| G05 | Curved and closed spline spines | partial | Resolve G1 in stream F, check the closed shell in `bug30940_1` |
 | T01 | Tangent propagation across support changes | partial | Open contours; several neighboring supports within one original edge |
 | T02 | Closed chains and periodic seams | partial | Toroidal seams through terminations; closed single-edge spline contours |
-| T04 | Open shells and free-boundary terminations | partial | Two-face open shell ending at a free boundary (scope decision G) |
+| T04 | Open shells and free-boundary terminations | partial | Two-face open shell ending at a free boundary (stream D) |
 | J02 | Single blend ending across several faces | partial | Nonplanar multi-face caps, moved seams |
 | J04 | Two-edge junction, nonorthogonal supports | partial | Nearly parallel or edge-consuming unequal radii (stream C), equal radii on unequal draft angles, multi-blend configurations |
 | J05 | Mixed convex/concave corners | partial | Each concavity pattern, selected subset and oblique angle; the opposite mixed-pair fillet |
-| J06 | Four or more blends at a vertex | partial | Fillets without a common spherical center and fillets on partially selected pyramid ridges |
-| J07 | General curved multi-blend corners | partial | Cylinder/cone or spline supports at a multi-edge corner (streams A and B) |
+| J06 | Four or more blends at a vertex | partial | Fillets without a common spherical center on every edge, and one pyramid ridge alone (stream B) |
+| J07 | General curved multi-blend corners | partial | Fillets where more than three faces meet at a curved support, such as G9/002 (stream B); chamfers of all three edges at a corner of spline supports (stream A) |
 | D01 | Contact collapse and singular tips | partial | Non-tangent junctions, very short contacts on curved supports |
 | D02 | Disappearing support faces | partial | A third selected edge at the vanishing face, drafted faces, solids with cavities, and a fourth sequential round that closes the ring |
 | D04 | Folded offsets and overlapping patches | partial | Radius growing through curvature and overlap limits: valid result or clear rejection |
-| D05 | Contact crossing a trim loop or hole | partial | A hole or split boundary in the contact path, clearance across tolerance |
-| D06 | Remote collisions and self-intersection | partial | Fillets that reach a remote wall or cavity (stream B), and a cavity wholly inside the material a chamfer removes (stream A) |
+| D05 | Contact crossing a trim loop or hole | partial | A hole or split boundary in the contact path, holes of an unsplit cylinder wall (stream A), clearance across tolerance |
+| D06 | Remote collisions and self-intersection | partial | Blends that collide with a face they share a vertex with (stream A); shells (stream D) |
 | N01 | Contacts near singularities | partial | Polar radius ratios, competing contact branches |
 | N02 | Rapidly changing curvature | partial | Curvature spike between samples, long/short edge ratios, tight tolerance |
 | N03 | Pcurve domains and seams | partial | Ellipsoidal polar projection branches |

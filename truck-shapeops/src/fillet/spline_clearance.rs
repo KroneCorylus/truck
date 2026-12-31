@@ -1,11 +1,13 @@
 //! Whether new bevels stay clear of the faces they share no vertex with.
 //!
-//! Points whose convex hull certainly contains each face rule out most pairs. The rest are
-//! compared as meshes. The general mesher takes an interval for straight when one point near its
-//! middle lies on the chord, which overlooks bulges elsewhere in it, so here the poles of a spline
-//! decide.
+//! Points whose convex hull certainly contains each face rule out most pairs, and ever smaller
+//! pieces of the surfaces most others. The rest are compared as meshes. The general mesher takes
+//! an interval for straight when one point near its middle lies on the chord, which overlooks
+//! bulges elsewhere in it, so here the poles of a spline decide.
+use super::BlendResult;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
-use std::f64::consts::TAU;
+use std::{array, f64::consts::TAU, result::Result};
+use truck_base::diagnostics::Code;
 use truck_geotrait::{algo, BoundedCurve, ParametricCurve, ParametricSurface, SearchParameterD2};
 use truck_meshalgo::prelude::*;
 use truck_modeling::*;
@@ -15,10 +17,13 @@ type Hull = Vec<Point3>;
 type Bounds = BoundingBox<Point3>;
 /// Parameters of a surface.
 type Domain = BoundingBox<Point2>;
+/// From where to where in `u` and in `v`.
+type Range = ((f64, f64), (f64, f64));
 /// A spline in homogeneous coordinates.
 type Row = BSplineCurve<Vector4>;
 
 /// Where a face may lie.
+#[derive(Clone)]
 struct Extent {
     hull: Option<(Hull, Bounds)>,
     /// Unit normal and offset of a flat face.
@@ -55,7 +60,16 @@ impl Extent {
             }
             _ => false,
         };
-        boxes || self.is_beside(other, gap) || other.is_beside(self, gap)
+        boxes || self.is_beside(other, gap) || other.is_beside(self, gap) || {
+            let hulls = self.hull.as_ref().zip(other.hull.as_ref());
+            hulls.is_some_and(|((a, _), (b, _))| are_apart(a, b, gap))
+        }
+    }
+
+    fn around(points: Hull) -> Self {
+        let bounds = points.iter().collect();
+        let hull = Some((points, bounds));
+        Self { hull, plane: None }
     }
 
     /// Whether `other` lies on one side of the plane of this face.
@@ -68,9 +82,41 @@ impl Extent {
     }
 }
 
+/// Whether the convex hulls of the points are certainly more than `gap` apart.
+fn are_apart(a: &[Point3], b: &[Point3], gap: f64) -> bool {
+    let lowest = |points: &[Point3], way: Vector3| {
+        let height = |p: &Point3| way.dot(p.to_vec());
+        let points = points.iter().copied();
+        points.min_by(|p, q| height(p).total_cmp(&height(q)))
+    };
+    let (Some(p), Some(q)) = (a.first(), b.first()) else {
+        return false;
+    };
+    // Walks from the difference of two points towards the shortest one between the hulls, and
+    // looks for a gap that way at every step.
+    let mut way = p - q;
+    for _ in 0..16 {
+        let (Some(p), Some(q)) = (lowest(a, way), lowest(b, -way)) else {
+            return false;
+        };
+        let nearest = p - q;
+        if way.dot(nearest) > gap * way.magnitude() {
+            return true;
+        }
+        let step = way - nearest;
+        let part = way.dot(step) / step.magnitude2();
+        if part.is_nan() || part <= 0. {
+            return false;
+        }
+        way -= step * part.min(1.);
+    }
+    false
+}
+
 /// Whether one of the new faces `bevels` of the solid crosses a face that shares none of its
-/// vertices, or cannot be told apart from it.
-pub(super) fn interferes(solid: &Solid, bevels: &[Face], tol: f64) -> bool {
+/// vertices, or cannot be told apart from it. Returns the reason if a face that may be close to
+/// one could not be meshed.
+pub(super) fn interferes(solid: &Solid, bevels: &[Face], tol: f64) -> Result<bool, Code> {
     // The mesher goes no finer.
     let tol = tol.max(TOLERANCE);
     let new: HashSet<_> = bevels.iter().map(Face::id).collect();
@@ -80,29 +126,360 @@ pub(super) fn interferes(solid: &Solid, bevels: &[Face], tol: f64) -> bool {
         .partition(|face| !new.contains(&face.id()));
     let first_bevel = faces.len();
     faces.extend(last);
-    let pairs = close_pairs(&faces, first_bevel, 2. * tol);
-    if pairs.is_empty() {
-        return false;
+    let mut pairs = close_pairs(&faces, first_bevel, 2. * tol);
+    let size = size(solid);
+    let flat = |i: usize| matches!(faces[i].surface(), Surface::Plane(_));
+    let mut meshed = HashMap::default();
+    // Meshes of flat faces cost little, and spare most of the others.
+    for others in [false, true] {
+        pairs.retain(|&(i, j)| {
+            let sides = [i, j].map(|k| Pieces::new(&faces, k, meshed.get(&k)));
+            let known = others && !flat(i) && !flat(j);
+            known || !are_apart_in_pieces(sides, size, tol)
+        });
+        let mut needed: Vec<_> = pairs.iter().flat_map(|&(i, j)| [i, j]).collect();
+        needed.sort_unstable();
+        needed.dedup();
+        needed.retain(|&i| flat(i) != others);
+        let missing: Vec<_> = needed.iter().map(|&i| faces[i]).collect();
+        meshed.extend(needed.into_iter().zip(meshes(&missing, tol)));
     }
-    let mut involved: Vec<_> = pairs.iter().flat_map(|&(i, j)| [i, j]).collect();
-    involved.sort_unstable();
-    involved.dedup();
-    let shell: Shell = involved.iter().map(|&i| faces[i].clone()).collect();
-    let resolved = shell.try_mapped(
-        |p| Some(*p),
-        |curve| ResolvedCurve::new(curve, tol),
-        |surface| ResolvedSurface::new(surface, tol),
-    );
-    // An intersection without a point on its supports leaves its faces unknown.
-    let Some(resolved) = resolved else {
-        return true;
+    let mut unknown = None;
+    for (i, j) in pairs {
+        match (&meshed[&i], &meshed[&j]) {
+            (Ok(a), Ok(b)) if a.collide_with(b).is_some() => return Ok(true),
+            (Ok(_), Ok(_)) => {}
+            (Err(code), _) | (_, Err(code)) => unknown = unknown.or(Some(*code)),
+        }
+    }
+    unknown.map_or(Ok(false), Err)
+}
+
+/// The diagonal of a box around the vertices.
+fn size(solid: &Solid) -> f64 {
+    let vertices = solid.vertex_iter().map(|v| v.point());
+    vertices.collect::<Bounds>().diagonal().magnitude()
+}
+
+/// Tolerances from a part of `size` down to `tol`. A mesh of a large face at `tol` is slow, and
+/// most questions are settled long before.
+fn levels(size: f64, tol: f64) -> impl Iterator<Item = f64> {
+    let coarser = std::iter::successors(Some(size / 8.), |t| Some(t / 4.));
+    coarser.take_while(move |&t| t > tol).chain([tol])
+}
+
+/// Parts that together hold a face. On a curved surface they do so whatever its edges are.
+enum Pieces {
+    Flat(Vec<Extent>),
+    Curved(Box<ResolvedSurface>, Vec<Range>),
+}
+
+impl Pieces {
+    fn new(faces: &[&Face], i: usize, mesh: Option<&Result<PolygonMesh, Code>>) -> Option<Self> {
+        let surface = faces[i].surface();
+        let profile = match &surface {
+            Surface::Plane(_) => {
+                let parts = match mesh {
+                    Some(Ok(mesh)) => triangles(mesh).map(|t| Extent::around(t.into())).collect(),
+                    _ => vec![Extent::new(faces[i], |edge| {
+                        across(faces, faces[i].id(), edge)
+                    })],
+                };
+                return Some(Self::Flat(parts));
+            }
+            Surface::Extruded(s) => Some(s.entity_curve()),
+            Surface::RevolutedCurve(s) => Some(s.entity().entity_curve()),
+            _ => None,
+        };
+        // An intersection may lack a point where a part of it needs one.
+        if matches!(profile, Some(Curve::IntersectionCurve(_))) {
+            return None;
+        }
+        let (us, vs) = surface.try_range_tuple();
+        let surface = Box::new(ResolvedSurface(surface));
+        Some(Self::Curved(surface, vec![(us?, vs?)]))
+    }
+
+    /// Divides the parts until each is within twice `tol` of the hull of its corners.
+    fn divide(&self, tol: f64) -> Vec<(Range, Extent)> {
+        let (surface, ranges) = match self {
+            Self::Flat(parts) => {
+                let parts = parts.iter().cloned();
+                return parts.map(|part| (Default::default(), part)).collect();
+            }
+            Self::Curved(surface, ranges) => (surface, ranges),
+        };
+        let cells = ranges.iter().flat_map(|&range| {
+            let (us, vs) = match &surface.0 {
+                Surface::Fillet(_) => divide_blend(&surface.0, range, tol),
+                _ => surface.parameter_division(range, tol),
+            };
+            let pairs = |ts: Vec<f64>| ts.windows(2).map(|t| (t[0], t[1])).collect::<Vec<_>>();
+            let (us, vs) = (pairs(us), pairs(vs));
+            let row = |u| vs.iter().map(move |&v| (u, v)).collect::<Vec<_>>();
+            us.into_iter().flat_map(row).collect::<Vec<_>>()
+        });
+        let extent = |(u, v): Range| {
+            let corners = [(u.0, v.0), (u.0, v.1), (u.1, v.0), (u.1, v.1)];
+            Extent::around(corners.map(|(u, v)| surface.subs(u, v)).into())
+        };
+        cells.map(|range| (range, extent(range))).collect()
+    }
+
+    fn keep(&mut self, parts: Vec<(Range, Extent)>, close: Vec<bool>) {
+        let close = parts.into_iter().zip(close).filter(|(_, close)| *close);
+        let (close, extents) = close.map(|(part, _)| part).unzip();
+        match self {
+            Self::Flat(parts) => *parts = extents,
+            Self::Curved(_, ranges) => *ranges = close,
+        }
+    }
+}
+
+/// Divides a rolling-ball blend until its cells follow it within `tol`. Between its knots it is as
+/// smooth as a cubic, whose departures from a chord show at the quarter points.
+fn divide_blend(surface: &Surface, (us, vs): Range, tol: f64) -> (Vec<f64>, Vec<f64>) {
+    let mut lines = [us, vs].map(|(a, b)| vec![a, b]);
+    if let Surface::Fillet(s) = surface {
+        let along = &mut lines[usize::from(s.orientation())];
+        let (a, b) = (along[0], along[1]);
+        let knots = s.entity().vknot_vec().to_single_multi().0.into_iter();
+        along.splice(1..1, knots.filter(|&t| a < t && t < b));
+    }
+    for _ in 0..32 {
+        let mut bent = [0, 1].map(|k| vec![false; lines[k].len() - 1]);
+        for i in 0..bent[0].len() {
+            for j in 0..bent[1].len() {
+                if bent[0][i] && bent[1][j] {
+                    continue;
+                }
+                let at = |s: usize, t: usize| {
+                    let part = |line: &[f64], s| line[0] + (line[1] - line[0]) * s as f64 / 4.;
+                    surface.subs(part(&lines[0][i..], s), part(&lines[1][j..], t))
+                };
+                let points: [[_; 5]; 5] = array::from_fn(|s| array::from_fn(|t| at(s, t)));
+                let leaves = |a: Point3, p: Point3, b: Point3, s: usize| {
+                    (p - a - (b - a) * (s as f64 / 4.)).magnitude() > tol / 2.
+                };
+                for (s, t) in (1..4).flat_map(|s| [0, 2, 4].map(|t| (s, t))) {
+                    bent[0][i] |= leaves(points[0][t], points[s][t], points[4][t], s);
+                    bent[1][j] |= leaves(points[t][0], points[t][s], points[t][4], s);
+                }
+            }
+        }
+        if !bent.iter().flatten().any(|&bent| bent) {
+            break;
+        }
+        for (line, bent) in lines.iter_mut().zip(bent) {
+            let middles = line.windows(2).zip(bent).filter(|(_, bent)| *bent);
+            let middles: Vec<_> = middles.map(|(t, _)| (t[0] + t[1]) / 2.).collect();
+            line.extend(middles);
+            line.sort_by(f64::total_cmp);
+        }
+    }
+    let [us, vs] = lines;
+    (us, vs)
+}
+
+/// Whether two faces are certainly apart.
+fn are_apart_in_pieces(sides: [Option<Pieces>; 2], size: f64, tol: f64) -> bool {
+    /// Comparing more pieces takes as long as most meshes.
+    const LIMIT: usize = 1 << 22;
+    /// Faces that are apart leave fewer parts than this in doubt.
+    const CLOSE: usize = 1 << 12;
+    let [Some(mut a), Some(mut b)] = sides else {
+        return false;
     };
-    let meshed = resolved.triangulation(tol);
-    let meshes = meshed.face_iter().map(|face| face.surface());
-    let meshes: HashMap<_, _> = involved.into_iter().zip(meshes).collect();
-    pairs.iter().any(|(i, j)| match (&meshes[i], &meshes[j]) {
-        (Some(a), Some(b)) => a.collide_with(b).is_some(),
-        _ => true,
+    // Going on below `tol` costs far less than a mesh and leaves fewer pairs in doubt.
+    for t in levels(size, (tol / 8.).max(TOLERANCE)) {
+        let (ps, qs) = (a.divide(t), b.divide(t));
+        if ps.len() * qs.len() > LIMIT {
+            return false;
+        }
+        let gap = 2. * tol + 4. * t;
+        let mut close = (vec![false; ps.len()], vec![false; qs.len()]);
+        for (i, (_, p)) in ps.iter().enumerate() {
+            for (j, (_, q)) in qs.iter().enumerate() {
+                if !(close.0[i] && close.1[j]) && !p.is_apart(q, gap) {
+                    (close.0[i], close.1[j]) = (true, true);
+                }
+            }
+        }
+        if !close.0.contains(&true) {
+            return true;
+        }
+        a.keep(ps, close.0);
+        b.keep(qs, close.1);
+        let many = |side: &Pieces| matches!(side, Pieces::Curved(_, parts) if parts.len() > CLOSE);
+        if many(&a) || many(&b) {
+            return false;
+        }
+    }
+    false
+}
+
+/// The surface on the other side of an edge.
+fn across(faces: &[&Face], face: FaceID, edge: EdgeID) -> Option<Surface> {
+    let mut others = faces.iter().filter(|other| other.id() != face);
+    let other = others.find(|other| other.edge_iter().any(|e| e.id() == edge))?;
+    Some(other.surface())
+}
+
+/// Whether the space a blend of `input` removed or filled surrounded a boundary that it left as it
+/// was, or cannot be told apart from it. That boundary must not cross the new faces. Returns the
+/// reason if a face around that space could not be meshed.
+pub(super) fn engulfs(input: &Solid, result: &BlendResult, tol: f64) -> Result<bool, Code> {
+    let tol = tol.max(TOLERANCE);
+    let ids = |solid: &Solid| solid.face_iter().map(Face::id).collect::<HashSet<_>>();
+    let (before, after) = (ids(input), ids(&result.solid));
+    let shells = result.solid.boundaries().iter();
+    let mut untouched: Vec<_> = shells
+        .filter(|shell| shell.iter().all(|face| before.contains(&face.id())))
+        .collect();
+    if untouched.is_empty() {
+        return Ok(false);
+    }
+    let faces = input.face_iter();
+    let old: Vec<_> = faces.filter(|face| !after.contains(&face.id())).collect();
+    let faces = result.solid.face_iter();
+    let new: Vec<_> = faces.filter(|face| !before.contains(&face.id())).collect();
+    if let Some(space) = changed_space(&old, &new, &result.modified_faces) {
+        let (low, high) = (space.min(), space.max());
+        let near = |p: Point3| (0..3).all(|i| low[i] - tol <= p[i] && p[i] <= high[i] + tol);
+        untouched.retain(|shell| shell.vertex_iter().all(|v| near(v.point())));
+    }
+    if untouched.is_empty() {
+        return Ok(false);
+    }
+    // Together, the faces taken away and the faces put in their place enclose that space.
+    let changed = [&old[..], &new].concat();
+    let mut engulfed = Ok(true);
+    for t in levels(size(input), tol) {
+        let meshes = meshes(&changed, t).into_iter();
+        let meshes = match meshes.collect::<Result<Vec<_>, _>>() {
+            Ok(meshes) => meshes,
+            Err(code) => {
+                engulfed = Err(code);
+                continue;
+            }
+        };
+        let turns = |p: Point3| -> f64 {
+            let sides = changed.iter().zip(&meshes).enumerate();
+            let turns = sides.map(|(i, (face, mesh))| {
+                let front = face.orientation() == (i >= old.len());
+                turns_around(mesh, p) * if front { 1. } else { -1. }
+            });
+            turns.sum()
+        };
+        // A whole number away from the faces, and a part of one on them. A coarse mesh tells only
+        // for points that stay on the same side of the faces themselves.
+        let reach = 4. * t;
+        let sides = untouched.iter().map(|shell| {
+            let points = shell.vertex_iter().map(|v| v.point());
+            let mut points = points.map(|p| (p, turns(p).abs()));
+            let clear = points.find(|&(p, turns)| {
+                (turns - turns.round()).abs() < 0.1
+                    && (t <= tol
+                        || meshes
+                            .iter()
+                            .flat_map(triangles)
+                            .all(|t| are_apart(&[p], &t, reach)))
+            });
+            clear.map(|(_, turns)| turns > 0.5)
+        });
+        if let Some(sides) = sides.collect::<Option<Vec<_>>>() {
+            return Ok(sides.contains(&true));
+        }
+        engulfed = Ok(true);
+    }
+    engulfed
+}
+
+/// A box around the space between the faces that a blend took away and the ones it put in their
+/// place, if their geometry has such a bound here.
+fn changed_space(old: &[&Face], new: &[&Face], replaced: &[(FaceID, Face)]) -> Option<Bounds> {
+    let faces = [old, new].concat();
+    let mut points = Hull::new();
+    for face in old {
+        let replacements = replaced.iter().filter(|(id, _)| *id == face.id());
+        let mut gone: Vec<_> = face.edge_iter().collect();
+        let mut added: Vec<_> = replacements.flat_map(|(_, f)| f.edge_iter()).collect();
+        // Only edges that changed bound the part of the face that came or went.
+        let ids = [&gone, &added].map(|edges| edges.iter().map(Edge::id).collect::<HashSet<_>>());
+        gone.retain(|edge| !ids[1].contains(&edge.id()));
+        added.retain(|edge| !ids[0].contains(&edge.id()));
+        // Of a straight edge that was cut, only the piece cut off does.
+        gone.retain(|edge| {
+            let cut = added.iter().enumerate();
+            let mut cut = cut.filter_map(|(i, rest)| Some((i, moved_ends(edge, rest)?)));
+            let Some((i, ends)) = cut.next() else {
+                return true;
+            };
+            if !ends[0].near(&ends[1]) {
+                points.extend(ends);
+            }
+            added.swap_remove(i);
+            false
+        });
+        let moved = gone.into_iter().chain(added);
+        let across = |edge| across(&faces, face.id(), edge);
+        points.extend(bounded_hull(&face.surface(), moved, across)?);
+    }
+    let kept: HashSet<_> = replaced.iter().map(|(_, face)| face.id()).collect();
+    for face in new.iter().filter(|face| !kept.contains(&face.id())) {
+        points.extend(face_hull(face, |edge| across(&faces, face.id(), edge))?);
+    }
+    Some(points.iter().collect())
+}
+
+/// The other ends of two edges that run along one line from a common end.
+fn moved_ends(old: &Edge, new: &Edge) -> Option<[Point3; 2]> {
+    let (Curve::Line(old), Curve::Line(new)) = (old.curve(), new.curve()) else {
+        return None;
+    };
+    let ends = |line: Line<Point3>| [[line.0, line.1], [line.1, line.0]];
+    ends(old).into_iter().find_map(|[start, end]| {
+        let mut others = ends(new).into_iter();
+        let [_, moved] = others.find(|[other, _]| other.near(&start))?;
+        let (along, way) = ((end - start).normalize(), moved - start);
+        (way.cross(along).magnitude() <= TOLERANCE && way.dot(along) > 0.).then_some([end, moved])
+    })
+}
+
+/// How much of a sphere around `p` the mesh covers, negative where it is seen from its front.
+fn turns_around(mesh: &PolygonMesh, p: Point3) -> f64 {
+    let solid_angle = |triangle: [Point3; 3]| {
+        let [a, b, c] = triangle.map(|corner| corner - p);
+        let [l, m, n] = [a, b, c].map(|v| v.magnitude());
+        let reach = l * m * n + a.dot(b) * n + b.dot(c) * l + c.dot(a) * m;
+        2. * a.dot(b.cross(c)).atan2(reach)
+    };
+    triangles(mesh).map(solid_angle).sum::<f64>() / (2. * TAU)
+}
+
+fn triangles(mesh: &PolygonMesh) -> impl Iterator<Item = [Point3; 3]> + '_ {
+    let corner = |v: StandardVertex| mesh.positions()[v.pos];
+    let triangles = mesh.faces().triangle_iter();
+    triangles.map(move |triangle| triangle.map(corner))
+}
+
+/// The mesh of each face, or why it has none.
+fn meshes(faces: &[&Face], tol: f64) -> Vec<Result<PolygonMesh, Code>> {
+    // An intersection curve may lack a point on its supports where a mesh needs one.
+    let mesh = |shell: Shell| -> Option<Vec<_>> {
+        let resolved = shell.try_mapped(
+            |p| Some(*p),
+            |curve| ResolvedCurve::new(curve, tol),
+            |surface| ResolvedSurface::new(surface, tol),
+        )?;
+        let meshed = resolved.triangulation(tol);
+        let meshes = meshed.face_iter().map(|face| face.surface());
+        Some(meshes.map(|m| m.ok_or(Code::TessellationFailed)).collect())
+    };
+    mesh(faces.iter().copied().cloned().collect()).unwrap_or_else(|| {
+        let alone = faces.iter().map(|&face| mesh(vec![face.clone()].into()));
+        let alone = alone.map(|mesh| mesh.unwrap_or_else(|| vec![Err(Code::ProjectionFailed)]));
+        alone.flatten().collect()
     })
 }
 
@@ -134,18 +511,24 @@ fn close_pairs(faces: &[&Face], first_bevel: usize, gap: f64) -> Vec<(usize, usi
 /// Points around the face, or `None` if its geometry has no such bound here. Faces lie inside the
 /// domains of their surfaces.
 fn face_hull(face: &Face, across: impl Fn(EdgeID) -> Option<Surface>) -> Option<Hull> {
-    let surface = face.surface();
+    bounded_hull(&face.surface(), face.edge_iter(), across)
+}
+
+/// Points around the part of `surface` inside `edges`.
+fn bounded_hull(
+    surface: &Surface,
+    edges: impl Iterator<Item = Edge>,
+    across: impl Fn(EdgeID) -> Option<Surface>,
+) -> Option<Hull> {
     let whole = |surface: &Surface| surface_hull(surface, &Domain::new());
     if !matches!(surface, Surface::Plane(_) | Surface::Extruded(_)) {
-        return whole(&surface);
+        return whole(surface);
     }
     // Through every point of these faces runs a straight line that leaves it at both ends.
-    let edges = face
-        .edge_iter()
-        .map(|edge| curve_hull(&edge.curve()).or_else(|| whole(&across(edge.id())?)));
+    let edges = edges.map(|edge| curve_hull(&edge.curve()).or_else(|| whole(&across(edge.id())?)));
     match edges.collect::<Option<Vec<_>>>() {
         Some(edges) => Some(edges.concat()),
-        None => whole(&surface),
+        None => whole(surface),
     }
 }
 
@@ -543,6 +926,12 @@ impl ParameterDivision2D for ResolvedSurface {
         tol: f64,
     ) -> (Vec<f64>, Vec<f64>) {
         match &self.0 {
+            // A sphere has no division at a tolerance beyond its radius.
+            Surface::Sphere(s) => {
+                let hull = surface_hull(&self.0, &Domain::new());
+                let bounds: Bounds = hull.iter().flatten().collect();
+                s.parameter_division(range, tol.min(bounds.diagonal().magnitude() / 8.))
+            }
             Surface::Extruded(s) => {
                 let curve = ResolvedCurve(s.entity_curve().clone());
                 ExtrudedCurve::by_extrusion(curve, s.extruding_vector())
@@ -710,8 +1099,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn boxes_hold_every_supported_surface() {
+    fn supported_surfaces() -> [Surface; 7] {
         let turned = |profile: Curve| {
             let axis = Vector3::new(1., -1., 2.);
             let turned = RevolutedCurve::by_revolution(profile, Point3::new(1., 2., 0.), axis);
@@ -727,7 +1115,7 @@ mod tests {
         );
         let fillet =
             ApproxFilletSurface::approx_rolling_ball_fillet(&rolling, (0., 1.), 0.01).unwrap();
-        let surfaces: [Surface; 7] = [
+        [
             ExtrudedCurve::by_extrusion(
                 weighted(&wave(1.), WEIGHTS).into(),
                 Vector3::new(1., 2., 3.),
@@ -739,8 +1127,12 @@ mod tests {
             Processor::new(Sphere::new(Point3::new(1., 2., 3.), 4.)).into(),
             turned(wave(1.).into()).into(),
             turned(weighted(&wave(1.), WEIGHTS).into()).into(),
-        ];
-        for surface in surfaces {
+        ]
+    }
+
+    #[test]
+    fn boxes_hold_every_supported_surface() {
+        for surface in supported_surfaces() {
             for surface in [surface.transformed(placement()), surface.inverse(), surface] {
                 let (us, vs) = surface.try_range_tuple();
                 let ((a, b), (c, d)) = (us.unwrap(), vs.unwrap());
@@ -751,6 +1143,52 @@ mod tests {
                 });
                 assert_holds(surface_hull(&surface, &Domain::new()), points);
             }
+        }
+    }
+
+    #[test]
+    fn pieces_hold_every_supported_surface() {
+        for surface in supported_surfaces() {
+            for surface in [surface.transformed(placement()), surface.inverse(), surface] {
+                let (us, vs) = surface.try_range_tuple();
+                let mut pieces = Pieces::Curved(
+                    Box::new(ResolvedSurface(surface.clone())),
+                    vec![(us.unwrap(), vs.unwrap())],
+                );
+                for tol in [3., 0.3, 0.03] {
+                    let parts = pieces.divide(tol);
+                    for (((a, b), (c, d)), extent) in &parts {
+                        let (corners, _) = extent.hull.as_ref().unwrap();
+                        for i in 0..=36 {
+                            let [s, t] = [i / 7, i % 7].map(|k| f64::from(k).min(6.) / 6.);
+                            let p = surface.subs(a + (b - a) * s, c + (d - c) * t);
+                            assert!(!are_apart(&[p], corners, 2. * tol), "{tol} {p:?}");
+                        }
+                    }
+                    // Later divisions start from the parts that are still close.
+                    let close: Vec<_> = (0..parts.len()).map(|i| i % 3 == 0).collect();
+                    pieces.keep(parts, close);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hulls_are_apart_up_to_their_distance() {
+        let block = |low: f64, high: f64| {
+            let ends = [low, high].map(|t| Point3::new(t, t, t));
+            corners(Bounds::from_iter(ends)).collect::<Hull>()
+        };
+        let place = |hull: Hull| -> Hull {
+            let turn = Matrix4::from_axis_angle(Vector3::new(1., 2., -1.).normalize(), Rad(0.7));
+            hull.iter().map(|&p| turn.transform_point(p)).collect()
+        };
+        let (a, b) = (place(block(0., 1.)), place(block(3., 7.)));
+        let distance = 2. * f64::sqrt(3.);
+        assert!(are_apart(&a, &b, 0.99 * distance) && are_apart(&b, &a, 0.99 * distance));
+        assert!(!are_apart(&a, &b, 1.01 * distance) && !are_apart(&b, &a, 1.01 * distance));
+        for other in [block(0.5, 7.), block(0.2, 0.4), block(1., 2.)] {
+            assert!(!are_apart(&a, &place(other), 0.));
         }
     }
 

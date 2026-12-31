@@ -1,5 +1,8 @@
 use super::along_wire::EdgeRadius;
+use super::planar::try_sample_wire;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use std::result::Result;
+use truck_base::diagnostics::{Code, Diagnostic};
 use truck_geometry::prelude::ContactCircle;
 use truck_modeling::*;
 
@@ -14,6 +17,18 @@ struct Crossing {
     uv: Point2,
 }
 
+/// The face whose boundary has an intersection curve without a point at some parameter.
+type Unsampled = Option<usize>;
+
+fn sample(wire: &Wire, tol: f64, face: usize, unsampled: &mut Unsampled) -> Option<Vec<Point3>> {
+    let points = try_sample_wire(wire, tol);
+    if points.is_none() {
+        *unsampled = Some(face);
+    }
+    points
+}
+
+#[allow(clippy::too_many_arguments)]
 fn crossings(
     shell: &Shell,
     face: usize,
@@ -22,6 +37,7 @@ fn crossings(
     selected: &HashSet<EdgeID>,
     normal: Vector3,
     tol: f64,
+    unsampled: &mut Unsampled,
 ) -> Option<Vec<Crossing>> {
     let (parameters, points) = contact.parameter_division(contact.range_tuple(), tol / 4.);
     let mut result = Vec::new();
@@ -30,7 +46,16 @@ fn crossings(
         .filter(|e| !selected.contains(&e.id()))
     {
         let curve = edge.curve();
-        let (bounds, vertices) = curve.parameter_division(curve.range_tuple(), tol / 4.);
+        let division = match &curve {
+            Curve::IntersectionCurve(curve) => {
+                curve.try_parameter_division(curve.range_tuple(), tol / 4.)
+            }
+            curve => Some(curve.parameter_division(curve.range_tuple(), tol / 4.)),
+        };
+        let Some((bounds, vertices)) = division else {
+            *unsampled = Some(face);
+            return None;
+        };
         for (p, t) in points.windows(2).zip(parameters.windows(2)) {
             for (q, s) in vertices.windows(2).zip(bounds.windows(2)) {
                 let (a, b, d) = (p[1] - p[0], q[1] - q[0], q[0] - p[0]);
@@ -50,7 +75,7 @@ fn crossings(
                     curve.range_tuple(),
                     (t[0] + u * (t[1] - t[0]), s[0] + v * (s[1] - s[0])),
                     &exact,
-                    |t| Some(curve.subs(t)),
+                    |t| curve.try_subs(t),
                     |t| {
                         let h = (range.1 - range.0) * 1e-5;
                         let a = (t - h).max(range.0);
@@ -85,11 +110,34 @@ fn crossings(
     Some(result)
 }
 
+/// Continues the contacts of a closed wire across the outer boundary of a planar support, after
+/// trims that do not were `refused`. Returns that error if the contacts do not continue, or
+/// [`Code::ProjectionFailed`] if the boundary of a face they reach cannot be sampled.
 pub(super) fn fillet<R: ScalarFunctionD1>(
     shell: &Shell,
     wire: &Wire,
     radius: R,
     tol: f64,
+    refused: Diagnostic,
+) -> Result<Shell, Diagnostic> {
+    let mut unsampled = None;
+    continue_contacts(shell, wire, radius, tol, &mut unsampled).ok_or_else(|| match unsampled {
+        Some(face) => {
+            let mut error =
+                Diagnostic::new(Code::ProjectionFailed, refused.operation, "sample_boundary");
+            error.context = refused.context;
+            error.face(face)
+        }
+        None => refused,
+    })
+}
+
+fn continue_contacts<R: ScalarFunctionD1>(
+    shell: &Shell,
+    wire: &Wire,
+    radius: R,
+    tol: f64,
+    unsampled: &mut Unsampled,
 ) -> Option<Shell> {
     if !wire.is_cyclic() {
         return None;
@@ -132,8 +180,8 @@ pub(super) fn fillet<R: ScalarFunctionD1>(
         let mut outer = [Vec::new(), Vec::new()];
         for side in 0..2 {
             if let Surface::Plane(plane) = surfaces[side] {
-                outer[side] =
-                    super::planar::sample_wire(&shell[sides[side]].boundaries()[0], tol / 4.);
+                let boundary = &shell[sides[side]].boundaries()[0];
+                outer[side] = sample(boundary, tol / 4., sides[side], unsampled)?;
                 events[side] = crossings(
                     shell,
                     sides[side],
@@ -149,6 +197,7 @@ pub(super) fn fillet<R: ScalarFunctionD1>(
                     &selected,
                     plane.normal(),
                     tol,
+                    unsampled,
                 )?;
             }
         }
@@ -210,7 +259,7 @@ pub(super) fn fillet<R: ScalarFunctionD1>(
     if !changed {
         return None;
     }
-    assemble(shell, &selected, patches, tol)
+    assemble(shell, &selected, patches, tol, unsampled)
 }
 
 fn assemble(
@@ -218,6 +267,7 @@ fn assemble(
     selected: &HashSet<EdgeID>,
     patches: Vec<Patch>,
     tol: f64,
+    unsampled: &mut Unsampled,
 ) -> Option<Shell> {
     let n = patches.len();
     let curves: Vec<[Curve; 2]> = patches
@@ -234,7 +284,8 @@ fn assemble(
         for (side, contact) in contacts.iter().enumerate() {
             let index = patch.sides[side];
             if let std::collections::hash_map::Entry::Vacant(entry) = regions.entry(index) {
-                entry.insert(ContactRegion::new(&shell[index], tol / 4.)?);
+                let sample = |wire: &Wire| sample(wire, tol / 4., index, unsampled);
+                entry.insert(ContactRegion::new(&shell[index], sample)?);
             }
             let points = contact
                 .parameter_division(contact.range_tuple(), tol / 4.)
@@ -349,7 +400,7 @@ fn assemble(
             return None;
         }
         let surface = face.oriented_surface();
-        let loops = order_loops(loops, &surface, tol)?;
+        let loops = order_loops(loops, &surface, |wire| sample(wire, tol, i, unsampled))?;
         faces.push(Face::try_new(loops, surface).ok()?);
     }
     for (i, patch) in patches.into_iter().enumerate() {
@@ -411,11 +462,15 @@ fn reconnect(old: &[Edge], added: &[Edge]) -> Option<Vec<Wire>> {
     Some(loops)
 }
 
-fn order_loops(mut loops: Vec<Wire>, surface: &Surface, tol: f64) -> Option<Vec<Wire>> {
+fn order_loops(
+    mut loops: Vec<Wire>,
+    surface: &Surface,
+    mut sample: impl FnMut(&Wire) -> Option<Vec<Point3>>,
+) -> Option<Vec<Wire>> {
     if let Surface::Plane(plane) = surface {
         let mut outer = None;
         for (i, wire) in loops.iter().enumerate() {
-            let points = super::planar::sample_wire(wire, tol);
+            let points = sample(wire)?;
             let area = super::planar::polygon_area(&points).dot(plane.normal());
             if !super::planar::valid_polygon(&points, plane.normal() * area.signum(), TOLERANCE) {
                 return None;
@@ -429,6 +484,36 @@ fn order_loops(mut loops: Vec<Wire>, surface: &Surface, tol: f64) -> Option<Vec<
         return None;
     }
     Some(loops)
+}
+
+/// Whether the holes of a curved face still lie inside its outer loop after a blend trimmed it to
+/// `new`, as [`valid_boundaries`](super::planar::valid_boundaries) checks on planes. Returns
+/// `false` if a boundary cannot be sampled. Loops that do not close in the parameters, such as
+/// those around a whole cylinder, are not checked.
+pub(super) fn keeps_holes(old: &Face, new: &Face, tol: f64) -> bool {
+    let loops = new.absolute_boundaries().len();
+    if loops < 2 || old.absolute_boundaries().len() != loops {
+        return true;
+    }
+    let mut sampled = true;
+    let mut region = |face: &Face| {
+        ContactRegion::new(face, |wire| {
+            let points = try_sample_wire(wire, tol);
+            sampled &= points.is_some();
+            points
+        })
+    };
+    let Some((old, new)) = region(old).zip(region(new)) else {
+        return sampled;
+    };
+    let normal = Vector3::unit_z();
+    let Some(outer) = super::planar::outer_loop(&old.loops, normal) else {
+        return true;
+    };
+    let held = |region: &ContactRegion, i: usize| {
+        super::planar::contained(&region.loops[i], &region.loops[outer], normal, TOLERANCE)
+    };
+    (0..loops).all(|i| i == outer || held(&new, i) || !held(&old, i))
 }
 
 struct ContactRegion {
@@ -447,14 +532,14 @@ fn unwrap_parameters(surface: &Surface, mut uv: Point2, reference: Point2) -> Po
 }
 
 impl ContactRegion {
-    fn new(face: &Face, tol: f64) -> Option<Self> {
+    fn new(face: &Face, mut sample: impl FnMut(&Wire) -> Option<Vec<Point3>>) -> Option<Self> {
         let surface = face.oriented_surface();
         let mut loops = Vec::new();
         let mut reference = None;
         for boundary in face.boundaries() {
             let mut points = Vec::new();
             let mut hint = reference;
-            for point in super::planar::sample_wire(&boundary, tol) {
+            for point in sample(&boundary)? {
                 let uv = Point2::from(surface.search_parameter(point, hint, 100)?);
                 let uv = hint.map_or(uv, |hint| {
                     unwrap_parameters(&surface, uv, Point2::from(hint))
@@ -535,7 +620,7 @@ mod tests {
             Point2::new(6.32, 0.4),
         ]);
         let face = Face::new(vec![outer, hole], surface.clone());
-        let region = ContactRegion::new(&face, 0.0001).unwrap();
+        let region = ContactRegion::new(&face, |wire| try_sample_wire(wire, 0.0001)).unwrap();
         for (u, v, expected) in [
             (6.1, 0.5, true),
             (6.4, 0.5, true),

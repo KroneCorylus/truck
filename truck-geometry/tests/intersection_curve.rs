@@ -143,3 +143,33 @@ fn a_misleading_hint_can_return_a_triple_that_does_not_name_its_point() {
          the checks in truck-shapeops that guard against it can be reconsidered"
     );
 }
+
+/// A circle over a line that touches it. Its derivatives grow without bound towards the end of
+/// the line, where the circle turns away from it.
+#[test]
+fn derivatives_where_the_curve_turns_away_from_its_leader() {
+    let placement = Matrix4::from_translation(Vector3::new(1., -1., 2.))
+        * Matrix4::from_axis_angle(Vector3::new(1., 2., 3.).normalize(), Rad(0.7));
+    let place = |x: f64, y: f64, z: f64| placement.transform_point(Point3::new(x, y, z));
+    let axis = |v: Vector3| placement.transform_vector(v);
+    let origin = place(0., 0., 0.);
+    let floor = Plane::new(origin, place(1., 0., 0.), place(0., 1., 0.));
+    let wall = RevolutedCurve::by_revolution(
+        Line(place(1., 0., -1.), place(1., 0., 1.)),
+        origin,
+        axis(Vector3::unit_z()),
+    );
+    let circle = IntersectionCurve::new(floor, wall, Line(place(0., 1., 0.), place(1., 1., 0.)));
+    for gap in [0.5, 1e-3, 1e-6, 1e-8, 2.3e-9, 4.7e-10] {
+        let x: f64 = 1. - gap;
+        let y = (1. - x * x).sqrt();
+        let ders = circle.ders(2, x);
+        for (der, expected) in [(ders[1], -x / y), (ders[2], -1. / y.powi(3))] {
+            let actual = der.dot(axis(Vector3::unit_y()));
+            assert!(
+                (actual / expected - 1.).abs() < 1e-5,
+                "{gap}: {actual} {expected}"
+            );
+        }
+    }
+}

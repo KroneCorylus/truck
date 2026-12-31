@@ -695,7 +695,20 @@ fn fillet_impl(
                     {
                         let h = (radius + radius / angle.0.cos()) / angle.0.tan();
                         let c = apex + axis * h - n * radius;
-                        (c, c + radius * cone_normal(cone, c), c + radius * n)
+                        let cone_point = c + radius * cone_normal(cone, c);
+                        let other = incident
+                            .iter()
+                            .find(|&&i| i != k && data.sides[i].contains(&f))
+                            .map(|&i| &data.original_edges[i])
+                            .ok_or_else(|| error(Code::UnsupportedTopology))?;
+                        let ends = other.back().point() - other.front().point();
+                        let away = if other.front() == vertex { ends } else { -ends };
+                        // The terminal beside a concave axis continues on the opposite meridian.
+                        let lateral = away - axis * away.dot(axis);
+                        if lateral.dot(cone_point - apex) <= 0. {
+                            return Err(error(Code::UnsupportedGeometry));
+                        }
+                        (c, cone_point, c + radius * n)
                     } else {
                         return Err(error(Code::UnsupportedGeometry));
                     }

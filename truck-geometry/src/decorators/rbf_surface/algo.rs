@@ -37,7 +37,7 @@ where
     /// ```
     pub fn contact_circle(&self, t: f64) -> Option<ContactCircle> {
         let hints = self.search_hints()?;
-        let poc = (self.edge_curve.subs(t), self.edge_curve.der(t));
+        let poc = (self.edge_curve.try_subs(t)?, self.edge_curve.der(t));
         let radius = self.radius.subs(t);
         ContactCircle::try_new(poc, t, &self.surface0, &self.surface1, radius, hints).or_else(
             || {
@@ -58,8 +58,11 @@ where
                     if v == t {
                         continue;
                     }
+                    let Some(p) = self.edge_curve.try_subs(v) else {
+                        continue;
+                    };
                     if let Some(seed) = ContactCircle::try_new(
-                        (self.edge_curve.subs(v), self.edge_curve.der(v)),
+                        (p, self.edge_curve.der(v)),
                         v,
                         &self.surface0,
                         &self.surface1,
@@ -663,6 +666,31 @@ impl std::ops::Sub<PointVector3> for PointVector3 {
     }
 }
 
+/// Newton step of the contact parameters `(u, v)`, as its value and its rate along the edge, that
+/// moves the ball center to `c_next`. `r` and `r_der` are the signed radius and its rate, and
+/// `speed` is that of the edge curve.
+///
+/// The center only moves within the tangent plane of the offset surface, so the normal component
+/// of the step is its rounding error. It is no longer small where the offset surface is singular,
+/// such as the axis of a cylinder that the ball fills. The step is then lost, and this returns
+/// `None`.
+fn contact_step(
+    surface: &impl ParametricSurface3D,
+    (u, v): (f64, f64),
+    (p, uder, vder, n): (Point3, Vector3, Vector3, Vector3),
+    (r, r_der): (f64, f64),
+    c_next: PointVector3,
+    speed: f64,
+) -> Option<VectorVector3> {
+    let mat = Matrix3::from_cols(
+        uder + r * surface.normal_uder(u, v),
+        vder + r * surface.normal_vder(u, v),
+        n,
+    );
+    let step = mat.invert()? * (c_next - PointVector3(p + r * n, r_der * n));
+    (step.0.z.so_small() && step.1.z.abs() <= TOLERANCE * speed).then_some(step)
+}
+
 impl<C, S0, S1, R> SearchParameter<D2> for RbfSurface<C, S0, S1, R>
 where
     C: ParametricCurve3D + SearchNearestParameter<D1, Point = Point3>,
@@ -750,25 +778,23 @@ where
                 mat.invert()? * PointVector3(c_next0, c_next1)
             };
 
-            let duv0 = {
-                let mat = Matrix3::from_cols(
-                    uder0 + r * surface0.normal_uder(u0, v0),
-                    vder0 + r * surface0.normal_vder(u0, v0),
-                    n0,
-                );
-                mat.invert()? * (c_next - PointVector3(p0 + r * n0, r_der * n0))
-            };
-            debug_assert!(duv0.0.z.so_small() && duv0.1.z.so_small(), "{duv0:?}");
+            let duv0 = contact_step(
+                surface0,
+                (u0, v0),
+                (p0, uder0, vder0, n0),
+                (r, r_der),
+                c_next,
+                der.magnitude(),
+            )?;
 
-            let duv1 = {
-                let mat = Matrix3::from_cols(
-                    uder1 + r * surface1.normal_uder(u1, v1),
-                    vder1 + r * surface1.normal_vder(u1, v1),
-                    n1,
-                );
-                mat.invert()? * (c_next - PointVector3(p1 + r * n1, r_der * n1))
-            };
-            debug_assert!(duv1.0.z.so_small() && duv1.1.z.so_small(), "{duv1:?}");
+            let duv1 = contact_step(
+                surface1,
+                (u1, v1),
+                (p1, uder1, vder1, n1),
+                (r, r_der),
+                c_next,
+                der.magnitude(),
+            )?;
 
             let dp0 = Matrix3::from_cols(uder0, vder0, n0) * duv0;
             let dp1 = Matrix3::from_cols(uder1, vder1, n1) * duv1;
@@ -889,7 +915,10 @@ where
         } = self;
         let hints = self.search_hints()?;
         let (mut t, mut s, mut w) = (edge_hint, adjacent_hint, 0.0);
-        let mut c = seed.map_or_else(|| edge_curve.subs(t), ContactCircle::center);
+        let mut c = match seed {
+            Some(cc) => cc.center(),
+            None => edge_curve.try_subs(t)?,
+        };
         let ((mut u0, mut v0), (mut u1, mut v1)) = match seed {
             Some(cc) => (cc.contact_point0().uv.into(), cc.contact_point1().uv.into()),
             None => (
@@ -904,6 +933,8 @@ where
         };
 
         for _i in 0..=trials {
+            // An intersection curve may have no point where a step leads.
+            edge_curve.try_subs(t).and(adjacent_curve.try_subs(s))?;
             let cders = edge_curve.ders(2, t);
             let (p, der, der2) = (Point3::from_vec(cders[0]), cders[1], cders[2]);
 
@@ -934,25 +965,23 @@ where
                 mat.invert()? * PointVector3(c_next0, c_next1)
             };
 
-            let duv0 = {
-                let mat = Matrix3::from_cols(
-                    uder0 + r * surface0.normal_uder(u0, v0),
-                    vder0 + r * surface0.normal_vder(u0, v0),
-                    n0,
-                );
-                mat.invert()? * (c_next - PointVector3(p0 + r * n0, r_der * n0))
-            };
-            debug_assert!(duv0.0.z.so_small() && duv0.1.z.so_small(), "{duv0:?}");
+            let duv0 = contact_step(
+                surface0,
+                (u0, v0),
+                (p0, uder0, vder0, n0),
+                (r, r_der),
+                c_next,
+                der.magnitude(),
+            )?;
 
-            let duv1 = {
-                let mat = Matrix3::from_cols(
-                    uder1 + r * surface1.normal_uder(u1, v1),
-                    vder1 + r * surface1.normal_vder(u1, v1),
-                    n1,
-                );
-                mat.invert()? * (c_next - PointVector3(p1 + r * n1, r_der * n1))
-            };
-            debug_assert!(duv1.0.z.so_small() && duv1.1.z.so_small(), "{duv1:?}");
+            let duv1 = contact_step(
+                surface1,
+                (u1, v1),
+                (p1, uder1, vder1, n1),
+                (r, r_der),
+                c_next,
+                der.magnitude(),
+            )?;
 
             let (contact, normal, dp) = if SIDE == 0 {
                 (p0, n0, Matrix3::from_cols(uder0, vder0, n0) * duv0)

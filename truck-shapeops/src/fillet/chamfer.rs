@@ -472,6 +472,10 @@ where
     let count = if extent.follows_supports() {
         65
     } else {
+        if extent == ContactExtent::Cap {
+            // An intersection curve may have no points on its extensions.
+            algo::curve::try_parameter_division(edge, (t0, t1), tol)?;
+        }
         edge.parameter_division((t0, t1), tol)
             .0
             .len()

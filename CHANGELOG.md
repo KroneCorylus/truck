@@ -6,6 +6,55 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Fillet edges that meet at corners between curved supports, such as an ellipsoid,
+  a cone or a spline wall. Two selected edges beside an unselected one meet in a
+  crease. Where all three edges are selected, the ball rolls around the round of
+  the opposite sense, or stands still and leaves a part of a sphere. Rounds on
+  some of the edges at a corner between more than three planes meet in creases
+  too, for example two neighboring ridges of a pyramid, which used to return
+  `UnsupportedTopology`.
+- Fillet along edges whose contacts leave a support at the end of the chain: past
+  the apex of a cone, past the end of a seam that leads to the round, or beside
+  the seam of a closed wall. Together with the corners above this builds
+  `blend/simple/{H3,H5,H9,I4,I8}`, `blend/tolblend_simple/{D3,D5}`,
+  `bugs/modalg_5/bug25657_1` and `bugs/modalg_7/bug30940_{2,4,5,6}`. The
+  comparison with OCCT still fails for H9, I4, D3 and D5.
+- Search a `NurbsSurface` without a hint from the other end of its domain when
+  the search leaves the domain beside a seam. It used to return parameters
+  outside the domain, or nothing, for points on the surface.
+- Reject solid fillets that cut into a face they share no vertex with, such as
+  the wall of a pocket or a cavity, as chamfers already do. Reject fillets and
+  chamfers that take away all the material around a cavity, or that fill the
+  space around an island inside one. They used to return a boundary outside the
+  body, or inside its material. Every public solid blend now returns
+  `OutsideNeighbour` at `validate_clearance`.
+- Reject solid fillets and chamfers that trim a curved wall past a hole in it,
+  with `OutsideNeighbour` at `validate_trims` as on planar walls. They used to
+  leave the hole outside the body.
+- Compare a new blend face with the whole surface of a face whose boundary
+  cannot be sampled, and return `ProjectionFailed` at `sample_boundary` only if
+  they come within a few tolerances. Chamfers used to return `OutsideNeighbour` at `validate_clearance`,
+  also when they were clear of that face. A face that cannot be tessellated
+  gives `TessellationFailed` at `validate_clearance`.
+- Return `BlendConstructionFailed` from builds with debug assertions when a
+  rolling ball has the radius of the cylinder it touches, as in a fillet that
+  fills the bottom of a blind hole or domes a boss. They panicked in
+  `RbfSurface::search_contact_cross_point`, also for slightly smaller balls that
+  release builds fillet correctly. Release builds return the same solids as
+  before.
+- `IntersectionCurve::ders` no longer panics in builds with debug assertions
+  where the derivatives grow without bound, as they do where a section turns
+  away from its leader. The check now allows for the rounding of the derivative.
+- Return `ProjectionFailed` at `sample_boundary` when a solid fillet or chamfer
+  needs an edge on an intersection curve without a point at some parameter: a
+  selected edge, one that ends on it, or a boundary that a contact runs onto or
+  that tells the sides of a spline seam apart. These used to panic. So did every
+  edge fillet and chamfer of a block with such an edge anywhere; blends that do
+  not need it now build or return a diagnostic. The generic shell functions do
+  not check their edges and can still panic.
+- Return `BlendConstructionFailed` at `find_contact` when a chamfer or fillet
+  along a rim cut by a Boolean needs points beyond the end of an arc. This used
+  to panic, for example for a chamfer of 2 around a pocket of radius 1.2.
 - Chamfer connected edges on smooth spline supports when each corner has at most
   two selected edges and all its edges are convex. Bevels follow the original
   supports past the corner, with equal, unequal or per-face distances.
@@ -36,14 +85,12 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
   such as the wall of a blind pocket or a cavity. They used to return a
   self-intersecting solid. Every public solid chamfer now returns
   `OutsideNeighbour` at `validate_clearance`. Faces that share a vertex with the
-  bevel, cavities wholly inside the removed material, fillets and the generic
-  shell chamfers are not checked.
+  bevel and the generic shell chamfers are not checked.
 - Return `ProjectionFailed` at `sample_boundary` when a chamfer has to trim a
   planar face whose boundary holds an intersection curve without a point at some
   parameter. This used to panic with "unresolved intersection". So did
   `try_fillet_solid_edges_with_radii` where such a curve bounds a round of a
-  selection with a crease, and it now returns the same diagnostic. Some fillet
-  paths still sample such boundaries without a diagnostic.
+  selection with a crease, and it now returns the same diagnostic.
 - Add `try_fillet_solid_edges_with_history` and
   `try_chamfer_solid_edges_with_history`. They map each round or bevel to its
   selected edge, whether or not a support face disappears, and leave out faces

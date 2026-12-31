@@ -1353,7 +1353,7 @@
         "freeform"
       ],
       "occt_scope": "Generic numerical construction extends beyond analytic special cases.",
-      "truck_scope": "Plane/sphere circular rims now have independent validation for both meridian slopes, exterior/cavity orientation, exact Sphere/revolved-circle/NURBS representations, rigid transforms, reversed wires, G1, radius, volume, closed mesh, history and STEP. General cylinder/cylinder, toroidal and freeform support intersections remain unverified. Constant-radius plane/NURBS spline-pipe rims now also have independent contact, volume and STEP checks at two radii, with scaling and reversal. Open spherical-meridian fillets ending at a parameter pole now have original-scale, transformed/reversed, radius/normal, independent-volume and STEP regressions. Complete-circle toroidal inputs E5/E9 now retain consistent boundaries, independent material volume, closed meshes and STEP orientation; this does not establish all requested torus fillets. Captured torus cases E5/E7/F2 also construct with valid STEP and bidirectional sampled distances below 0.000024; other torus construction and corner cases remain open. Periodic torus inputs J3/J4/J5 now retain consistent closed geometry, independent volume and STEP round trips, including J3 original scale and rigid transformations; captured J3/J4/J5 blends now construct with valid STEP and bidirectional sampled distances below 0.000046.",
+      "truck_scope": "Plane/sphere circular rims now have independent validation for both meridian slopes, exterior/cavity orientation, exact Sphere/revolved-circle/NURBS representations, rigid transforms, reversed wires, G1, radius, volume, closed mesh, history and STEP. General cylinder/cylinder, toroidal and freeform support intersections remain unverified. Constant-radius plane/NURBS spline-pipe rims now also have independent contact, volume and STEP checks at two radii, with scaling and reversal. Open spherical-meridian fillets ending at a parameter pole now have original-scale, transformed/reversed, radius/normal, independent-volume and STEP regressions. Complete-circle toroidal inputs E5/E9 now retain consistent boundaries, independent material volume, closed meshes and STEP orientation; this does not establish all requested torus fillets. Captured torus cases E5/E7/F2 also construct with valid STEP and bidirectional sampled distances below 0.000024; other torus construction and corner cases remain open. Periodic torus inputs J3/J4/J5 now retain consistent closed geometry, independent volume and STEP round trips, including J3 original scale and rigid transformations; captured J3/J4/J5 blends now construct with valid STEP and bidirectional sampled distances below 0.000046. The concave rim between an ellipsoid and a cone, and rounds between either of them and a plane, are checked against the rolling ball.",
       "evidence": [
         {
           "repo": "occt",
@@ -1545,6 +1545,12 @@
           "repo": "truck",
           "path": "truck-shapeops/tests/imported_spherical_pcurves.rs",
           "find": "fn hemisphere_box_union_import_preserves_closed_material_and_step",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/rolled_corners.rs",
+          "find": "fn rounds_meet_at_and_around_the_pole_of_an_ellipsoid",
           "role": "test"
         }
       ],
@@ -2064,7 +2070,7 @@
         "periodic-seam"
       ],
       "occt_scope": "Closed/tangent states, periodic surface handling and seam-related regressions, including expected failures.",
-      "truck_scope": "Cylinder rims and displaced longitudinal seams on a closed spline pipe have solid and STEP regressions. The spline case preserves a consistent contact parameter branch without requiring declared surface periodicity, including reversal and independent edge reparameterization. Broader torus and seam/termination interactions remain unverified. Separate open or closed tangent contours can be rounded atomically in one equal-radius selection, including shared original supports; later components may not change earlier generated fillets.",
+      "truck_scope": "Cylinder rims and displaced longitudinal seams on a closed spline pipe have solid and STEP regressions. The spline case preserves a consistent contact parameter branch without requiring declared surface periodicity, including reversal and independent edge reparameterization. Broader torus and seam/termination interactions remain unverified. Separate open or closed tangent contours can be rounded atomically in one equal-radius selection, including shared original supports; later components may not change earlier generated fillets. A round on the seam of a closed spline wall meets the rims at both ends of the seam.",
       "evidence": [
         {
           "repo": "occt",
@@ -2125,6 +2131,12 @@
           "path": "truck-benchmarks/results/2026-10-20-shared-fillet-contours/REPORT.md",
           "find": "# Separate open fillet contours and shared supports",
           "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/rolled_corners.rs",
+          "find": "fn rounds_meet_on_the_seam_of_a_closed_wall",
+          "role": "test"
         }
       ],
       "required_outcome": "Complete a closed blend without gaps or invalid topology, regardless of where periodic seams lie.",
@@ -2170,7 +2182,7 @@
         "fillet"
       ],
       "occt_scope": "Shell input and explicit free-boundary endpoint state.",
-      "truck_scope": "Generic face/shell functions exist, while the app uses solid wrappers requiring closed output.",
+      "truck_scope": "Generic face and shell functions exist, while the app uses solid functions that require closed output. Two-face fillets that end on a free boundary build, but no test measures the result. The 96 shell captures are in scope and counted apart from the solids. They use 44 distinct input shapes: 94 captures start from 42 open shells and two from one closed shell each. The replay accepts only solids, so none has a result.",
       "evidence": [
         {
           "repo": "occt",
@@ -2571,7 +2583,7 @@
         "torus"
       ],
       "occt_scope": "Concavity states distinguish same-side and opposite-side corner configurations.",
-      "truck_scope": "Toroidal fillet patches require the rim face perpendicular to both walls; some remaining mixed combinations reject. Chamfers have planar transitions.",
+      "truck_scope": "Where three selected edges with one of the opposite sense meet, that edge is rounded first and the ball rolls around its end, also between curved supports. Exact toroidal patches are used where the rim face is perpendicular to both walls. Other mixed combinations, subsets and oblique angles are unverified, and some are rejected. Chamfers have planar transitions.",
       "evidence": [
         {
           "repo": "occt",
@@ -2626,6 +2638,12 @@
           "path": "truck-benchmarks/results/2026-10-22-open-chamfer-terminals/REPORT.md",
           "find": "# Open chamfer contacts and cylindrical terminals",
           "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/rolled_corners.rs",
+          "find": "fn rounds_meet_at_and_around_the_pole_of_an_ellipsoid",
+          "role": "test"
         }
       ],
       "required_outcome": "Construct valid transitions where convex and concave blends meet, including oblique support configurations.",
@@ -2647,7 +2665,7 @@
         "chamfer"
       ],
       "occt_scope": "General n-corner construction exists, with documented and implementation limitations. An independent OCCT 7.9.3 pyramid chamfer probe succeeds for one through four selected ridges, including the opposite pair, but constructs different corner geometry for adjacent selections.",
-      "truck_scope": "Convex planar vertices with all incident edges selected now support exact equal-radius spherical corners when their inward-offset planes share one center; four-, five-, six- and eight-edge pyramids are tested. Four unequal rounds at a corner of a convex planar solid close with a convex patch checked at sample points, though some narrow corners still fail. Other inconsistent offsets and partially selected high-valence fillets remain unsupported. Pyramid chamfers with one through four selected ridges, including opposite pairs, use valid mitered bevels. OCCT uses different curved corner patches on the paired adjacent-chamfer and all-ridge-fillet fixtures.",
+      "truck_scope": "Convex planar vertices with all incident edges selected now support exact equal-radius spherical corners when their inward-offset planes share one center; four-, five-, six- and eight-edge pyramids are tested. Four unequal rounds at a corner of a convex planar solid close with a convex patch checked at sample points, though some narrow corners still fail. Equal rounds on some of the ridges of an apex meet in creases; one ridge alone of a pyramid with four fails, and selecting every ridge of an apex whose offset planes share no center is unsupported. Pyramid chamfers with one through four selected ridges, including opposite pairs, use valid mitered bevels. OCCT uses different curved corner patches on the paired adjacent-chamfer and all-ridge-fillet fixtures. OCCT also fills the apex where only some ridges are rounded.",
       "evidence": [
         {
           "repo": "occt",
@@ -2708,6 +2726,18 @@
           "path": "audits/fillet-chamfer/probes/high_valence_fillets_occt.txt",
           "find": "OCCT 7.9.3",
           "role": "reference-result"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/high_valence_fillets.rs",
+          "find": "fn rounds_on_some_ridges_of_an_apex_meet_in_creases",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/r11_corners.rs",
+          "find": "fn adjacent_pyramid_ridges_round_into_a_crease",
+          "role": "test"
         }
       ],
       "required_outcome": "Join four or more interacting blends at a vertex when the requested configuration has a valid solution.",
@@ -2715,7 +2745,8 @@
         "One through four pyramid ridges, including both adjacent and opposite pairs, pass for setbacks 0.2 and 1.2 before/after rigid transforms, with independent bevel-plane equations, integrated analytic volume, closed topology and mesh, convexity, face history, reversed selection order, immutable input and STEP. The old UnsupportedTopology chamfer assertion failed because construction already succeeded; it is replaced by the stronger valid-solid contract, retaining the unsupported fillet diagnostic. No construction or diagnostic code changed. Derivations are in truck-shapeops/tests/R11.md.",
         "Independent paired probe: installed OCCT 7.9.3 produces valid single solids with the requested bevel planes in all ten pyramid cases. Single-ridge and opposite-pair volumes match the analytic Truck miter construction; adjacent, three- and four-ridge cases add a face and remove extra material. This records a corner-geometry difference, not an invalid OCCT output or absence of Truck chamfer support. See audits/fillet-chamfer/probes/README.md. The 1,026 inventoried upstream cases remain unexecuted.",
         "Equal-radius ridge fillets pass on regular pyramids with 4, 5, 6 and 8 sides at radii 0.2 and 1.2, before/after rigid transforms. Checks include exact independent volume, geometric consistency, topology, mesh closure, requested sphere radius/center, G1 contact, selection-order independence, face-history counts, immutable input, STEP, and cuts through a four-edge spherical corner. All eight edges of a square pyramid also pass with a separate Steiner-volume reference. The original all-edge rejection test now asserts the stronger supported contract. Incompatible offset planes and excessive radii return diagnostics without input changes.",
-        "Independent OCCT 7.9.3 probe succeeds with valid single solids in all eight regular-pyramid fillet cases. Its corner patches are not analytic spheres and integrated volumes differ from the exact spherical construction. This establishes shared task support within the tested dimensions, not identical corner geometry or complete continuity/robustness parity. The 1,026 inventoried upstream cases remain unexecuted."
+        "Independent OCCT 7.9.3 probe succeeds with valid single solids in all eight regular-pyramid fillet cases. Its corner patches are not analytic spheres and integrated volumes differ from the exact spherical construction. This establishes shared task support within the tested dimensions, not identical corner geometry or complete continuity/robustness parity. The 1,026 inventoried upstream cases remain unexecuted.",
+        "In the replay of 2026-12-31 blend/tolblend_simple D3 and D5 build but do not pass, at 0.64 and 1.03 from OCCT. Their volumes are within 1e-6 (absolute) of a numerical estimate for the pyramid with creased rounds, 29084.36766 and 29111.63332, extrapolated from cuts by up to 192 planes per round. Tangent and chord planes, which bound the volume from either side, extrapolate to the same values within 1e-7. OCCT's volumes are smaller by about 0.9 and 2.3, and at sampled points its patches at the apex leave the rolling ball by up to 1.3 and 0.41."
       ]
     },
     {
@@ -2728,7 +2759,7 @@
         "fillet"
       ],
       "occt_scope": "Constrained patch filling after intersection of blend strips.",
-      "truck_scope": "Exact special junctions exist; generic chain construction does not join several fillets at a vertex. Chamfers on smooth spline supports may meet at convex trivalent corners with at most two selected edges.",
+      "truck_scope": "At corners of three edges the ball also rolls between cylinder walls, cones, an ellipsoid and a closed spline wall: two selected edges beside an unselected one meet in a crease, three of one sense close with part of a sphere, and a selected edge of the opposite sense is rounded first. Corners of more than three faces with a curved support are unsupported or unverified. Chamfers on smooth spline supports may meet at convex trivalent corners with at most two selected edges.",
       "evidence": [
         {
           "repo": "occt",
@@ -2745,7 +2776,7 @@
         {
           "repo": "truck",
           "path": "truck-shapeops/src/fillet/modeling.rs",
-          "find": "Other mixed junctions",
+          "find": "The ball rolls through other corners of three edges",
           "role": "implementation"
         },
         {
@@ -2801,6 +2832,30 @@
           "path": "truck-benchmarks/results/2026-10-22-torus-corners/REPORT.md",
           "find": "# Toroidal support corners with planar terminations",
           "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/rolled_corners.rs",
+          "find": "fn rims_of_curved_walls_meet_at_corners",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/rolled_corners.rs",
+          "find": "fn a_ball_stands_still_where_three_rounds_meet_on_a_cone",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/rolled_corners.rs",
+          "find": "fn rounds_meet_at_and_around_the_pole_of_an_ellipsoid",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/rolled_corners.rs",
+          "find": "fn rounds_meet_on_the_seam_of_a_closed_wall",
+          "role": "test"
         }
       ],
       "required_outcome": "Close multi-blend corners on general curved supports with valid contact and continuity, independent of patch construction method.",
@@ -2813,7 +2868,8 @@
         "At 569d5e3d, separate components combine supported planar corners with tangent curved rims while retaining selection and generated-face interference guards. Two identical-source parent-failing regressions; 24 procedural variants, one rejection and two imported selection orders. 463 shapeops/119 STEP/72 replay/13 capture, Clippy/smoke and native checks pass. Clean capture 470/436: Q2 gains a limited pass; all 469 prior successes exactly unchanged.",
         "At 98af2566, three-edge sphere/two-plane corners use exact spherical and toroidal surfaces with remote planar trims. Two identical-source parent-failing regressions; 36 procedural operations, nine rejections, six normalized imported selections and three original-scale replays. 465 shapeops/119 STEP/73 replay/13 capture, Clippy/smoke and native checks pass. Clean capture 473/437: D5/D9/E4 construct, only D5 gains a limited pass; all 470 prior successes exactly unchanged. D9/E4 reference and integration discrepancies remain explicit.",
         "At 67ac586b, three-edge cone/two-plane corners use an exact sphere, cap tori and fitted hyperbolic-center rounds with remote planar trims. Two identical-source parent-failing regressions; 48 procedural operations, eight rejections, eight normalized imported selections and four original-scale replays. 467 shapeops/119 STEP/74 replay/13 capture, Clippy/smoke and native checks pass. Clean capture 477/437: C2/C6/C8/D1 construct, all four remain comparison discrepancies; all 473 prior successes exactly unchanged. Native corner discrepancies remain explicit.",
-        "At 066b4880, three-edge torus/two-plane convex corners use an exact sphere, cap tori and fitted minor-angle rolling contacts with remote planar trims. Two identical-source parent-failing regressions;36proceduraloperations,7rejections,6normalized imported selections and3original-scale replays.469shapeops/119STEP/75replay/13capture,Clippy/smoke andnativechecks pass. Clean capture 480/437: E6/E8/F3 construct, allremaincomparison discrepancies; all477prior successes exactlyunchanged. NonconvexF3material independentlyintegrated; F1mixedjunction remainsunsupported."
+        "At 066b4880, three-edge torus/two-plane convex corners use an exact sphere, cap tori and fitted minor-angle rolling contacts with remote planar trims. Two identical-source parent-failing regressions;36proceduraloperations,7rejections,6normalized imported selections and3original-scale replays.469shapeops/119STEP/75replay/13capture,Clippy/smoke andnativechecks pass. Clean capture 480/437: E6/E8/F3 construct, allremaincomparison discrepancies; all477prior successes exactlyunchanged. NonconvexF3material independentlyintegrated; F1mixedjunction remainsunsupported.",
+        "The release replay of 2026-12-31, with the changes after 641434c6, covers all 648 exact-knot captures. Of the 560 solids, 553 build and 490 pass the limited comparison, up from 541 and 482. blend/simple H3, H5 and I8, bug25657_1 and bug30940_2, 4, 5 and 6 are new passes. H9 and I4 build but do not pass, at 1.31 and 0.40 from OCCT, whose corner patches leave the rolling ball by up to 8.2 and 10.0 at sampled points. Truck's rounds follow it within 1.2e-5 there. That check covers the faces and not where they are trimmed. blend/complex/G9 capture 002 and blend/simple/X1 capture 002 still fail."
       ]
     },
     {
@@ -2825,7 +2881,7 @@
         "degenerate"
       ],
       "occt_scope": "Singular corners and degenerate boundaries are explicitly represented.",
-      "truck_scope": "Equal-radius sequential rims on perpendicular planar and analytic cylindrical walls support collapsed spherical contacts, including representation-proven procedural cylinders and closed contours. Mixed collapsing/regular convex cylindrical corners retain exact spherical/torus support. Nearly equal radii leave a short arc or a single vertex on the cap where the ball reaches the whole corner within TOLERANCE. Full cap consumption is rejected with BlendConstructionFailed, and folded offsets remain unsupported.",
+      "truck_scope": "Equal-radius sequential rims on perpendicular planar and analytic cylindrical walls support collapsed spherical contacts, including representation-proven procedural cylinders and closed contours. Mixed collapsing/regular convex cylindrical corners retain exact spherical/torus support. Nearly equal radii leave a short arc or a single vertex on the cap where the ball reaches the whole corner within TOLERANCE. Full cap consumption is rejected with BlendConstructionFailed, and folded offsets remain unsupported. Rounds that meet at a corner may have contacts that run past the apex of a cone or through the pole of an ellipsoid.",
       "evidence": [
         {
           "repo": "occt",
@@ -2861,6 +2917,18 @@
           "repo": "truck",
           "path": "truck-benchmarks/results/2026-10-20-mixed-collapsed-contacts/REPORT.md",
           "find": "# Mixed collapsing and regular cylindrical rim corners",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/rolled_corners.rs",
+          "find": "fn a_ball_stands_still_where_three_rounds_meet_on_a_cone",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/rolled_corners.rs",
+          "find": "fn rounds_meet_at_and_around_the_pole_of_an_ellipsoid",
           "role": "test"
         }
       ],
@@ -2979,7 +3047,7 @@
         "fillet"
       ],
       "occt_scope": "Walking uses domains, restrictions and endpoint intersections; boundary crossing has limitations.",
-      "truck_scope": "Some neighboring patch traversal works; planar contacts approaching holes are rejected. Dense trim loops use conservative projected segment bounds and cached point projection while retaining the sampled contact and clearance predicates. Q4 now continues contacts across a planar outer trim onto a tangent curved support and reconnects the resulting face loops; continued contacts are checked against periodic trimmed domains and holes.",
+      "truck_scope": "Some neighboring patch traversal works; planar contacts approaching holes are rejected. Dense trim loops use conservative projected segment bounds and cached point projection while retaining the sampled contact and clearance predicates. Q4 now continues contacts across a planar outer trim onto a tangent curved support and reconnects the resulting face loops; continued contacts are checked against periodic trimmed domains and holes. Solid blends that trim a curved wall past a hole are rejected. Walls whose outer loop does not close in the surface parameters, such as an unsplit cylinder, are not checked. A seam that leads to the round is continued to reach it; seams from other sides are rejected.",
       "evidence": [
         {
           "repo": "occt",
@@ -3064,6 +3132,24 @@
           "path": "audits/fillet-chamfer/capture/2026-10-12-exact-joins/REPORT.md",
           "find": "The full run",
           "role": "executed-capture"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/blend_clearance.rs",
+          "find": "fn no_blend_cuts_through_a_hole_of_a_curved_wall",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/blend_clearance.rs",
+          "find": "fn blends_keep_holes_of_a_curved_wall_below_the_contact",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/rolled_corners.rs",
+          "find": "fn a_round_ends_on_the_seam_of_a_split_face",
+          "role": "test"
         }
       ],
       "required_outcome": "Handle blend contacts that reach trim boundaries or holes, producing the intended material boundary or an accurate geometric rejection.",
@@ -3087,7 +3173,7 @@
         "self-intersection"
       ],
       "occt_scope": "Local walking and topology construction do not establish universal collision correctness.",
-      "truck_scope": "Every public solid chamfer rejects a bevel that crosses a face it shares no vertex with, including the walls of blind pockets and cavities. Faces that share a vertex with the bevel, cavities wholly inside the removed material and all fillets are unchecked, and there is no global self-intersection check.",
+      "truck_scope": "Every public solid fillet and chamfer compares its new faces, as meshes at the requested tolerance, with the faces that share no vertex with them, including pockets, cavities and islands. It rejects a blend that crosses one, removes all the material around a cavity, fills the space around an island, or trims a planar or curved wall past a hole. Faces that share a vertex with the new one, holes in a curved wall whose outer loop does not close in the surface parameters (such as an unsplit cylinder) and the generic shell functions are unchecked, and there is no global self-intersection check.",
       "evidence": [
         {
           "repo": "occt",
@@ -3098,7 +3184,7 @@
         {
           "repo": "truck",
           "path": "truck-shapeops/src/fillet/mod.rs",
-          "find": "do not perform a global collision",
+          "find": "Faces that share a vertex with the blend are not checked",
           "role": "implementation"
         },
         {
@@ -3118,9 +3204,48 @@
           "path": "truck-shapeops/tests/chamfer_spline_clearance.rs",
           "find": "fn no_chamfer_cuts_into_a_cavity",
           "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/blend_clearance.rs",
+          "find": "fn no_fillet_cuts_into_a_cavity",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/blend_clearance.rs",
+          "find": "fn no_fillet_cuts_into_a_pocket",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/blend_clearance.rs",
+          "find": "fn no_fillet_leaves_a_cavity_outside_the_body",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/blend_clearance.rs",
+          "find": "fn a_concave_fillet_does_not_bury_an_island",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/blend_clearance.rs",
+          "find": "fn no_blend_leaves_a_hole_of_a_curved_wall_outside_the_body",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/chamfer_spline_clearance.rs",
+          "find": "fn no_chamfer_leaves_a_cavity_outside_the_body",
+          "role": "test"
         }
       ],
-      "required_outcome": "Detect or resolve collisions with distant faces and cavities so a successful blend cannot silently leave an invalid or self-intersecting body."
+      "required_outcome": "Detect or resolve collisions with distant faces and cavities so a successful blend cannot silently leave an invalid or self-intersecting body.",
+      "verification": [
+        "The replay of 2026-12-31 loses no result to the clearance checks. Of the 541 solids that 641434c6 builds, 539 have the same STEP data and blend/simple F1 and Q2 differ by rounding. The checks compare meshes and give no global bound."
+      ]
     },
     {
       "id": "N01",
@@ -3925,7 +4050,7 @@
         "freeform"
       ],
       "occt_scope": "All added contours are passed to one builder with junction construction.",
-      "truck_scope": "Pieza processes straight selections and curved chains in separate sequential groups. That implementation choice is acceptable if it delivers the requested joint geometry and stable selection behavior; an outcome difference has not been demonstrated here.",
+      "truck_scope": "Pieza passes a whole fillet or chamfer selection, straight edges and tangent chains together, to one kernel operation. A single tangent chain uses the operation along a wire. Mixed selections that meet at a corner have no comparison with OCCT here.",
       "evidence": [
         {
           "repo": "occt",
@@ -3936,7 +4061,7 @@
         {
           "repo": "app",
           "path": "cad-core/src/kernel/blend.rs",
-          "find": "groups.sort_by_key",
+          "find": "fillet::try_fillet_solid_edges_with_",
           "role": "implementation"
         },
         {

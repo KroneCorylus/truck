@@ -549,13 +549,61 @@ fn pyramid_chamfers_preserve_setbacks_at_four_edge_vertices() {
     }
 }
 
+/// The pyramid with the ridges from two neighboring base corners rounded, below the planes tangent
+/// to the rounds at `count - 1` stations each.
+fn pyramid_below_tangents(radius: f64, count: usize) -> f64 {
+    let normals = [(-2., 0.), (0., -2.), (2., 0.), (0., 2.)];
+    let normals = normals.map(|(x, y)| Vector3::new(x, y, 1.).normalize());
+    let apex = Vector3::new(5., 5., 10.);
+    let mut planes = vec![(-Vector3::unit_z(), 0.)];
+    planes.extend(normals.map(|n| (n, n.dot(apex))));
+    for ridge in normals.windows(2).take(2) {
+        let center = apex - (ridge[0] + ridge[1]) * (radius / (1. + ridge[0].dot(ridge[1])));
+        for i in 1..count {
+            let (angle, t) = (ridge[0].angle(ridge[1]).0, i as f64 / count as f64);
+            let turned = ridge[0] * ((1. - t) * angle).sin() + ridge[1] * (t * angle).sin();
+            let n = turned / angle.sin();
+            planes.push((n, n.dot(center) + radius));
+        }
+    }
+    common::polytope::volume(&planes)
+}
+
+#[test]
+fn adjacent_pyramid_ridges_round_into_a_crease() {
+    let input = pyramid();
+    let before = snapshot(&input);
+    let mut ids = [Point3::origin(), Point3::new(10., 0., 0.)]
+        .map(|point| edge_between(&input, point, Point3::new(5., 5., 10.)).id());
+    // The error of the tangent planes falls with the square of their count.
+    let [coarse, fine] = [12, 24].map(|count| pyramid_below_tangents(1., count));
+    let expected = (4. * fine - coarse) / 3.;
+    let result = try_fillet_solid_edges(&input, &ids, 1.0, TOL).unwrap();
+    assert_eq!(before, snapshot(&input));
+    assert!(result.solid.is_geometric_consistent());
+    assert_history(&input, &result, 2);
+    assert_convex_geometry(&result);
+    common::assert_solid(&result.solid, expected, &[0], TOL);
+    common::blend::assert_step(&result.solid, expected, TOL);
+    ids.reverse();
+    let again = try_fillet_solid_edges(&input, &ids, 1.0, TOL).unwrap();
+    assert_eq!(snapshot(&result.solid), snapshot(&again.solid));
+}
+
 #[test]
 fn unsupported_pyramid_fillets_leave_input_unchanged() {
     use truck_base::diagnostics::Code;
     let input = pyramid();
     let before = snapshot(&input);
-    let ids = [Point3::origin(), Point3::new(10., 0., 0.)]
-        .map(|point| edge_between(&input, point, Point3::new(5., 5., 10.)).id());
+    let apex = Point3::new(5., 5., 10.);
+    let near = Point3::origin();
+    let ids = [
+        (near, apex),
+        (Point3::new(10., 10., 0.), apex),
+        (near, Point3::new(10., 0., 0.)),
+        (near, Point3::new(0., 10., 0.)),
+    ]
+    .map(|(a, b)| edge_between(&input, a, b).id());
     assert_eq!(
         try_fillet_solid_edges(&input, &ids, 1.0, TOL)
             .unwrap_err()

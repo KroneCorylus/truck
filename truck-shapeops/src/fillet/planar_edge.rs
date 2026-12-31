@@ -120,6 +120,16 @@ pub(super) fn blend_sequence(
         let crossing = consume && cut.is_crossing(&work);
         (crossing, planar(cut), cut.sides, cut.index)
     });
+    // Rounds may crease against each other only where a sharp edge leaves the corner. On every
+    // edge of a corner they have to close in a ball, which this construction does not build.
+    let creases = |cut: &Cut| {
+        cut.ends.map(|end| {
+            shell.edge_iter().any(|e| {
+                (e.front().id() == end || e.back().id() == end)
+                    && !work.iter().any(|other| other.id == e.id())
+            })
+        })
+    };
     let mut result = shell.clone();
     let mut retained: Vec<_> = (0..shell.len()).collect();
     let mut sources = Vec::new();
@@ -153,16 +163,18 @@ pub(super) fn blend_sequence(
                 distance(a).total_cmp(&distance(b))
             })
             .ok_or_else(|| error(Code::UnsupportedTopology))?;
-        result = match blend(&result, edge.id(), cut.kind, tol) {
+        let creases = creases(cut);
+        result = match blend_one(&result, edge.id(), cut.kind, tol, creases, None) {
             Err(e) if consume && e.code == Code::OutsideNeighbour => {
                 let leading = Some(retained.len());
-                let (next, consumed) = blend_one(&result, edge.id(), cut.kind, tol, leading)?;
+                let (next, consumed) =
+                    blend_one(&result, edge.id(), cut.kind, tol, creases, leading)?;
                 for face in consumed.into_iter().rev() {
                     retained.remove(face);
                 }
                 next
             }
-            next => next?,
+            next => next?.0,
         };
         sources.resize(result.len() - retained.len(), cut.id);
     }
@@ -232,9 +244,10 @@ pub(super) fn blend(
     blend: Blend,
     tol: f64,
 ) -> Result<Shell, Diagnostic> {
-    blend_one(shell, id, blend, tol, None).map(|(shell, _)| shell)
+    blend_one(shell, id, blend, tol, [false; 2], None).map(|(shell, _)| shell)
 }
 
+/// `creases` admits, per end of the edge, a curved wall edge that crosses the round there.
 /// `consume` requires the cut to exhaust a support, returned by its index. It holds the
 /// number of leading faces that come from the input; blends of the same selection follow.
 fn blend_one(
@@ -242,6 +255,7 @@ fn blend_one(
     id: EdgeID,
     blend: Blend,
     tol: f64,
+    creases: [bool; 2],
     consume: Option<usize>,
 ) -> Result<(Shell, Vec<usize>), Diagnostic> {
     let operation = match blend {
@@ -573,16 +587,9 @@ fn blend_one(
         {
             let direction = edge.back().point() - edge.front().point();
             let curve = edge.curve();
-            let straight = curve
-                .parameter_division(curve.range_tuple(), tol)
-                .1
-                .iter()
-                .all(|p| {
-                    (*p - edge.front().point())
-                        .cross(direction.normalize())
-                        .magnitude()
-                        <= TOLERANCE
-                });
+            let line = (edge.front().point(), direction.normalize());
+            let straight = is_straight(&curve, line, tol)
+                .ok_or_else(|| error(Code::ProjectionFailed).stage("sample_boundary"))?;
             let position = if straight {
                 let line = Line(vertex.point(), vertex.point() + direction.normalize());
                 line_intersection(&surface, &line, vertex.point())
@@ -604,7 +611,10 @@ fn blend_one(
                 }
                 curve.subs(parameter)
             } else {
-                return Err(error(Code::UnsupportedGeometry));
+                creases[end]
+                    .then(|| cylinder_crossing(&surface, edge, vertex, tol))
+                    .flatten()
+                    .ok_or_else(|| error(Code::UnsupportedGeometry))?
             };
             let other = if edge.front() == vertex {
                 edge.back()
@@ -1093,11 +1103,7 @@ pub(super) fn trim_edge(
         absolute.front()
     };
     let direction = (vertex.point() - other.point()).normalize();
-    let straight = curve
-        .parameter_division((t0, t1), tol)
-        .1
-        .iter()
-        .all(|p| (*p - other.point()).cross(direction).magnitude() <= TOLERANCE);
+    let straight = is_straight(&curve, (other.point(), direction), tol)?;
     if !straight
         || (point.point() - other.point()).dot(direction) <= TOLERANCE
         || (point.point() - other.point()).cross(direction).magnitude() > TOLERANCE
@@ -1193,6 +1199,67 @@ fn trim_contact(
         end = next_face;
     }
     None
+}
+
+/// Whether a curve follows the line through a point in a unit direction, or `None` if it is an
+/// intersection curve without a point at some parameter.
+fn is_straight(curve: &Curve, (origin, direction): (Point3, Vector3), tol: f64) -> Option<bool> {
+    let range = curve.range_tuple();
+    let (_, points) = match curve {
+        Curve::IntersectionCurve(curve) => curve.try_parameter_division(range, tol)?,
+        curve => curve.parameter_division(range, tol),
+    };
+    let offset = |p: &Point3| (*p - origin).cross(direction).magnitude();
+    Some(points.iter().all(|p| offset(p) <= TOLERANCE))
+}
+
+/// Where a curved edge first enters a cylinder, coming from its end at `vertex`.
+///
+/// Rounds that meet at a corner cut the end curves of the ones built before them. `None` unless
+/// the edge leaves the outside of the cylinder once.
+fn cylinder_crossing(surface: &Surface, edge: &Edge, vertex: &Vertex, tol: f64) -> Option<Point3> {
+    let Elementary::Cylinder {
+        origin,
+        axis,
+        radius,
+    } = surface.elementary()?.0
+    else {
+        return None;
+    };
+    let curve = edge.curve();
+    let range = curve.range_tuple();
+    let height = |t: f64| (curve.subs(t) - origin).cross(axis).magnitude() - radius;
+    let mut stations = curve.parameter_division(range, tol.min(radius / 100.)).0;
+    if edge.absolute_front() != vertex {
+        stations.reverse();
+    }
+    let (first, last) = (*stations.first()?, *stations.last()?);
+    if height(first) <= TOLERANCE {
+        return None;
+    }
+    if height(last).abs() <= TOLERANCE {
+        return stations[1..stations.len() - 1]
+            .iter()
+            .all(|&t| height(t) > 0.)
+            .then(|| curve.subs(last));
+    }
+    let mut crossings = stations
+        .windows(2)
+        .filter(|w| (height(w[0]) > 0.) != (height(w[1]) > 0.));
+    let span = crossings.next()?;
+    if crossings.next().is_some() {
+        return None;
+    }
+    let (mut outside, mut inside) = (span[0], span[1]);
+    for _ in 0..64 {
+        let middle = (outside + inside) / 2.;
+        if height(middle) > 0. {
+            outside = middle;
+        } else {
+            inside = middle;
+        }
+    }
+    Some(curve.subs((outside + inside) / 2.))
 }
 
 /// Where a contact line leaves its face through a straight edge shared with a cylinder.

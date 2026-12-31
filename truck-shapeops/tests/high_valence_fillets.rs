@@ -2,6 +2,7 @@ mod common;
 
 use std::collections::HashMap;
 use std::f64::consts::PI;
+use truck_meshalgo::prelude::*;
 use truck_modeling::*;
 use truck_shapeops::fillet::*;
 
@@ -186,5 +187,131 @@ fn incompatible_corner_offsets_and_excessive_radii_preserve_input() {
             expected
         );
         assert_eq!(snapshot(&input), before);
+    }
+}
+
+/// Rounds on every edge of a corner have to close in a ball. Creases there are no substitute, even
+/// where another corner of the selection keeps a sharp edge.
+#[test]
+fn a_corner_rounded_on_every_edge_is_not_creased() {
+    let base = builder::vertices([(0., 0.), (12., 0.), (0., 9.)].map(|(x, y)| [x, y, 0.]));
+    let wire: Wire = (0..3)
+        .map(|i| builder::line(&base[i], &base[(i + 1) % 3]))
+        .collect();
+    let base = builder::try_attach_plane(&[wire]).unwrap();
+    let wedge: Solid = builder::tsweep(&base, Vector3::unit_z() * 10.);
+    let ids = [(6., 4.5, 0.), (6., 4.5, 10.), (0., 9., 5.), (0., 4.5, 0.)].map(|(x, y, z)| {
+        common::blend::edge_through(&wedge.boundaries()[0], Point3::new(x, y, z)).id()
+    });
+    for radius in [0.3, 1., 3.] {
+        let error = try_fillet_solid_edges(&wedge, &ids, radius, TOL).unwrap_err();
+        assert_eq!(
+            error.code,
+            truck_base::diagnostics::Code::UnsupportedGeometry
+        );
+    }
+}
+
+/// A pyramid with some ridges rounded, as the points below every face and inside every round.
+struct Rounded {
+    faces: Vec<(Vector3, f64)>,
+    /// Two face normals, a point on the axis of the round, the axis and the radius.
+    rounds: Vec<([Vector3; 2], Point3, Vector3, f64)>,
+}
+
+impl Rounded {
+    fn new(points: &[Point3], ridges: &[usize], radius: f64) -> Self {
+        let (apex, base) = points.split_last().unwrap();
+        let n = base.len();
+        let inside = base.iter().fold(*apex, |sum, p| sum + p.to_vec()).to_vec() / (n + 1) as f64;
+        let plane = |points: &[Point3]| common::polytope::plane(points, Point3::from_vec(inside));
+        let mut faces: Vec<_> = (0..n)
+            .map(|i| plane(&[base[i], base[(i + 1) % n], *apex]))
+            .collect();
+        let rounds = ridges
+            .iter()
+            .map(|&i| {
+                let (a, b) = (faces[(i + n - 1) % n].0, faces[i].0);
+                let center = apex - (a + b) * (radius / (1. + a.dot(b)));
+                ([a, b], center, (base[i] - apex).normalize(), radius)
+            })
+            .collect();
+        faces.push(plane(&base[..3]));
+        Self { faces, rounds }
+    }
+    /// How far `p` lies outside, exact at the boundary.
+    fn height(&self, p: Point3) -> f64 {
+        let faces = self.faces.iter().map(|(n, d)| n.dot(p.to_vec()) - d);
+        let rounds = self.rounds.iter().filter_map(|([a, b], center, axis, r)| {
+            let radial = (p - center) - axis * (p - center).dot(*axis);
+            let turn = a.cross(*b);
+            (turn.dot(a.cross(radial)) > 0. && turn.dot(radial.cross(*b)) > 0.)
+                .then(|| radial.magnitude() - r)
+        });
+        faces.chain(rounds).fold(f64::NEG_INFINITY, f64::max)
+    }
+    /// Volume below `count` planes tangent to each round, which errs by O(count^-2).
+    fn clipped(&self, count: usize) -> f64 {
+        let tangents = self.rounds.iter().flat_map(|([a, b], center, _, r)| {
+            let angle = a.dot(*b).acos();
+            (1..count).map(move |i| {
+                let t = angle * i as f64 / count as f64;
+                let n = (*a * (angle - t).sin() + *b * t.sin()) / angle.sin();
+                (n, n.dot(center.to_vec()) + r)
+            })
+        });
+        let planes: Vec<_> = self.faces.iter().copied().chain(tangents).collect();
+        common::polytope::volume(&planes)
+    }
+    fn volume(&self) -> f64 { (4. * self.clipped(24) - self.clipped(12)) / 3. }
+}
+
+#[test]
+fn rounds_on_some_ridges_of_an_apex_meet_in_creases() {
+    let skewed = Matrix4::from_nonuniform_scale(1.3, 1., 1.) * Matrix4::from_angle_z(Rad(PI / 4.));
+    let turned = Matrix4::from_translation(Vector3::new(2., -3., 4.))
+        * Matrix4::from_axis_angle(Vector3::new(1., 2., 3.).normalize(), Rad(0.7));
+    for (count, matrix, ridges) in [
+        (4, Matrix4::identity(), &[0, 1][..]),
+        (4, Matrix4::identity(), &[0, 1, 2]),
+        (4, skewed, &[1, 2]),
+        (4, turned * skewed, &[0, 1, 3]),
+        (5, turned, &[0, 1, 3]),
+        (5, skewed, &[2, 3]),
+    ] {
+        let input = builder::transformed(&pyramid(count, 5., 10.), matrix);
+        let corner = |i: usize| {
+            let angle = 2. * PI * i as f64 / count as f64;
+            let radius = 5. / (PI / count as f64).cos();
+            matrix.transform_point(Point3::new(radius * angle.cos(), radius * angle.sin(), 0.))
+        };
+        let apex = matrix.transform_point(Point3::new(0., 0., 10.));
+        let points: Vec<_> = (0..count).map(corner).chain([apex]).collect();
+        let radius = 1.;
+        let expected = Rounded::new(&points, ridges, radius);
+        let shell = &input.boundaries()[0];
+        let mut ids: Vec<_> = ridges
+            .iter()
+            .map(|&i| common::blend::edge_through(shell, apex + (corner(i) - apex) * 0.6).id())
+            .collect();
+        let mut volumes = Vec::new();
+        for _ in 0..2 {
+            let result = try_fillet_solid_edges(&input, &ids, radius, TOL)
+                .unwrap_or_else(|e| panic!("{count} {ridges:?}: {e}"));
+            assert_eq!(result.generated_faces.len(), ridges.len());
+            assert!(result.solid.is_geometric_consistent());
+            common::assert_solid(&result.solid, expected.volume(), &[0], TOL);
+            common::blend::assert_step(&result.solid, expected.volume(), TOL);
+            let mesh = result.solid.triangulation(TOL).to_polygon();
+            for p in mesh.positions() {
+                assert!(
+                    expected.height(*p).abs() < 2. * TOLERANCE,
+                    "{ridges:?} {p:?}"
+                );
+            }
+            volumes.push(mesh.volume());
+            ids.reverse();
+        }
+        assert!((volumes[0] - volumes[1]).abs() < TOLERANCE);
     }
 }

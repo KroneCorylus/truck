@@ -889,12 +889,31 @@ where
         hint: H,
         trials: usize,
     ) -> Option<(f64, f64)> {
-        let hint = match hint.into() {
-            SPHint2D::Parameter(x, y) => (x, y),
-            SPHint2D::Range(range0, range1) => self.presearch(point, (range0, range1)),
-            SPHint2D::None => self.presearch(point, self.range_tuple()),
-        };
-        algo::surface::search_parameter(self, point, hint, trials)
+        let search = |hint| algo::surface::search_parameter(self, point, hint, trials);
+        match hint.into() {
+            SPHint2D::Parameter(x, y) => search((x, y)),
+            SPHint2D::Range(range0, range1) => search(self.presearch(point, (range0, range1))),
+            SPHint2D::None => {
+                let range @ ((u0, u1), (v0, v1)) = self.range_tuple();
+                let inside = |&(u, v): &(f64, f64)| {
+                    (u0 - TOLERANCE..=u1 + TOLERANCE).contains(&u)
+                        && (v0 - TOLERANCE..=v1 + TOLERANCE).contains(&v)
+                };
+                let (u, v) = self.presearch(point, range);
+                let found = search((u, v));
+                if found.as_ref().is_some_and(inside) {
+                    return found;
+                }
+                // Beside the seam of a closed surface both domain ends are the nearest sample.
+                let opposite_u = (u == u0 || u == u1).then_some((u0 + u1 - u, v));
+                let opposite_v = (v == v0 || v == v1).then_some((u, v0 + v1 - v));
+                [opposite_u, opposite_v]
+                    .into_iter()
+                    .flatten()
+                    .find_map(|seed| search(seed).filter(inside))
+                    .or(found)
+            }
+        }
     }
 }
 

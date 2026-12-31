@@ -113,10 +113,6 @@ pub(super) fn polygon_area(points: &[Point3]) -> Vector3 {
         .sum()
 }
 
-pub(super) fn sample_wire(wire: &Wire, tolerance: f64) -> Vec<Point3> {
-    try_sample_wire(wire, tolerance).expect("unresolved intersection")
-}
-
 /// Points along the wire, or `None` where an intersection curve has no point on its supports.
 pub(super) fn try_sample_wire(wire: &Wire, tolerance: f64) -> Option<Vec<Point3>> {
     let mut samples = Vec::new();
@@ -222,7 +218,7 @@ pub(super) fn contained(
         && !loops_intersect(points, original, normal, epsilon)
 }
 
-fn outer_loop(loops: &[Vec<Point3>], normal: Vector3) -> Option<usize> {
+pub(super) fn outer_loop(loops: &[Vec<Point3>], normal: Vector3) -> Option<usize> {
     // A valid planar face has one outer loop, larger in projected area than any hole.
     loops
         .iter()

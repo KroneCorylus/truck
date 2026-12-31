@@ -162,8 +162,7 @@ pub(super) fn fillet(
         } else {
             let (wire, law) = assemble(shell, &selected, &members, &links)?;
             // The fit bounds position; a finer one keeps corner patches tangent to their rounds.
-            let result =
-                try_fillet_solid_along_wire(&current, &wire, EasedRadius(law), tol / 100.)?;
+            let result = fillet_wire(&current, &wire, EasedRadius(law), tol / 100.)?;
             if result.generated_faces.iter().any(folds) {
                 return Err(failed("roll_corner"));
             }

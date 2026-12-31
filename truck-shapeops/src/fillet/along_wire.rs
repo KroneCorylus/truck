@@ -36,6 +36,10 @@ impl<C: ParametricCurve3D + BoundedCurve> ParametricCurve for ExtendedSpine<C> {
         let (curve, t, _) = self.station(t);
         curve.subs(t)
     }
+    fn try_subs(&self, t: f64) -> Option<Point3> {
+        let (curve, t, _) = self.station(t);
+        curve.try_subs(t)
+    }
     fn der(&self, t: f64) -> Vector3 { self.der_n(1, t) }
     fn der2(&self, t: f64) -> Vector3 { self.der_n(2, t) }
     fn der_n(&self, n: usize, t: f64) -> Vector3 {
@@ -178,15 +182,37 @@ fn find_runs<C: Clone, S>(
     Some(runs)
 }
 
+/// The boundary of `face`, from the edge after `id`. Where `id` is the seam of a closed surface,
+/// that edge leads to the side the face is on.
+pub(super) fn edges_from<C, S>(
+    face: &Face<Point3, C, S>,
+    id: EdgeID<C>,
+) -> impl Iterator<Item = Edge<Point3, C>> {
+    let mut boundaries = face.boundaries();
+    let found = boundaries
+        .iter()
+        .enumerate()
+        .find_map(|(i, wire)| Some((i, wire.iter().position(|edge| edge.id() == id)?)));
+    if let Some((boundary, position)) = found {
+        boundaries.swap(0, boundary);
+        boundaries[0].rotate_left(position + 1);
+    }
+    boundaries.into_iter().flatten()
+}
+
+fn is_tangent_joint<C: ParametricCurve3D + BoundedCurve + Invertible>(
+    before: &Edge<Point3, C>,
+    after: &Edge<Point3, C>,
+) -> bool {
+    let (before, after) = (before.oriented_curve(), after.oriented_curve());
+    let tangent = before.der(before.range_tuple().1).normalize();
+    tangent.near(&after.der(after.range_tuple().0).normalize())
+}
+
 pub(super) fn is_tangent_continuous<C: ParametricCurve3D + BoundedCurve + Invertible>(
     wire: &Wire<Point3, C>,
     closed: bool,
 ) -> bool {
-    let tangent = |edge: &Edge<Point3, C>, at_end: bool| {
-        let curve = edge.oriented_curve();
-        let (t0, t1) = curve.range_tuple();
-        curve.der(if at_end { t1 } else { t0 }).normalize()
-    };
     let pairs = wire
         .iter()
         .tuple_windows()
@@ -197,9 +223,7 @@ pub(super) fn is_tangent_continuous<C: ParametricCurve3D + BoundedCurve + Invert
             wire.front_edge().unwrap().clone(),
         )
     });
-    pairs
-        .chain(wrap)
-        .all(|(e0, e1)| tangent(&e0, true).near(&tangent(&e1, false)))
+    pairs.chain(wrap).all(|(e0, e1)| is_tangent_joint(&e0, &e1))
 }
 
 fn trim_contact_parameter<C: BoundedCurve + Cut>(
@@ -307,9 +331,10 @@ impl<C: Clone> Cuts<C> {
 /// number of faces: the fillet is trimmed against every face between the two side faces, and the
 /// edges between those faces are cut where they meet the fillet. An existing round can serve as
 /// an end face for a miter; tangent junction patches between meeting rounds are not constructed.
-/// An exact straight edge leaving an open end may extend toward that end to meet a contact.
-/// The curve's `TryInto<Line<Point3>>` conversion must succeed only for exact lines; curved
-/// edges retain their trimmed domains. Interior seams and closed chains are never extended.
+/// A line or conic leaving an open end may extend past that end to meet a contact, if the
+/// supports of the edge contain the extension. So may a seam between two faces of one surface
+/// that leads to the fillet. The curve's `TryInto<Line<Point3>>` conversion must succeed only
+/// for exact lines. Interior seams and closed chains are never extended.
 ///
 /// Contact curves must remain regular: rounding the rim where an existing convex cylindrical
 /// fillet meets a perpendicular plane requires a smaller radius. Equal radii collapse one
@@ -380,10 +405,12 @@ where
 {
     let mut exact = Some(exact);
     let mut exact = || exact.take().and_then(|build| build());
-    fillet_along_wire_impl(shell, wire, radius.clone(), tol, false, &mut exact)
+    fillet_along_wire_impl(shell, wire, radius.clone(), tol, false, None, &mut exact)
         .or_else(|error| {
-            if error.stage == "trim_faces" && !wire.is_cyclic() && wire.len() > 1 {
-                fillet_along_wire_impl(shell, wire, radius, tol, true, &mut exact).or(Err(error))
+            let displaced = ["trim_faces", "approximate_surface"].contains(&error.stage);
+            if displaced && !wire.is_cyclic() && wire.len() > 1 {
+                fillet_along_wire_impl(shell, wire, radius, tol, true, None, &mut exact)
+                    .or(Err(error))
             } else {
                 Err(error)
             }
@@ -395,6 +422,103 @@ where
                 Err(error)
             }
         })
+}
+
+/// How the rounds of a chain may meet at its corners.
+pub(super) struct Corners<'a, S> {
+    /// The chain edges left by a round that ended at a corner. The ball stands still along them.
+    pub(super) still: &'a [usize],
+    /// The sphere of a center and a radius, regular around a direction, with outward normals.
+    pub(super) sphere: &'a dyn Fn(Point3, f64, Vector3) -> S,
+}
+
+/// [`try_fillet_along_wire`] for a chain with corners. Where its edges are not tangent, the rounds
+/// meet in a crease that runs from the common support to the edge leaving the chain.
+pub(super) fn fillet_with_corners<C, S, R>(
+    shell: &Shell<Point3, C, S>,
+    wire: &Wire<Point3, C>,
+    radius: R,
+    tol: f64,
+    corners: &Corners<'_, S>,
+) -> Result<Shell<Point3, C, S>, Diagnostic>
+where
+    C: FilletedCurve<S> + TryInto<Line<Point3>>,
+    S: FilletedSurface<C>,
+    R: ScalarFunctionD1,
+    PCurve<BSplineCurve<Point2>, S>: ToSameGeometry<C>,
+    IntersectionCurve<C, S, S>: ToSameGeometry<C>,
+    ApproxFilletSurface<S, S>: ToSameGeometry<S>,
+    NurbsCurve<Vector4>: ToSameGeometry<C>,
+{
+    fillet_along_wire_impl(shell, wire, radius, tol, true, Some(corners), &mut || None)
+}
+
+/// The rolling contacts of `rbf`. With a seed, they are followed from it in steps no longer than
+/// `step`, which keeps one parameter branch through guide poles and displaced closed seams.
+fn follow_contacts<C, S, R>(
+    rbf: &RbfSurface<C, S, S, R>,
+    seed: Option<ContactCircle>,
+    step: f64,
+) -> impl FnMut(f64) -> Option<ContactCircle> + Clone + '_
+where
+    C: ParametricCurve3D + BoundedCurve,
+    S: ParametricSurface3D + SearchParameter<D2, Point = Point3>,
+    R: ScalarFunctionD1,
+{
+    let mut contacts = Vec::from_iter(seed);
+    move |t: f64| {
+        let nearest = contacts.iter().min_by(|x, y| {
+            (x.curve_parameter() - t)
+                .abs()
+                .total_cmp(&(y.curve_parameter() - t).abs())
+        });
+        let Some(&(mut previous)) = nearest else {
+            return rbf.contact_circle(t);
+        };
+        let start = previous.curve_parameter();
+        if start == t {
+            return Some(previous);
+        }
+        let steps = ((t - start).abs() / step).ceil().max(1.0) as usize;
+        for i in 1..=steps {
+            let v = start + (t - start) * i as f64 / steps as f64;
+            let [cp0, cp1] = [previous.contact_point0(), previous.contact_point1()];
+            let sign = (previous.center() - cp0.point)
+                .dot(rbf.surface0().normal(cp0.uv.x, cp0.uv.y))
+                .signum();
+            previous = ContactCircle::try_from_contacts(
+                (rbf.edge_curve().subs(v), rbf.edge_curve().der(v)),
+                v,
+                rbf.surface0(),
+                rbf.surface1(),
+                sign * rbf.radius().subs(v),
+                [cp0.uv, cp1.uv],
+            )?;
+        }
+        contacts.push(previous);
+        Some(previous)
+    }
+}
+
+/// Whether the ball ended up on the far side of a support at its guide. A search that crosses a
+/// parameter pole reverses the normal it follows.
+fn is_mirrored<C, S, R>(rbf: &RbfSurface<C, S, S, R>, circle: &ContactCircle) -> bool
+where
+    C: ParametricCurve3D + BoundedCurve,
+    S: ParametricSurface3D + SearchParameter<D2, Point = Point3>,
+    R: ScalarFunctionD1, {
+    let t = circle.curve_parameter();
+    let guide = rbf.edge_curve().subs(t);
+    let normal = |surface: &S| {
+        let (u, v) = surface.search_parameter(guide, None, 100)?;
+        Some(surface.normal(u, v))
+    };
+    let Some((n0, n1)) = normal(rbf.surface0()).zip(normal(rbf.surface1())) else {
+        return false;
+    };
+    let inward = n0.cross(n1).dot(rbf.edge_curve().der(t));
+    let offset = circle.center() - guide;
+    [n0, n1].iter().any(|n| offset.dot(*n) * inward > 0.0)
 }
 
 /// Whether a contact over `range` is too short for its coordinates: a search along it cannot
@@ -425,6 +549,7 @@ fn fillet_along_wire_impl<C, S, R>(
     radius: R,
     tol: f64,
     continue_open: bool,
+    corners: Option<&Corners<'_, S>>,
     exact: &mut dyn FnMut() -> Option<Shell<Point3, C, S>>,
 ) -> Result<Shell<Point3, C, S>, Diagnostic>
 where
@@ -471,12 +596,18 @@ where
         }
     }
     let closed = wire.is_cyclic();
-    if !is_tangent_continuous(wire, closed) {
+    if corners.is_none() && !is_tangent_continuous(wire, closed) {
         let mut error = Diagnostic::new(Code::UnsupportedGeometry, operation, "validate_wire");
         error.message = "The selected wire is not tangent continuous.".into();
         return Err(error);
     }
     let nv = if closed { n } else { n + 1 };
+    let is_still = |k: usize| corners.is_some_and(|corners| corners.still.contains(&k));
+    let is_crease = |j: usize| {
+        corners.is_some()
+            && (closed || (0 < j && j < n))
+            && !is_tangent_joint(&wire[(j + n - 1) % n], &wire[j])
+    };
     let chain_index: HashMap<EdgeID<C>, usize> = wire
         .iter()
         .enumerate()
@@ -542,7 +673,8 @@ where
             if !t0.is_finite() || !t1.is_finite() || t0 >= t1 {
                 return Err(failed().stage("validate_wire").selection(k));
             }
-            let neighbors = if closed {
+            // Past a corner, the spine of a neighbor leads away from the round.
+            let neighbors = if closed && corners.is_none() {
                 let previous = wire[(k + n - 1) % n].oriented_curve();
                 let next = wire[(k + 1) % n].oriented_curve();
                 let before =
@@ -577,17 +709,41 @@ where
                 });
             let supports = sides[k].map(|i| shell[i].oriented_surface());
             let point = curve.subs((t0 + t1) / 2.);
-            let hints = std::array::from_fn::<_, 2, _>(|side| {
-                let points = std::iter::once(point).chain(
-                    shell[sides[k][side]].edge_iter().flat_map(|edge| {
+            let mut hints = [None; 2];
+            for side in 0..2 {
+                let face = sides[k][side];
+                let unresolved = std::cell::Cell::new(false);
+                let mut points = std::iter::once(point).chain(
+                    edges_from(&shell[face], wire[k].id()).flat_map(|edge| {
                         let curve = edge.oriented_curve();
-                        algo::curve::parameter_division(&curve, curve.range_tuple(), tol).1
+                        let range = curve.range_tuple();
+                        match algo::curve::try_parameter_division(&curve, range, tol) {
+                            Some((_, points)) => points,
+                            None => {
+                                unresolved.set(true);
+                                Vec::new()
+                            }
+                        }
                     }),
                 );
-                algo::surface::boundary_search_hint(&supports[side], points, |s, p, h| {
-                    s.search_parameter(p, h, 100)
-                })
-            });
+                hints[side] =
+                    algo::surface::boundary_search_hint(&supports[side], &mut points, |s, p, h| {
+                        s.search_parameter(p, h, 100)
+                    });
+                if hints[side].is_some() {
+                    // Report an unresolved edge wherever it comes in the boundary.
+                    points.for_each(drop);
+                }
+                if unresolved.get() {
+                    return Err(Diagnostic::new(
+                        Code::ProjectionFailed,
+                        operation,
+                        "sample_boundary",
+                    )
+                    .selection(k)
+                    .face(face));
+                }
+            }
             let support_hints = if hints.iter().any(Option::is_some) {
                 Some([
                     supports[0]
@@ -651,11 +807,19 @@ where
             let t = if j == 0 { ranges[k].0 } else { ranges[k].1 };
             let (curve0, hint0) = adjacent_hint(&walk.edges[0], vertex);
             let (curve1, hint1) = adjacent_hint(&walk.edges[walk.faces.len()], vertex);
-            let (_, _, v0, _) = rbf
+            let end_face = |i: usize| Some(shell[*walk.faces.get(i)?].oriented_surface());
+            let v0 = rbf
                 .search_contact_curve0_cross_point_with_adjacent_edge(t, &curve0, hint0, 100)
+                .map(|(_, _, v, _)| v)
+                .or_else(|| intersect_contact(rbf, 0., &end_face(0)?, vertex.point()))
                 .ok_or_else(|| failed().stage("find_contact").selection(k))?;
-            let (_, _, v1, _) = rbf
+            let v1 = rbf
                 .search_contact_curve1_cross_point_with_adjacent_edge(t, &curve1, hint1, 100)
+                .map(|(_, _, v, _)| v)
+                .or_else(|| {
+                    let last = walk.faces.len().checked_sub(1)?;
+                    intersect_contact(rbf, 1., &end_face(last)?, vertex.point())
+                })
                 .ok_or_else(|| failed().stage("find_contact").selection(k))?;
             let mut vs = vec![v0, v1];
             for edge in &walk.edges[1..walk.faces.len()] {
@@ -680,7 +844,7 @@ where
         }
     }
     if closed || continue_open {
-        for k in 0..n {
+        for k in (0..n).filter(|&k| !is_still(k)) {
             for (at_start, j) in [(true, k), (false, (k + 1) % nv)] {
                 if !closed && (j == 0 || j == n) {
                     continue;
@@ -718,6 +882,62 @@ where
             }
         }
     }
+    // At a reflex corner, the contacts on the common support cross beyond both guides.
+    for j in (0..nv).filter(|&j| is_crease(j)) {
+        let (previous, next) = ((j + n - 1) % n, j);
+        let shared = (0..2).find(|&side| adjacent_edge(j, side).is_none());
+        let side = shared.ok_or_else(|| failed().stage("find_contact").selection(next))? as f64;
+        let ((a, b), (c, d)) = (ranges[previous], ranges[next]);
+        let point = |k: usize, t: f64| Some(rbfs[k].contact_circle(t)?.subs(side));
+        let tangent = |k: usize, t: f64| Some(rbfs[k].vder(side, t));
+        let crossing = intersect_samples(
+            ((a + b) / 2., 2. * b - a),
+            (2. * c - d, (c + d) / 2.),
+            (b, c),
+            |t| point(previous, t),
+            |s| point(next, s),
+            |t| tangent(previous, t),
+            |s| tangent(next, s),
+        );
+        if let Some((t, s)) = crossing {
+            ranges[previous].1 = b.max(t);
+            ranges[next].0 = c.min(s);
+        }
+    }
+    // Pieces of a chain nearly share the ball at their joint. Its contacts seed a piece whose own
+    // guide does not, such as one with a parameter pole between the guide and a contact.
+    let joint_contact = |k: usize| {
+        let (rbf, (a, b)) = (&rbfs[k], ranges[k]);
+        let previous = (closed || k > 0).then(|| (k + n - 1) % n);
+        let next = (closed || k + 1 < n).then(|| (k + 1) % n);
+        let joints = [
+            previous.map(|j| (a, &rbfs[j], ranges[j].1)),
+            next.map(|j| (b, &rbfs[j], ranges[j].0)),
+        ];
+        joints.into_iter().flatten().find_map(|(t, neighbor, s)| {
+            let circle = neighbor.contact_circle(s)?;
+            let guide = rbf.edge_curve().subs(t);
+            let locate = |surface: &S, contact: Point3| {
+                surface
+                    .search_parameter(contact, None, 100)
+                    .or_else(|| surface.search_parameter(guide, None, 100))
+            };
+            let (p0, p1) = (circle.contact_point0().point, circle.contact_point1().point);
+            let (u, v) = locate(rbf.surface0(), p0)?;
+            let uv1 = locate(rbf.surface1(), p1)?;
+            let side = (circle.center() - p0)
+                .dot(rbf.surface0().normal(u, v))
+                .signum();
+            ContactCircle::try_from_contacts(
+                (guide, rbf.edge_curve().der(t)),
+                t,
+                rbf.surface0(),
+                rbf.surface1(),
+                side * rbf.radius().subs(t),
+                [(u, v).into(), uv1.into()],
+            )
+        })
+    };
     let mut trackers = Vec::with_capacity(n);
     for k in 0..n {
         let rbf = &rbfs[k];
@@ -741,48 +961,17 @@ where
                 })
             });
         let continued = polar || (closed || continue_open) && ranges[k] != (a, b);
-        let mut contacts = if continued {
-            vec![rbf
-                .contact_circle((a + b) / 2.0)
-                .ok_or_else(|| failed().stage("find_contact").selection(k))?]
+        let seed = if continued {
+            let middle = rbf.contact_circle((a + b) / 2.0);
+            let middle = middle.filter(|circle| !is_mirrored(rbf, circle));
+            let seed = middle.or_else(|| joint_contact(k));
+            Some(seed.ok_or_else(|| failed().stage("find_contact").selection(k))?)
         } else {
-            Vec::new()
+            None
         };
         let divisions = if polar { 64.0 } else { 8.0 };
         let step = (b - a).max(ranges[k].1 - ranges[k].0) / divisions;
-        trackers.push(move |t: f64| {
-            if !continued {
-                return rbf.contact_circle(t);
-            }
-            // Follow one UV branch through guide poles and displaced closed seams.
-            let mut previous = *contacts.iter().min_by(|x, y| {
-                (x.curve_parameter() - t)
-                    .abs()
-                    .total_cmp(&(y.curve_parameter() - t).abs())
-            })?;
-            let start = previous.curve_parameter();
-            if start == t {
-                return Some(previous);
-            }
-            let steps = ((t - start).abs() / step).ceil().max(1.0) as usize;
-            for i in 1..=steps {
-                let v = start + (t - start) * i as f64 / steps as f64;
-                let [cp0, cp1] = [previous.contact_point0(), previous.contact_point1()];
-                let sign = (previous.center() - cp0.point)
-                    .dot(rbf.surface0().normal(cp0.uv.x, cp0.uv.y))
-                    .signum();
-                previous = ContactCircle::try_from_contacts(
-                    (rbf.edge_curve().subs(v), rbf.edge_curve().der(v)),
-                    v,
-                    rbf.surface0(),
-                    rbf.surface1(),
-                    sign * rbf.radius().subs(v),
-                    [cp0.uv, cp1.uv],
-                )?;
-            }
-            contacts.push(previous);
-            Some(previous)
-        });
+        trackers.push(follow_contacts(rbf, seed, step));
     }
     // An exact construction avoids fitting solver noise along a short contact. Without one the
     // fit still decides: its refinement is bounded, and it usually resolves the contact.
@@ -795,30 +984,86 @@ where
             return Ok(shell);
         }
     }
+    let stops = (0..n)
+        .map(|k| {
+            if !is_still(k) {
+                return Ok(None);
+            }
+            if !closed && (k == 0 || k == n - 1) {
+                return Err(failed().stage("find_contact").selection(k));
+            }
+            let (previous, next) = ((k + n - 1) % n, (k + 1) % n);
+            let ends = [(previous, ranges[previous].1), (next, ranges[next].0)]
+                .map(|(k, t)| trackers[k].clone()(t));
+            let supports = [rbfs[k].surface0(), rbfs[k].surface1()];
+            corners
+                .zip(Option::zip(ends[0], ends[1]))
+                .and_then(|(corners, (a, b))| StandingBall::new([a, b], supports, corners.sphere))
+                .map(Some)
+                .ok_or_else(|| failed().stage("find_contact").selection(k))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let surfaces = trackers
         .into_iter()
         .enumerate()
         .map(|(k, tracker)| {
-            ApproxFilletSurface::approx_contact_circles(
-                rbfs[k].surface0(),
-                rbfs[k].surface1(),
-                ranges[k],
-                tol,
-                tracker,
-            )
-            .ok_or_else(|| failed().stage("approximate_surface").selection(k))
+            if is_still(k) {
+                return Ok(None);
+            }
+            let (surface0, surface1) = (rbfs[k].surface0(), rbfs[k].surface1());
+            ApproxFilletSurface::approx_contact_circles(surface0, surface1, ranges[k], tol, tracker)
+                .or_else(|| {
+                    let seed = joint_contact(k)?;
+                    let step = (ranges[k].1 - ranges[k].0) / 64.0;
+                    let tracker = follow_contacts(&rbfs[k], Some(seed), step);
+                    ApproxFilletSurface::approx_contact_circles(
+                        surface0, surface1, ranges[k], tol, tracker,
+                    )
+                })
+                .map(Some)
+                .ok_or_else(|| failed().stage("approximate_surface").selection(k))
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    let contact_curves = surfaces
+    let blend_surfaces = surfaces
         .iter()
-        .map(|surface| {
-            [
+        .zip(&stops)
+        .map(|(surface, stop)| match surface {
+            Some(surface) => Some(surface.to_same_geometry()),
+            None => stop.as_ref().map(|stop| stop.surface.clone()),
+        })
+        .collect::<Option<Vec<S>>>()
+        .ok_or_else(failed)?;
+    let mut contact_curves = surfaces
+        .iter()
+        .zip(&stops)
+        .map(|(surface, stop)| match surface {
+            Some(surface) => Some([
                 surface.side_pcurve0().to_same_geometry(),
                 surface.side_pcurve1().to_same_geometry(),
-            ]
+            ]),
+            None => stop.as_ref().map(|stop| stop.contacts.clone()),
         })
-        .collect::<Vec<[C; 2]>>();
+        .collect::<Option<Vec<[C; 2]>>>()
+        .ok_or_else(failed)?;
+    for j in (0..nv).filter(|&j| is_crease(j)) {
+        let (previous, next) = ((j + n - 1) % n, j);
+        let shared = (0..2)
+            .find(|&side| adjacent_edge(j, side).is_none())
+            .ok_or_else(|| failed().stage("trim_faces"))?;
+        let mut before = contact_curves[previous][shared].clone();
+        let mut after = contact_curves[next][shared].clone();
+        let hint = (before.range_tuple().1, after.range_tuple().0);
+        intersect_trimmed_curves(&before, &after, hint)
+            .and_then(|(t, s)| {
+                trim_contact_parameter(&mut before, t, false)?;
+                trim_contact_parameter(&mut after, s, true)
+            })
+            .ok_or_else(|| failed().stage("trim_faces").selection(next))?;
+        contact_curves[previous][shared] = before;
+        contact_curves[next][shared] = after;
+    }
+    let extensions = std::cell::RefCell::new(Vec::new());
     let TrimmedChain {
         mut faces,
         contacts,
@@ -830,6 +1075,7 @@ where
         &runs,
         &contact_curves,
         false,
+        |k, side| stops[k].as_ref().is_some_and(|stop| stop.shared == side),
         |curve, edge, start| {
             let open_end = ends.iter().flatten().any(|walk| {
                 [0, walk.faces.len()]
@@ -837,22 +1083,38 @@ where
                     .any(|i| walk.edges[i].id() == edge.id())
             });
             if open_end {
-                trim_extended_contact_edge(curve, edge, start)
+                trim_extended_contact_edge(curve, edge, start).or_else(|| {
+                    let (extension, vertex) = extend_past_vertex(shell, curve, edge, start)
+                        .or_else(|| extend_from_vertex(shell, curve, edge, start))?;
+                    let whole = extension.whole.clone();
+                    extensions.borrow_mut().push(extension);
+                    Some((Some(whole), vertex))
+                })
             } else {
                 trim_contact_edge(curve, edge, start)
             }
         },
     )
     .ok_or_else(|| failed().stage("trim_faces"))?;
-    let blend_surfaces: Vec<S> = surfaces.iter().map(|af| af.to_same_geometry()).collect();
-
     let mut cross: Vec<Vec<Edge<Point3, C>>> = vec![Vec::new(); nv];
     for (j, edges) in cross.iter_mut().enumerate() {
         if closed || (0 < j && j < n) {
             let k = (j + n - 1) % n;
-            let v = surfaces[k].range_tuple().1 .1;
-            let curve = surfaces[k].fillet_bezier(v).to_same_geometry();
-            *edges = vec![Edge::new(&vertices[j][0], &vertices[j][1], curve)];
+            let [a, b] = &vertices[j];
+            let edge = if is_crease(j) {
+                crease([a, b], [&blend_surfaces[k], &blend_surfaces[j]])
+            } else {
+                let (surface, end) = match &surfaces[k] {
+                    Some(surface) => (Some(surface), true),
+                    None => (surfaces[j].as_ref(), false),
+                };
+                surface.map(|surface| {
+                    let (start, stop) = surface.range_tuple().1;
+                    let curve = surface.fillet_bezier(if end { stop } else { start });
+                    Edge::new(a, b, curve.to_same_geometry())
+                })
+            };
+            *edges = vec![edge.ok_or_else(|| failed().stage("trim_end_faces").selection(k))?];
         }
     }
 
@@ -867,7 +1129,8 @@ where
                 wire.back_vertex().ok_or_else(failed)?
             };
             let m = walk.faces.len();
-            let ((u0, u1), (v0, v1)) = surfaces[k].range_tuple();
+            let fitted = surfaces[k].as_ref().ok_or_else(failed)?;
+            let ((u0, u1), (v0, v1)) = fitted.range_tuple();
             let v_end = if j == 0 { v0 } else { v1 };
             // Points of the cross edge from side 0 to side 1 with their parameters on the fillet,
             // and the kept piece of the edge leaving the chain at each of them.
@@ -875,12 +1138,32 @@ where
             let mut pieces = vec![cuts.piece(&walk.edges[0]).ok_or_else(failed)?];
             for (i, (w, s, uv)) in walk.crossings.iter().enumerate() {
                 let edge = &walk.edges[i + 1];
-                let uv = surfaces[k]
-                    .search_parameter(w.point(), Some(*uv), 100)
-                    .ok_or_else(failed)?;
+                // Between its stations the fitted surface misses the rolling one, and with it the
+                // crossing found there, by up to `tol`.
+                let (w, s, uv) = match fitted.search_parameter(w.point(), Some(*uv), 100) {
+                    Some(uv) => (w.clone(), *s, uv),
+                    None => {
+                        let curve = edge.curve();
+                        let (uv, s) = algo::surface::search_intersection_parameter(
+                            fitted, *uv, &curve, *s, 100,
+                        )
+                        .ok_or_else(failed)?;
+                        (Vertex::new(curve.subs(s)), s, uv)
+                    }
+                };
                 points.push((w.clone(), uv));
-                let (front, back) = edge.cut_with_parameter(w, *s).ok_or_else(failed)?;
-                pieces.push(Some(if edge.back() == vertex { front } else { back }));
+                let piece = match edge.cut_with_parameter(&w, s) {
+                    Some((front, _)) if edge.back() == vertex => front,
+                    Some((_, back)) => back,
+                    None => {
+                        let extension =
+                            extend_seam(shell, edge, vertex, (&w, s)).ok_or_else(failed)?;
+                        let whole = extension.whole.clone();
+                        extensions.borrow_mut().push(extension);
+                        whole
+                    }
+                };
+                pieces.push(Some(piece));
             }
             points.push((vertices[j][1].clone(), (u1, v_end)));
             pieces.push(cuts.piece(&walk.edges[m]).ok_or_else(failed)?);
@@ -972,11 +1255,35 @@ where
         }
     }
 
+    for Extension { whole, pieces } in extensions.into_inner() {
+        for face in &mut faces {
+            if !face.edge_iter().any(|edge| edge.id() == whole.id()) {
+                continue;
+            }
+            let split = |edge: Edge<Point3, C>| {
+                let [a, b] = pieces.clone();
+                match edge.id() == whole.id() {
+                    false => vec![edge],
+                    true if edge.orientation() == whole.orientation() => vec![a, b],
+                    true => vec![b.inverse(), a.inverse()],
+                }
+            };
+            let boundaries = face.boundaries().into_iter();
+            let loops = boundaries.map(|wire| wire.into_iter().flat_map(split).collect());
+            *face = Face::try_new(loops.collect(), face.oriented_surface())
+                .map_err(|_| failed().stage("trim_end_faces"))?;
+        }
+    }
+
     let blends: Vec<Face<Point3, C, S>> = (0..n)
         .map(|k| {
-            let boundary: Vec<_> = std::iter::once(contacts[k][0].inverse())
+            let collapsed = stops[k].as_ref().map(|stop| stop.shared);
+            let contact = |side: usize| (collapsed != Some(side)).then(|| &contacts[k][side]);
+            let boundary: Vec<_> = contact(0)
+                .map(Edge::inverse)
+                .into_iter()
                 .chain(cross[k].iter().cloned())
-                .chain(std::iter::once(contacts[k][1].clone()))
+                .chain(contact(1).cloned())
                 .chain(cross[(k + 1) % nv].iter().rev().map(Edge::inverse))
                 .collect();
             Face::try_new(vec![boundary.into()], blend_surfaces[k].clone()).map_err(|e| {
@@ -1017,7 +1324,7 @@ where
         .into_iter()
         .flatten()
         .collect::<Vec<_>>();
-    let trimmed = trim_runs(shell, wire, &runs, contact_curves, true, trim)?;
+    let trimmed = trim_runs(shell, wire, &runs, contact_curves, true, |_, _| false, trim)?;
     (!wire.is_cyclic() || !has_consumed_edges(&trimmed)).then_some(trimmed)
 }
 
@@ -1255,6 +1562,7 @@ fn trim_runs<C, S>(
     runs: &[Run],
     contact_curves: &[[C; 2]],
     walk_terminals: bool,
+    is_point: impl Fn(usize, usize) -> bool,
     trim: impl Fn(&mut C, &Edge<Point3, C>, bool) -> Option<TrimmedContact<C>>,
 ) -> Option<TrimmedChain<C, S>>
 where
@@ -1397,6 +1705,10 @@ where
             }
         }
 
+        for &k in run.chain.iter().filter(|&&k| is_point(k, side)) {
+            cuts.vertices[(k + 1) % nv][side] = cuts.vertices[k][side].clone();
+        }
+
         let vertex_at = |i: usize, at_start: bool| -> Vertex<Point3> {
             let k = run.chain[i];
             let j = match (side, at_start) {
@@ -1410,6 +1722,10 @@ where
             let k = run.chain[i];
             // A collapsing contact can meet one existing vertex with both ends.
             let (a, b) = (vertex_at(i, true), vertex_at(i, false));
+            if is_point(k, side) {
+                contacts[k][side] = Some(Edge::new_unchecked(&a, &b, curve));
+                continue;
+            }
             let (contact, loop_edge) = match side {
                 0 => {
                     let edge = Edge::try_new(&a, &b, curve).ok()?;
@@ -1564,6 +1880,107 @@ where
     })
 }
 
+/// The crease between two rounds, from the common support to the edge between their other supports.
+fn crease<C, S>(
+    vertices: [&Vertex<Point3>; 2],
+    [before, after]: [&S; 2],
+) -> Option<Edge<Point3, C>>
+where
+    S: ParametricSurface3D + SearchParameter<D2, Point = Point3> + Clone,
+    PCurve<BSplineCurve<Point2>, S>: ToSameGeometry<C>,
+    IntersectionCurve<C, S, S>: ToSameGeometry<C>,
+    C: ParametricCurve3D + BoundedCurve,
+{
+    let points = vertices.map(|vertex| vertex.point());
+    let direction = points[1] - points[0];
+    let mut ends = [None; 2];
+    for (end, &point) in ends.iter_mut().zip(&points) {
+        let uv = before.search_parameter(point, None, 100)?;
+        let tangent = cross_tangent(before, uv, after, point, direction)?;
+        *end = Some((uv, tangent));
+    }
+    let [Some(start), Some(end)] = ends else {
+        return None;
+    };
+    let trace = |start: ((f64, f64), Vector3), end: ((f64, f64), Vector3)| {
+        let [a, b] = vertices;
+        let edge: Edge<Point3, C> =
+            create_pcurve_edge((a, start.0, start.1), (b, end.0, end.1), before.clone())?;
+        let curve = IntersectionCurve::new(after.clone(), before.clone(), edge.curve());
+        edge.set_curve(curve.to_same_geometry());
+        Some(edge)
+    };
+    // Both rounds touch the common support at one end, so their normals do not give the direction
+    // of the crease there. Its points do.
+    let curve = trace(start, end)?.curve();
+    let (a, b) = curve.range_tuple();
+    let h = (b - a) / 64.;
+    let slope = |t: f64, h: f64| {
+        let [p, q, r] = [t, t + h, t + 2. * h].map(|t| curve.try_subs(t));
+        let (p, q, r) = (p?, q?, r?);
+        Some(((q - p) * 4. - (r - p)) / (2. * h))
+    };
+    trace((start.0, slope(a, h)?), (end.0, slope(b, -h)?))
+}
+
+/// The end of two rounds at the ball that touches a third one along an arc and stands still there.
+struct StandingBall<C, S> {
+    surface: S,
+    /// Along the chain. The contact with the support shared by the two rounds is a point.
+    contacts: [C; 2],
+    shared: usize,
+}
+
+impl<C, S> StandingBall<C, S>
+where
+    S: ParametricSurface3D + Invertible,
+    NurbsCurve<Vector4>: ToSameGeometry<C>,
+{
+    fn new(
+        ends: [ContactCircle; 2],
+        supports: [&S; 2],
+        sphere: &dyn Fn(Point3, f64, Vector3) -> S,
+    ) -> Option<Self> {
+        let [a, b] = ends.map(|end| [end.contact_point0(), end.contact_point1()]);
+        let shared = (0..2).find(|&side| a[side].point.near(&b[side].point))?;
+        let center = ends[0].center();
+        if !center.near(&ends[1].center()) {
+            return None;
+        }
+        let point = a[shared].point;
+        let (p, q) = (a[1 - shared].point - center, b[1 - shared].point - center);
+        let radius = p.magnitude();
+        let half = (p + q) / 2.;
+        // The arc about the center from `p` to `q`, less than half a turn.
+        let weight = half.magnitude() / radius;
+        let control = |v: Vector3, w: f64| (v * w + center.to_vec() * w).extend(w);
+        let arc = |points: Vec<Vector4>| -> C {
+            let knots = KnotVec::bezier_knot(points.len() - 1);
+            NurbsCurve::new(BSplineCurve::new(knots, points)).to_same_geometry()
+        };
+        let long = arc(vec![
+            control(p, 1.),
+            control(half / (weight * weight), weight),
+            control(q, 1.),
+        ]);
+        let still = arc(vec![point.to_homogeneous(); 2]);
+        let mut surface = sphere(center, radius, p + q + (point - center));
+        let uv = a[shared].uv;
+        if supports[shared].normal(uv.x, uv.y).dot(point - center) < 0. {
+            surface.invert();
+        }
+        Some(Self {
+            surface,
+            contacts: if shared == 0 {
+                [still, long]
+            } else {
+                [long, still]
+            },
+            shared,
+        })
+    }
+}
+
 pub(super) type TrimmedContact<C> = (Option<Edge<Point3, C>>, Vertex<Point3>);
 
 fn intersect_rolling_fillet<C, S, R, E>(
@@ -1591,6 +2008,47 @@ where
         let next = parameters - jacobian.invert()? * residual;
         if next.near2(&parameters) {
             return residual.so_small().then_some(((u, v), t));
+        }
+        parameters = next;
+    }
+    None
+}
+
+/// Finds where the contact on side 0 or 1 of a rolling fillet crosses the `surface` of a face at
+/// the end of its guide.
+fn intersect_contact<C, S, R>(
+    rbf: &RbfSurface<C, S, S, R>,
+    side: f64,
+    surface: &S,
+    end: Point3,
+) -> Option<f64>
+where
+    C: ParametricCurve3D + BoundedCurve,
+    S: ParametricSurface3D + SearchParameter<D2, Point = Point3>,
+    R: ScalarFunctionD1,
+{
+    let (a, b) = rbf.edge_curve().range_tuple();
+    let (u, v) = surface.search_parameter(end, None, 100)?;
+    let mut parameters = Vector3::new(u, v, (a + b) / 2.);
+    let mut contact = rbf.contact_circle(parameters.z)?.subs(side);
+    for _ in 0..=100 {
+        let Vector3 { x: u, y: v, z: t } = parameters;
+        let residual = surface.subs(u, v) - contact;
+        let jacobian =
+            Matrix3::from_cols(surface.uder(u, v), surface.vder(u, v), -rbf.vder(side, t));
+        let mut step = jacobian.invert()? * residual;
+        // The ball may not fit near the end of the guide.
+        let circle = (0..16).find_map(|_| {
+            let circle = rbf.contact_circle(t - step.z);
+            if circle.is_none() {
+                step /= 2.;
+            }
+            circle
+        });
+        contact = circle?.subs(side);
+        let next = parameters - step;
+        if next.near2(&parameters) {
+            return (residual.so_small() && a <= t && t <= b).then_some(t);
         }
         parameters = next;
     }
@@ -1673,6 +2131,210 @@ where
     ))
 }
 
+/// An edge continued beyond its vertex, in one piece while the faces around it are trimmed.
+struct Extension<C> {
+    whole: Edge<Point3, C>,
+    /// The original edge and the part beyond the vertex, along `whole`.
+    pieces: [Edge<Point3, C>; 2],
+}
+
+/// Meets a contact with the continuation of `edge` beyond its end at the chain. The end faces keep
+/// their surfaces there, so the continuation has to lie on both supports of the edge.
+fn extend_past_vertex<C, S>(
+    shell: &Shell<Point3, C, S>,
+    curve: &mut C,
+    edge: &Edge<Point3, C>,
+    at_start: bool,
+) -> Option<(Extension<C>, Vertex<Point3>)>
+where
+    C: FilletedCurve<S>,
+    S: FilletedSurface<C>,
+    NurbsCurve<Vector4>: ToSameGeometry<C>,
+{
+    let adjacent = edge.oriented_curve();
+    let (a, b) = adjacent.range_tuple();
+    let (far, near) = if at_start { (a, b) } else { (b, a) };
+    let bounds = (near.min(2. * near - far), near.max(2. * near - far));
+    let range = curve.range_tuple();
+    let hint = if at_start { range.0 } else { range.1 };
+    let (t, end) = intersect_samples(
+        range,
+        bounds,
+        (hint, near),
+        |t| Some(curve.subs(t)),
+        |s| Some(adjacent.subs(s)),
+        |t| Some(curve.der(t)),
+        |s| Some(adjacent.der(s)),
+    )?;
+    let vertex = Vertex::new(curve.subs(t).midpoint(adjacent.subs(end)));
+    let beyond = conic_arc(&adjacent, near, end)?;
+    let mut supports = shell
+        .iter()
+        .filter(|face| face.edge_iter().any(|e| e.id() == edge.id()))
+        .map(|face| face.surface());
+    if !supports.all(|surface| {
+        (1..=16).all(|i| {
+            let point = beyond.subs(i as f64 / 16.);
+            surface.search_parameter(point, None, 100).is_some()
+        })
+    }) {
+        return None;
+    }
+    trim_contact_parameter(curve, t, at_start)?;
+    let whole = conic_arc(&adjacent, far, end)?.to_same_geometry();
+    let beyond = beyond.to_same_geometry();
+    let extension = if at_start {
+        Extension {
+            whole: Edge::new(edge.front(), &vertex, whole),
+            pieces: [edge.clone(), Edge::new(edge.back(), &vertex, beyond)],
+        }
+    } else {
+        Extension {
+            whole: Edge::new(&vertex, edge.back(), whole.inverse()),
+            pieces: [
+                Edge::new(&vertex, edge.front(), beyond.inverse()),
+                edge.clone(),
+            ],
+        }
+    };
+    Some((extension, vertex))
+}
+
+/// Meets a contact with a second line in which the faces of `edge` cross, from the vertex of the
+/// chain. A cone and a plane through its axis have one on either side of the apex.
+fn extend_from_vertex<C, S>(
+    shell: &Shell<Point3, C, S>,
+    curve: &mut C,
+    edge: &Edge<Point3, C>,
+    at_start: bool,
+) -> Option<(Extension<C>, Vertex<Point3>)>
+where
+    C: FilletedCurve<S>,
+    S: FilletedSurface<C>,
+    NurbsCurve<Vector4>: ToSameGeometry<C>,
+{
+    let vertex = if at_start { edge.back() } else { edge.front() };
+    let supports: Vec<S> = shell
+        .iter()
+        .filter(|face| face.edge_iter().any(|e| e.id() == edge.id()))
+        .map(|face| face.surface())
+        .collect();
+    let range = curve.range_tuple();
+    let hint = if at_start { range.0 } else { range.1 };
+    let (t, end, line) = supports.iter().find_map(|surface| {
+        let uv = surface.search_parameter(vertex.point(), None, 100)?;
+        let (_, t) = algo::surface::search_intersection_parameter(surface, uv, curve, hint, 100)?;
+        let end = curve.subs(t);
+        let line = Line(vertex.point(), end);
+        let mut stations = (1..=16).map(|i| line.subs(i as f64 / 16.));
+        stations
+            .all(|p| {
+                let mut on = supports.iter().map(|s| s.search_parameter(p, None, 100));
+                on.all(|uv| uv.is_some())
+            })
+            .then_some((t, end, line))
+    })?;
+    if end.near(&vertex.point()) {
+        return None;
+    }
+    trim_contact_parameter(curve, t, at_start)?;
+    let end = Vertex::new(end);
+    let points = [line.0, line.1].map(|p| p.to_homogeneous()).to_vec();
+    let beyond = NurbsCurve::new(BSplineCurve::new(KnotVec::bezier_knot(1), points));
+    let beyond = Edge::new(vertex, &end, beyond.to_same_geometry());
+    let curve = edge.oriented_curve();
+    let extension = if at_start {
+        Extension {
+            whole: Edge::new_unchecked(edge.front(), &end, curve),
+            pieces: [edge.clone(), beyond],
+        }
+    } else {
+        Extension {
+            whole: Edge::new_unchecked(&end, edge.back(), curve),
+            pieces: [beyond.inverse(), edge.clone()],
+        }
+    };
+    Some((extension, end))
+}
+
+/// Continues an edge between two faces of one surface beyond its end at `vertex` to `w`, which lies
+/// at `parameter` on the curve of the edge. Any curve on the surface separates the faces there.
+fn extend_seam<C, S>(
+    shell: &Shell<Point3, C, S>,
+    edge: &Edge<Point3, C>,
+    vertex: &Vertex<Point3>,
+    (w, parameter): (&Vertex<Point3>, f64),
+) -> Option<Extension<C>>
+where
+    C: FilletedCurve<S>,
+    S: FilletedSurface<C>,
+    PCurve<BSplineCurve<Point2>, S>: ToSameGeometry<C>,
+{
+    let (a, b) = edge.curve().range_tuple();
+    let end = if edge.absolute_front() == vertex {
+        a
+    } else {
+        b
+    };
+    if (parameter - end) * (end - (a + b) / 2.) <= 0. {
+        return None;
+    }
+    let mut supports = shell
+        .iter()
+        .filter(|face| face.edge_iter().any(|e| e.id() == edge.id()))
+        .map(|face| face.surface());
+    let surface = supports.next()?;
+    let (u0, v0) = surface.search_parameter(vertex.point(), None, 100)?;
+    let (u1, v1) = surface.search_parameter(w.point(), Some((u0, v0)), 100)?;
+    let line = BSplineCurve::from(Line(Point2::new(u0, v0), Point2::new(u1, v1)));
+    let beyond = PCurve::new(line, surface);
+    if !supports.all(|other| {
+        (0..=16).all(|i| {
+            let point = beyond.subs(i as f64 / 16.);
+            other.search_parameter(point, None, 100).is_some()
+        })
+    }) {
+        return None;
+    }
+    let beyond = Edge::new(vertex, w, beyond.to_same_geometry());
+    let curve = edge.oriented_curve();
+    Some(if edge.back() == vertex {
+        Extension {
+            whole: Edge::new_unchecked(edge.front(), w, curve),
+            pieces: [edge.clone(), beyond],
+        }
+    } else {
+        Extension {
+            whole: Edge::new_unchecked(w, edge.back(), curve),
+            pieces: [beyond.inverse(), edge.clone()],
+        }
+    })
+}
+
+/// The arc of `curve` from `a` to `b`, less than half a turn, for a line or a conic evaluated at
+/// an affine image of its angle. Other curves give an arc that leaves them.
+fn conic_arc(curve: &impl ParametricCurve3D, a: f64, b: f64) -> Option<NurbsCurve<Vector4>> {
+    let [p, middle, q] = [a, (a + b) / 2., b].map(|t| curve.subs(t));
+    let (u, v) = (curve.der(a), curve.der(b));
+    let (chord, turn) = (q - p, u.cross(v));
+    let points = if turn.magnitude() <= TOLERANCE * u.magnitude() * v.magnitude() {
+        vec![p.to_homogeneous(), q.to_homogeneous()]
+    } else {
+        let apex = p + u * (chord.cross(v).dot(turn) / turn.magnitude2());
+        let weight = (middle - p.midpoint(q)).magnitude() / (apex - middle).magnitude();
+        if !weight.is_finite() || (apex - p).dot(u) * (b - a) <= 0. {
+            return None;
+        }
+        vec![
+            p.to_homogeneous(),
+            apex.to_homogeneous() * weight,
+            q.to_homogeneous(),
+        ]
+    };
+    let knots = KnotVec::bezier_knot(points.len() - 1);
+    Some(NurbsCurve::new(BSplineCurve::new(knots, points)))
+}
+
 pub(super) fn trim_contact_edge<C: FilletedCurve<S>, S>(
     curve: &mut C,
     edge: &Edge<Point3, C>,
@@ -1720,8 +2382,8 @@ fn intersect_trimmed_curves<C: ParametricCurve3D + BoundedCurve>(
         curve0.range_tuple(),
         curve1.range_tuple(),
         hint,
-        |t| Some(curve0.subs(t)),
-        |t| Some(curve1.subs(t)),
+        |t| curve0.try_subs(t),
+        |t| curve1.try_subs(t),
         |t| Some(curve0.der(t)),
         |t| Some(curve1.der(t)),
     )

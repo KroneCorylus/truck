@@ -341,6 +341,23 @@ fn no_chamfer_cuts_into_a_cavity() {
     check_every_chamfer(hollowed, &[0, 0]);
 }
 
+/// Nothing crosses the bevel when the cavity lies wholly in the corner that it removes.
+#[test]
+fn no_chamfer_leaves_a_cavity_outside_the_body() {
+    let hollowed = |top: f64| {
+        let low = if top > 2.5 { 2.7 } else { 1.7 };
+        let (min, max) = ([1., 3.3, low], [3., 3.5, low + 0.2]);
+        assert_eq!(min[1] + min[2] > 5.6, top > 2.5);
+        assert_eq!(max[1] + max[2] < 5.6, top < 2.5);
+        let mut boundaries = cuboid([0.; 3], [WIDTH, 3.6, HEIGHT]).into_boundaries();
+        let mut void = cuboid(min, max);
+        void.not();
+        boundaries.extend(void.into_boundaries());
+        (Solid::new(boundaries), 2. * 0.2 * 0.2)
+    };
+    check_every_chamfer(hollowed, &[0, 0]);
+}
+
 /// The boolean leaves the mouth of this pocket an edge that has no point at some parameter.
 #[test]
 fn a_face_with_an_unresolved_edge_reports_a_diagnostic() {

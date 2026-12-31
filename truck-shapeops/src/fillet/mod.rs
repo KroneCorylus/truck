@@ -44,8 +44,9 @@
 //! and [`crate::and`] / [`crate::or`]. [`crate::fillet::BlendResult`] exposes modified and generated faces for
 //! application topology naming; its IDs are process-local, not persistent names. Use each face's
 //! edge and vertex iterators to name its boundaries. Failures return `None` without editing the
-//! input. The local blend must fit its neighbouring faces and avoid distant faces and cavities;
-//! these operations do not perform a global collision or self-intersection check.
+//! input. The local blend must fit its neighbouring faces and avoid distant faces and cavities,
+//! which the operations on solids check. Faces that share a vertex with the blend are not checked
+//! for collisions, and the generic shell and face functions check neither.
 //!
 //! STEP has no native rolling-ball surface entity. Call `truck_stepio::out::prepare_for_step`
 //! with an explicit tolerance before formatting: it preserves compressed topology while fitting

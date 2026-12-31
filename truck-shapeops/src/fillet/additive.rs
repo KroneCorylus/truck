@@ -1,4 +1,7 @@
-use super::{modeling::BlendResult, planar::contains_patch};
+use super::{
+    modeling::{is_sampled, BlendResult},
+    planar::contains_patch,
+};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::result::Result;
 use truck_base::diagnostics::{Code, Diagnostic};
@@ -126,6 +129,14 @@ pub(super) fn fillet(
             }
             fillers.push(filler);
         }
+    }
+    // The union meshes the whole body.
+    if !solid.edge_iter().all(|edge| is_sampled(&edge, tol)) {
+        return Err(Diagnostic::new(
+            Code::ProjectionFailed,
+            "fillet_solid_edges",
+            "sample_boundary",
+        ));
     }
     let mut result = solid.clone();
     for filler in fillers {

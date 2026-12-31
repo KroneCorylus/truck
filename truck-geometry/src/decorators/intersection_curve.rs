@@ -249,7 +249,13 @@ fn uv_der_n(
     let mat = Matrix3::from_cols(uder, vder, normal);
     let b = cder_n - sum;
     let uv_der_n = mat.invert().unwrap() * b;
-    debug_assert!(uv_der_n.z.abs() < 1.0e-4, "{}", uv_der_n.z.abs());
+    // The derivative and its rounding are unbounded where the curve turns away from its leader.
+    let rounding = 1.0e-12 * cder_n.magnitude();
+    debug_assert!(
+        uv_der_n.z.abs() < 1.0e-4 + rounding,
+        "{}",
+        uv_der_n.z.abs()
+    );
     Vector2::new(uv_der_n.x, uv_der_n.y)
 }
 
