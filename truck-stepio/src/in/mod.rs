@@ -2082,14 +2082,18 @@ impl From<&CylindricalSurface> for step_geometry::CylindricalSurface {
     #[inline(always)]
     fn from(cs: &CylindricalSurface) -> Self {
         let mat = Matrix4::from(&cs.position);
-        let x = mat[0].truncate();
-        let z = mat[2].truncate();
-        let center = Point3::from_homogeneous(mat[3]);
-        let radius = cs.radius;
-        let p = center + x * radius;
-        let mut res = Processor::new(RevolutedCurve::by_revolution(Line(p, p + z), center, z));
-        res.invert();
-        res
+        // The section stays circular under direction ratios of any length.
+        let z = mat[2].truncate().normalize();
+        let y = z.cross(mat[0].truncate()).normalize();
+        let x = y.cross(z);
+        let mat = Matrix4::from_cols(x.extend(0.0), y.extend(0.0), z.extend(0.0), mat[3]);
+        // Far from the origin, rounding the ends of a unit ruling would tilt it off the axis.
+        let p = Point3::new(cs.radius, 0.0, 0.0);
+        let z = Vector3::unit_z();
+        let rev = RevolutedCurve::by_revolution(Line(p, p + z), Point3::origin(), z);
+        let mut processor = Processor::with_transform(rev, mat);
+        processor.invert();
+        processor
     }
 }
 

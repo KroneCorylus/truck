@@ -745,8 +745,18 @@ impl Elementary {
                 center,
                 axis,
                 major,
-                ..
-            } => p - (center + major * radial(p, center, axis).normalize()),
+                minor,
+            } => {
+                let foot = major * radial(p, center, axis).normalize();
+                // The inner sheet of a tube that crosses the axis belongs to the far circle.
+                let [near, far] = [center + foot, center - foot].map(|tube| p - tube);
+                let miss = |v: Vector3| (v.magnitude() - minor).abs();
+                if miss(near) <= miss(far) {
+                    near
+                } else {
+                    far
+                }
+            }
         }
     }
 
@@ -1272,7 +1282,10 @@ fn revolved_circle(
     }
     let r = radial(center, origin, axis);
     Some(match r.so_small() {
-        true => Elementary::Sphere { center, radius },
+        true => Elementary::Sphere {
+            center: center - r,
+            radius,
+        },
         false => Elementary::Torus {
             center: center - r,
             axis,

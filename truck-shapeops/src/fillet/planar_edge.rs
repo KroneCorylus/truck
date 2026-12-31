@@ -1,6 +1,6 @@
 #[path = "unequal_box.rs"]
 mod unequal_box;
-use super::planar::{sample_wire, valid_boundaries};
+use super::planar::{trim_error, try_sample_wire, valid_boundaries};
 use rustc_hash::FxHashMap as HashMap;
 use std::result::Result;
 use truck_base::diagnostics::{Code, Diagnostic};
@@ -18,6 +18,54 @@ pub(super) fn blend_edges(
     selected: &[(EdgeID, Blend)],
     tol: f64,
 ) -> Result<Shell, Diagnostic> {
+    blend_sequence(shell, selected, tol, false).map(|sequence| sequence.shell)
+}
+
+struct Cut {
+    id: EdgeID,
+    kind: Blend,
+    sides: [usize; 2],
+    index: usize,
+    ends: [VertexID; 2],
+    point: Point3,
+    axis: Vector3,
+}
+
+impl Cut {
+    fn is_parallel(&self, other: &Self) -> bool {
+        self.axis.cross(other.axis).magnitude() <= TOLERANCE
+    }
+
+    fn shares_support(&self, other: &Self) -> bool {
+        self.sides.iter().any(|side| other.sides.contains(side))
+    }
+
+    /// Whether no parallel cut shares a support with this one.
+    fn is_crossing(&self, work: &[Self]) -> bool {
+        !work
+            .iter()
+            .any(|c| c.id != self.id && c.is_parallel(self) && c.shares_support(self))
+    }
+}
+
+/// The result of [`blend_sequence`].
+pub(super) struct Sequence {
+    /// Replacements of the retained input faces, then the generated faces.
+    pub shell: Shell,
+    /// Input faces that survive, by index.
+    pub retained: Vec<usize>,
+    /// The selected edge behind each generated face.
+    pub sources: Vec<EdgeID>,
+}
+
+/// Applies the blends in face order, whatever the selection order. With `consume`,
+/// parallel cuts may remove the supports they exhaust exactly.
+pub(super) fn blend_sequence(
+    shell: &Shell,
+    selected: &[(EdgeID, Blend)],
+    tol: f64,
+    consume: bool,
+) -> Result<Sequence, Diagnostic> {
     let error = |code| Diagnostic::new(code, "blend", "intersect_straight_blends");
     let mut work = Vec::new();
     for &(id, kind) in selected {
@@ -45,25 +93,45 @@ pub(super) fn blend_edges(
         {
             return Err(error(Code::UnsupportedGeometry));
         }
-        let curved = [a, b].iter().any(|&i| {
-            !matches!(
+        work.push(Cut {
+            id,
+            kind,
+            sides: [a, b],
+            index,
+            ends: [edge.front().id(), edge.back().id()],
+            point: edge.front().point() + (edge.back().point() - edge.front().point()) / 2.,
+            axis,
+        });
+    }
+    let planar = |cut: &Cut| {
+        cut.sides.iter().all(|&i| {
+            matches!(
                 shell[i].surface().elementary(),
                 Some((Elementary::Plane(_), _))
             )
-        });
-        work.push((
-            !curved,
-            a,
-            b,
-            index,
-            edge.front().point() + (edge.back().point() - edge.front().point()) / 2.,
-            axis,
-            kind,
-        ));
+        })
+    };
+    if consume && !separable(shell, &work) {
+        return Err(error(Code::UnsupportedTopology));
     }
-    work.sort_by_key(|&(planar, a, b, index, _, _, _)| (planar, a, b, index));
+    // A consuming cut needs flat caps, so crossing cuts come last.
+    let mut order: Vec<_> = work.iter().collect();
+    order.sort_by_key(|cut| {
+        let crossing = consume && cut.is_crossing(&work);
+        (crossing, planar(cut), cut.sides, cut.index)
+    });
     let mut result = shell.clone();
-    for (_, a, b, _, point, axis, kind) in work {
+    let mut retained: Vec<_> = (0..shell.len()).collect();
+    let mut sources = Vec::new();
+    for cut in order {
+        let slot = |face| {
+            retained
+                .iter()
+                .position(|&i| i == face)
+                .ok_or_else(|| error(Code::OutsideNeighbour))
+        };
+        let (a, b) = (slot(cut.sides[0])?, slot(cut.sides[1])?);
+        let (point, axis) = (cut.point, cut.axis);
         let candidates: Vec<_> = result[a]
             .edge_iter()
             .filter(|e| {
@@ -85,9 +153,77 @@ pub(super) fn blend_edges(
                 distance(a).total_cmp(&distance(b))
             })
             .ok_or_else(|| error(Code::UnsupportedTopology))?;
-        result = blend(&result, edge.id(), kind, tol)?;
+        result = match blend(&result, edge.id(), cut.kind, tol) {
+            Err(e) if consume && e.code == Code::OutsideNeighbour => {
+                let leading = Some(retained.len());
+                let (next, consumed) = blend_one(&result, edge.id(), cut.kind, tol, leading)?;
+                for face in consumed.into_iter().rev() {
+                    retained.remove(face);
+                }
+                next
+            }
+            next => next?,
+        };
+        sources.resize(result.len() - retained.len(), cut.id);
     }
-    Ok(result)
+    Ok(Sequence {
+        shell: result,
+        retained,
+        sources,
+    })
+}
+
+/// Whether successive cuts build a simultaneous selection, whatever the face order.
+///
+/// Some cuts must share supports, all in one direction, and the cuts crossing them must
+/// have separate supports. The two kinds may meet only in pairs of equal convex rounds whose
+/// common face is perpendicular to the other two, where the cylinders share a planar miter.
+fn separable(shell: &Shell, work: &[Cut]) -> bool {
+    let normal = |face: usize| match shell[face].oriented_surface() {
+        Surface::Plane(plane) => Some(plane.normal()),
+        _ => None,
+    };
+    let miter = |c: &Cut, d: &Cut, vertex: VertexID| {
+        let Some(&common) = c.sides.iter().find(|side| d.sides.contains(side)) else {
+            return false;
+        };
+        let convex = |cut: &Cut| {
+            let [a, b] = cut.sides.map(normal);
+            a.zip(b)
+                .is_some_and(|(a, b)| a.cross(b).dot(cut.axis) > TOLERANCE)
+        };
+        let valence = shell
+            .iter()
+            .filter(|f| f.vertex_iter().any(|v| v.id() == vertex))
+            .count();
+        matches!((c.kind, d.kind), (Blend::Fillet(r), Blend::Fillet(s)) if r == s)
+            && valence == 3
+            && convex(c)
+            && convex(d)
+            && c.sides
+                .iter()
+                .chain(&d.sides)
+                .filter(|&&side| side != common)
+                .all(|&side| {
+                    normal(common)
+                        .zip(normal(side))
+                        .is_some_and(|(n, m)| n.dot(m).abs() <= TOLERANCE)
+                })
+    };
+    let compatible = |c: &Cut, d: &Cut| match (c.is_crossing(work), d.is_crossing(work)) {
+        (true, true) => !c.shares_support(d),
+        (false, false) => c.is_parallel(d),
+        _ => true,
+    };
+    let corners = |c: &Cut, d: &Cut| {
+        let mut shared = c.ends.iter().filter(|v| d.ends.contains(v));
+        shared.all(|&vertex| miter(c, d, vertex))
+    };
+    (work.len() == 1 || !work.iter().all(|c| c.is_crossing(work)))
+        && work
+            .iter()
+            .enumerate()
+            .all(|(i, c)| work[..i].iter().all(|d| compatible(c, d) && corners(c, d)))
 }
 
 pub(super) fn blend(
@@ -96,18 +232,18 @@ pub(super) fn blend(
     blend: Blend,
     tol: f64,
 ) -> Result<Shell, Diagnostic> {
-    blend_one(shell, id, blend, tol, false).map(|(shell, _)| shell)
+    blend_one(shell, id, blend, tol, None).map(|(shell, _)| shell)
 }
 
-// Only the solid-level caller can omit a face from the history. Batch operations
-// still need all original face slots to locate their remaining selections.
-pub(super) fn blend_one(
+/// `consume` requires the cut to exhaust a support, returned by its index. It holds the
+/// number of leading faces that come from the input; blends of the same selection follow.
+fn blend_one(
     shell: &Shell,
     id: EdgeID,
     blend: Blend,
     tol: f64,
-    consume: bool,
-) -> Result<(Shell, Option<usize>), Diagnostic> {
+    consume: Option<usize>,
+) -> Result<(Shell, Vec<usize>), Diagnostic> {
     let operation = match blend {
         Blend::Fillet(_) => "fillet_solid_edges",
         Blend::Chamfer(_) => "chamfer_solid_edge",
@@ -123,7 +259,7 @@ pub(super) fn blend_one(
         return Err(error(Code::UnsupportedTopology));
     };
     let edge = shell[a].edge_iter().find(|e| e.id() == id).unwrap();
-    if consume {
+    if consume.is_some() {
         for face in [&shell[a], &shell[b]] {
             if !matches!(face.surface(), Surface::Plane(_))
                 || face.absolute_boundaries().len() != 1
@@ -221,12 +357,11 @@ pub(super) fn blend_one(
         builder::line(&contact[0][0], &contact[1][0]),
         builder::line(&contact[0][1], &contact[1][1]),
     ];
-    let mut consumed = None;
-    if consume {
+    let mut consumed = Vec::new();
+    if let Some(sources) = consume {
         let outside = || error(Code::OutsideNeighbour);
         // Only a through cut on a prism can be certified from its two cap trims.
-        if removed.len() != 2
-            || n.cross(m).dot(axis) <= 0.
+        if n.cross(m).dot(axis) <= 0.
             || transitions
                 .iter()
                 .any(|(paths, walk)| !walk.is_empty() || paths.iter().any(|path| !path.is_empty()))
@@ -248,6 +383,7 @@ pub(super) fn blend_one(
         {
             return Err(outside());
         }
+        let mut between_blends = true;
         for (i, side) in [a, b].into_iter().enumerate() {
             let face = &shell[side];
             let (v, w) = (&contact[0][i], &contact[1][i]);
@@ -265,9 +401,14 @@ pub(super) fn blend_one(
                 .edge_iter()
                 .find(|e| (e.front() == v && e.back() == w) || (e.front() == w && e.back() == v))
             {
-                if consumed.replace(side).is_some() || existing.id() == id {
+                if existing.id() == id {
                     return Err(outside());
                 }
+                between_blends &= shell
+                    .iter()
+                    .skip(sources)
+                    .any(|f| f.edge_iter().any(|e| e.id() == existing.id()));
+                consumed.push(side);
                 lines[i] = if existing.front() == v {
                     existing
                 } else {
@@ -275,7 +416,11 @@ pub(super) fn blend_one(
                 };
             }
         }
-        if consumed.is_none() {
+        // Both supports may vanish only where the cut closes a gap between two blends.
+        if consumed.is_empty()
+            || removed.len() != 2 * consumed.len()
+            || (consumed.len() == 2 && !between_blends)
+        {
             return Err(outside());
         }
     }
@@ -393,7 +538,8 @@ pub(super) fn blend_one(
                 boundary.invert();
             }
             // The visible half of a cylinder projects injectively onto its tangent plane.
-            let samples = sample_wire(&boundary, tol);
+            let samples =
+                try_sample_wire(&boundary, tol).ok_or_else(|| error(Code::ProjectionFailed))?;
             let normal = cap_normal.unwrap();
             if !samples
                 .iter()
@@ -405,7 +551,8 @@ pub(super) fn blend_one(
             cap_patches.push(
                 Face::try_new(
                     vec![boundary.clone()],
-                    extend_surface(cap, &[boundary], tol),
+                    extend_surface(cap, &[boundary], tol)
+                        .ok_or_else(|| error(Code::ProjectionFailed))?,
                 )
                 .map_err(|e| error(Code::InvalidOutputTopology).with_coded_source(e))?,
             );
@@ -564,11 +711,19 @@ pub(super) fn blend_one(
                 })?;
                 let leader = edge.curve();
                 // The cubic guides intersection searches; the two exact surfaces define the curve.
-                edge.set_curve(Curve::IntersectionCurve(IntersectionCurve::new(
+                let mut curve = IntersectionCurve::new(
                     Box::new(wall),
                     Box::new(surface.clone()),
                     Box::new(leader),
-                )));
+                );
+                // The two faces sample it in opposite directions, and expect to succeed.
+                for _ in 0..2 {
+                    curve
+                        .try_parameter_division(curve.range_tuple(), tol)
+                        .ok_or_else(|| error(Code::BlendConstructionFailed))?;
+                    curve.invert();
+                }
+                edge.set_curve(Curve::IntersectionCurve(curve));
                 edge
             };
             connectors.insert((v0.id(), v1.id()), edge.clone());
@@ -579,7 +734,7 @@ pub(super) fn blend_one(
     }
     let mut result = Shell::new();
     for (f, face) in shell.iter().enumerate() {
-        if Some(f) == consumed {
+        if consumed.contains(&f) {
             continue;
         }
         let mut boundaries = Vec::new();
@@ -628,13 +783,16 @@ pub(super) fn blend_one(
         if let Some((Elementary::Plane(plane), forward)) = face.oriented_surface().elementary() {
             let normal = plane.normal().normalize() * if forward { 1. } else { -1. };
             if !valid_boundaries(face, &boundaries, normal, tol) {
-                return Err(error(Code::OutsideNeighbour).face(f));
+                let refused = error(Code::OutsideNeighbour).face(f);
+                let wires = face.boundaries();
+                return Err(trim_error(wires.iter().chain(&boundaries), tol, refused));
             }
         }
         result.push(
             Face::try_new(
                 boundaries.clone(),
-                extend_surface(face.oriented_surface(), &boundaries, tol),
+                extend_surface(face.oriented_surface(), &boundaries, tol)
+                    .ok_or_else(|| error(Code::ProjectionFailed).face(f))?,
             )
             .map_err(|e| error(Code::InvalidOutputTopology).with_coded_source(e))?,
         );
@@ -647,7 +805,8 @@ pub(super) fn blend_one(
     result.push(
         Face::try_new(
             vec![boundary.clone()],
-            extend_surface(surface, &[boundary], tol),
+            extend_surface(surface, &[boundary], tol)
+                .ok_or_else(|| error(Code::ProjectionFailed))?,
         )
         .map_err(|e| error(Code::InvalidOutputTopology).with_coded_source(e))?,
     );
@@ -740,69 +899,70 @@ fn cylinder_miter(a: &Surface, b: &Surface, endpoints: [Point3; 2]) -> Option<Pl
     Some(Plane::new(origin, origin + x, origin + normal.cross(x)))
 }
 
-pub(super) fn extend_surface(surface: Surface, boundaries: &[Wire], tol: f64) -> Surface {
+/// Returns `None` if a boundary cannot be sampled.
+pub(super) fn extend_surface(surface: Surface, boundaries: &[Wire], tol: f64) -> Option<Surface> {
     // Extend the parameter domain with the boundary, preserving the analytic cylinder.
     if !matches!(surface.elementary(), Some((Elementary::Cylinder { .. }, _))) {
-        return surface;
+        return Some(surface);
     }
+    let samples = boundaries.iter().map(|w| try_sample_wire(w, tol));
+    let samples = samples.collect::<Option<Vec<_>>>()?.concat();
     if let Surface::RevolutedCurve(ref processor) = surface {
         let revolution = processor.entity();
         let Curve::Line(line) = revolution.entity_curve() else {
-            return surface;
+            return Some(surface);
         };
         let Some(inverse) = processor.transform().invert() else {
-            return surface;
+            return Some(surface);
         };
         let direction = line.1 - line.0;
         let (mut start, mut end) = (0_f64, 1_f64);
-        for point in boundaries.iter().flat_map(|w| sample_wire(w, tol)) {
+        for point in samples {
             let t =
                 (inverse.transform_point(point) - line.0).dot(direction) / direction.magnitude2();
             start = start.min(t);
             end = end.max(t);
         }
         if start == 0. && end == 1. {
-            return surface;
+            return Some(surface);
         }
-        return Surface::RevolutedCurve(processor.map_ref(|r| {
+        return Some(Surface::RevolutedCurve(processor.map_ref(|r| {
             RevolutedCurve::by_revolution(
                 Curve::Line(Line(line.0 + start * direction, line.0 + end * direction)),
                 r.origin(),
                 r.axis(),
             )
-        }));
+        })));
     }
     let Surface::Extruded(ref extrusion) = surface else {
-        return surface;
+        return Some(surface);
     };
     let vector = extrusion.extruding_vector();
-    let curve = crate::local::extend_conic(
-        extrusion.entity_curve(),
-        boundaries.iter().flat_map(|w| sample_wire(w, tol)),
-    );
+    let curve = crate::local::extend_conic(extrusion.entity_curve(), samples.iter().copied());
     let origin = curve.subs(curve.range_tuple().0);
     let (mut start, mut end) = (0_f64, 1_f64);
-    for point in boundaries.iter().flat_map(|w| sample_wire(w, tol)) {
+    for point in samples {
         let t = (point - origin).dot(vector) / vector.magnitude2();
         start = start.min(t);
         end = end.max(t);
     }
-    if start == 0. && end == 1. {
-        return if curve.range_tuple() == extrusion.entity_curve().range_tuple() {
-            surface
-        } else {
-            ExtrudedCurve::by_extrusion(curve, vector).into()
-        };
+    // A fitted crease can bulge past a limit between two samples.
+    let fitted = |edge: &Edge| matches!(edge.curve(), Curve::BSplineCurve(_));
+    if start == 0. && end == 1. && !boundaries.iter().flatten().any(fitted) {
+        return Some(
+            if curve.range_tuple() == extrusion.entity_curve().range_tuple() {
+                surface
+            } else {
+                ExtrudedCurve::by_extrusion(curve, vector).into()
+            },
+        );
     }
     // Boundary samples bound the analytic curve only up to their tessellation tolerance.
     let margin = tol / vector.magnitude();
     start -= margin;
     end += margin;
-    ExtrudedCurve::by_extrusion(
-        curve.transformed(Matrix4::from_translation(vector * start)),
-        vector * (end - start),
-    )
-    .into()
+    let curve = curve.transformed(Matrix4::from_translation(vector * start));
+    Some(ExtrudedCurve::by_extrusion(curve, vector * (end - start)).into())
 }
 
 fn section(
@@ -983,10 +1143,10 @@ fn trim_contact(
             old.front()
         };
         // A line can cross a curved end face twice; the crossing on this edge may be the far one.
-        for near in [current.point(), other.point()] {
-            let Some(point) = line_intersection(&surface, line, near) else {
-                break;
-            };
+        let roots = [current.point(), other.point()]
+            .into_iter()
+            .map_while(|near| line_intersection(&surface, line, near));
+        for point in edge_crossing(&surface, line, old).into_iter().chain(roots) {
             if point.near(&other.point()) {
                 removed.insert(old.id());
                 return Some((other.clone(), path));
@@ -1033,6 +1193,27 @@ fn trim_contact(
         end = next_face;
     }
     None
+}
+
+/// Where a contact line leaves its face through a straight edge shared with a cylinder.
+///
+/// Contact lines of rounds on one plane touch each other's cylinder. Roundoff splits that double
+/// root by far more than itself, but the two lines on the plane still cross at an angle.
+fn edge_crossing(end: &Surface, line: &Line<Point3>, edge: &Edge) -> Option<Point3> {
+    let (Some((Elementary::Cylinder { .. }, _)), Curve::Line(other)) =
+        (end.elementary(), edge.curve())
+    else {
+        return None;
+    };
+    let [u, v] = [line, &other].map(|l| (l.1 - l.0).normalize());
+    let normal = u.cross(v);
+    if normal.magnitude() <= TOLERANCE {
+        return None;
+    }
+    let delta = other.0 - line.0;
+    let gap = delta.dot(normal) / normal.magnitude();
+    let t = delta.cross(v).dot(normal) / normal.magnitude2();
+    (gap.abs() <= TOLERANCE).then(|| line.0 + u * t)
 }
 
 pub(super) fn line_intersection(
@@ -1106,5 +1287,53 @@ pub(super) fn line_intersection(
             })
         }),
         _ => numerical(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contact_lines_meet_the_edges_of_a_cylinder_wherever_they_lie() {
+        let turn = Matrix4::from_axis_angle(Vector3::new(1., 2., 3.).normalize(), Rad(0.73));
+        for (scale, shift) in [(1., 0.), (1., 100.), (10., 500.), (30., 2000.)] {
+            let place = Matrix4::from_translation(Vector3::new(shift, -shift, 0.7 * shift))
+                * turn
+                * Matrix4::from_scale(scale);
+            let circle: Edge = builder::circle_arc(
+                &Vertex::new(place.transform_point(Point3::new(2., 0., 0.))),
+                &Vertex::new(place.transform_point(Point3::new(0., 2., 0.))),
+                place.transform_point(Point3::new(2_f64.sqrt(), 2_f64.sqrt(), 0.)),
+            );
+            let axis = place.transform_vector(Vector3::unit_z());
+            let surface: Surface = ExtrudedCurve::by_extrusion(circle.curve(), axis * 5.).into();
+            // The steeper lines run at nine degrees to the axis.
+            for (angle, rise) in (0..90).flat_map(|angle| [(angle, 0.3), (angle, 6.3)]) {
+                let (y, x) = (angle as f64).to_radians().sin_cos();
+                let along = Vector3::new(-y, x, rise);
+                // Zero touches the cylinder. The others cross it twice, however close by.
+                for inset in [0., 1e-12, 1e-10, 1e-8, 1e-3].map(|inset| inset / scale) {
+                    let at = |t: f64| {
+                        let foot = Point3::new((2. - inset) * x, (2. - inset) * y, 1.);
+                        place.transform_point(foot + along * t)
+                    };
+                    let half = (inset * (4. - inset)).sqrt();
+                    let line = Line(at(-3.), at(-2.));
+                    for expected in [-half, half].map(at) {
+                        let edge = builder::line(
+                            &Vertex::new(expected - axis),
+                            &Vertex::new(expected + axis),
+                        );
+                        let found = edge_crossing(&surface, &line, &edge).unwrap();
+                        assert!(found.distance(expected) < 1e-9, "{inset} {found:?}");
+                        if inset * scale >= 1e-10 {
+                            let root = line_intersection(&surface, &line, expected).unwrap();
+                            assert!(root.distance(expected) < 2e-5, "{inset} {root:?}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

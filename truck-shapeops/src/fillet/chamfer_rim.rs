@@ -1,4 +1,4 @@
-use super::planar::valid_boundaries;
+use super::{chamfer_miter::Sourced, planar::valid_boundaries};
 use rustc_hash::FxHashMap as HashMap;
 use truck_modeling::*;
 
@@ -6,7 +6,7 @@ use truck_modeling::*;
 // planar strips, conical corners and contacts that are transformed copies of the rim.
 // When an inset consumes a corner, its cone ends at an apex and the two neighbouring
 // planar chamfers meet along a new straight ridge below it.
-pub(super) fn chamfer(shell: &Shell, wire: &Wire, d0: f64, d1: f64, tol: f64) -> Option<Shell> {
+pub(super) fn chamfer(shell: &Shell, wire: &Wire, d0: f64, d1: f64, tol: f64) -> Option<Sourced> {
     construct(shell, wire, d0, d1, tol, false)
 }
 
@@ -16,7 +16,7 @@ pub(super) fn chamfer_selection(
     d0: f64,
     d1: f64,
     tol: f64,
-) -> Option<Shell> {
+) -> Option<Sourced> {
     construct(shell, wire, d0, d1, tol, true)
 }
 
@@ -27,7 +27,7 @@ fn construct(
     d1: f64,
     tol: f64,
     planar_corners: bool,
-) -> Option<Shell> {
+) -> Option<Sourced> {
     if wire.len() < 3 {
         return None;
     }
@@ -370,7 +370,8 @@ fn construct(
         }
         result.push(Face::try_new(vec![boundary], surface).ok()?);
     }
-    Some(result)
+    let sources = wire.iter().map(|edge| Some(edge.id())).collect();
+    Some((result, sources))
 }
 
 fn intersection(p: Point3, a: Vector3, q: Point3, b: Vector3, normal: Vector3) -> Option<Point3> {

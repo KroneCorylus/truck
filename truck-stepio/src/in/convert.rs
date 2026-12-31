@@ -294,9 +294,16 @@ impl Table {
                 boundaries.push(edges);
             }
         }
-        support_domain::fit(&mut surface, &boundaries, edges);
+        // The pcurves bounding a revolution use the coordinates of the imported surface.
         if let Some(trimmed) = support_domain::trimmed_revolution(&surface, &face, self) {
             surface = trimmed;
+        }
+        support_domain::fit(&mut surface, &boundaries, edges);
+        if let Some(plane) = support_domain::long_plane(&step_surface, &boundaries, edges) {
+            surface = Surface::ElementarySurface(ElementarySurface::Plane(plane));
+            if !face.same_sense {
+                surface.invert();
+            }
         }
         Ok(CompressedFace {
             surface,

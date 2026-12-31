@@ -1,4 +1,5 @@
 mod common;
+use truck_base::diagnostics::Code;
 use truck_modeling::*;
 use truck_shapeops::fillet::try_fillet_solid_edges_with_radii;
 
@@ -230,19 +231,83 @@ fn unequal_box_guards_preserve_input() {
                 && ids.insert(e.id())
         })
         .collect();
-    let selected: Vec<_> = adjacent
-        .iter()
-        .filter(|e| (e.back().point() - e.front().point()).z.abs() < 1e-6)
-        .map(|e| e.id())
-        .collect();
+    let along = |axis: Vector3| {
+        adjacent
+            .iter()
+            .find(|e| {
+                let direction = (e.back().point() - e.front().point()).normalize();
+                direction.cross(axis.normalize()).magnitude() < 1e-9
+            })
+            .unwrap()
+            .id()
+    };
+    // The top corner is not square, with edges of length 6 sqrt(1.04) and 5.
+    let slanted = Vector3::new(0.2, 1., 0.);
+    let (a, b) = (along(slanted), along(Vector3::unit_x()));
     let before = serde_json::to_string(&skew.compress()).unwrap();
-    assert!(try_fillet_solid_edges_with_radii(
-        &skew,
-        &[(selected[0], 1.), (selected[1], 0.5)],
-        0.001
-    )
-    .is_err());
-    assert_eq!(before, serde_json::to_string(&skew.compress()).unwrap());
+    let sine = 1. / slanted.magnitude();
+    let gap = 1. - std::f64::consts::PI / 4.;
+    for (ra, rb) in [(1., 0.5), (0.5, 1.)] {
+        // Both rounds remove their strips, and share the same corner whichever is larger.
+        let strips = ra * ra * 6. * slanted.magnitude() + rb * rb * 5.;
+        let volume = 210. - gap * strips + 0.03168727156106706 / sine;
+        let mut previous: Option<String> = None;
+        for order in [[(a, ra), (b, rb)], [(b, rb), (a, ra)]] {
+            let result = try_fillet_solid_edges_with_radii(&skew, &order, 0.001).unwrap();
+            assert_eq!(before, serde_json::to_string(&skew.compress()).unwrap());
+            assert!(result.solid.is_geometric_consistent());
+            common::assert_counts(&result.solid, 12, 18, 8);
+            common::assert_solid(&result.solid, volume, &[0], 0.001);
+            common::assert_solid(&result.solid, volume, &[0], 0.00025);
+            common::blend::assert_step(&result.solid, volume, 0.001);
+            let text = serde_json::to_string(&result.solid.compress()).unwrap();
+            assert!(previous.replace(text.clone()).is_none_or(|p| p == text));
+
+            let [f, g] = &result.generated_faces[..] else {
+                panic!("two rounds expected")
+            };
+            let seams: Vec<_> = f
+                .edge_iter()
+                .filter(|e| g.edge_iter().any(|other| other.id() == e.id()))
+                .collect();
+            let [seam] = &seams[..] else {
+                panic!("one crease expected")
+            };
+            // Inward distances from the two walls, which pass through the corner.
+            let curve = seam.curve();
+            let (lo, hi) = curve.range_tuple();
+            for i in 0..=256 {
+                let p = curve.subs(lo + (hi - lo) * i as f64 / 256.);
+                let depth = 7. - p.z;
+                let insets = [(corner.x - p.x + 0.2 * (p.y - corner.y)) * sine, p.y];
+                assert!((-1e-9..=0.5 + 1e-9).contains(&depth));
+                for (inset, r) in insets.into_iter().zip([ra, rb]) {
+                    assert!(((inset - r).hypot(depth - r) - r).abs() < 1e-7);
+                    assert!((-1e-7..=r + 1e-7).contains(&inset));
+                }
+            }
+            // The rounds touch the top in lines parallel to its edges, at their own radii.
+            let start = corner + slanted * rb + Vector3::unit_x() * (-ra / sine);
+            for face in [f, g] {
+                assert!(face.vertex_iter().any(|v| v.point().near(&start)));
+            }
+        }
+    }
+    for (ra, rb, code) in [
+        // The contact would cross the opposite edge of the top.
+        (5.5, 0.5, Code::OutsideNeighbour),
+        (0.5, 6.5, Code::OutsideNeighbour),
+        // The larger round would be deeper than the walls.
+        (0.5, 7.5, Code::OutsideNeighbour),
+        (1., 1. + 1e-8, Code::UnsupportedGeometry),
+        (1., f64::NAN, Code::InvalidParameter),
+    ] {
+        for order in [[(a, ra), (b, rb)], [(b, rb), (a, ra)]] {
+            let error = try_fillet_solid_edges_with_radii(&skew, &order, 0.001).unwrap_err();
+            assert_eq!(error.code, code, "{ra} {rb} {}", error.stage);
+            assert_eq!(before, serde_json::to_string(&skew.compress()).unwrap());
+        }
+    }
 }
 
 #[test]

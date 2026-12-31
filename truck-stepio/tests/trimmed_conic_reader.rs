@@ -398,3 +398,78 @@ fn shifted_interior_vertex_trims_preserve_reversed_arcs() {
         }
     }
 }
+
+/// The point of a circle at the sum of `terms`, without rounding that sum.
+fn circle_point(radius: f64, terms: &[f64]) -> Point3 {
+    let (t, rest) = terms.iter().fold((0.0_f64, 0.0), |(sum, rest), &x| {
+        let next = sum + x;
+        let lost = match sum.abs() >= x.abs() {
+            true => (sum - next) + x,
+            false => (x - next) + sum,
+        };
+        (next, rest + lost)
+    });
+    let (sin, cos) = t.sin_cos();
+    let (sin, cos) = (sin + rest * cos, cos - rest * sin);
+    Point3::new(7. - radius * sin, -3. + radius * cos, 5.)
+}
+
+#[test]
+fn large_arcs_are_read_until_rounded_trims_move_them() {
+    // The difference between a turn and its binary64 value.
+    const TURN: [f64; 2] = [TAU, 2.4492935982947064e-16];
+    let edge = |lo: f64, hi: f64, radius: f64, axis: &str, sense: bool, edge_sense: bool| {
+        let (a, b) = if sense { (lo, hi) } else { (hi, lo) };
+        let text = source(a, b, sense, edge_sense, true)
+            .replace("ELLIPSE('',#4,4.,2.)", &format!("CIRCLE('',#4,{radius:?})"))
+            .replace("(0.,0.,1.)", axis);
+        let t = Table::from_data_section(&text.parse::<DataSection>().unwrap());
+        assert!(t.errors.is_empty(), "{:?}", t.errors);
+        EntityTable::<EdgeCurveHolder>::get_owned(&t, 11).unwrap()
+    };
+    for (lo, hi, radius) in [
+        (0.3, 3.44, 1e6),
+        (3.44, 6.58, 6e5),
+        (6.1, 1.3, 5e5),
+        (100.2, 102.2, 5e4),
+    ] {
+        let unwrapped: &[f64] = if hi < lo { &TURN } else { &[] };
+        let sum: Vec<f64> = [lo, hi].iter().chain(unwrapped).copied().collect();
+        let span = sum.iter().sum::<f64>() - 2. * lo;
+        for (sense, edge_sense) in [(true, true), (true, false), (false, true), (false, false)] {
+            // The vertices keep the whole arc, or cut it at both ends.
+            for margin in [0., 0.1] {
+                let mut edge = edge(lo, hi, radius, "(0.,0.,1.)", sense, edge_sense);
+                let first = circle_point(radius, &[lo, margin * span]);
+                let last = circle_point(radius, &[lo, (1. - margin) * span]);
+                let (start, end) = match sense == edge_sense {
+                    true => (first, last),
+                    false => (last, first),
+                };
+                edge.edge_start.vertex_geometry.coordinates = vec![start.x, start.y, start.z];
+                edge.edge_end.vertex_geometry.coordinates = vec![end.x, end.y, end.z];
+                let curve = edge.parse_curve3d().unwrap();
+                let (a, b) = curve.range_tuple();
+                assert!((b - a - (1. - 2. * margin) * span).abs() < 1e-9);
+                for i in 0..=1000 {
+                    let t = a + (b - a) * i as f64 / 1000.;
+                    let mut angle = if sense { vec![] } else { sum.clone() };
+                    let inverse = if edge_sense { vec![t] } else { vec![a, b, -t] };
+                    let sign = if sense { 1. } else { -1. };
+                    angle.extend(inverse.into_iter().map(|x| sign * x));
+                    let error = curve.subs(t).distance(circle_point(radius, &angle));
+                    // Coordinates of this size are rounded as well.
+                    assert!(error <= 1e-8 + 4. * f64::EPSILON * radius, "{error:e}");
+                }
+            }
+            let rejects = |radius: f64, axis: &str| {
+                let edge = edge(lo, hi, radius, axis, sense, edge_sense);
+                let error = edge.parse_curve3d().unwrap_err().to_string();
+                assert!(error.contains("finite nonsingular placement"), "{error}");
+            };
+            rejects(1.5 * radius, "(0.,0.,1.)");
+            // This direction is not a unit vector and stretches an axis of the circle.
+            rejects(radius, "(0.,0.,1.5)");
+        }
+    }
+}

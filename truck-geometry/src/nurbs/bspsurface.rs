@@ -525,6 +525,13 @@ impl<P: ControlPoint<f64>> BSplineSurface<P> {
     }
 
     /// Approximates the given points using the least-squares method.
+    /// # Failures
+    /// - If a knot vector has no basis function of its degree, returns [`Error::TooLargeDegree`].
+    /// - If the range of a knot vector is zero, returns [`Error::ZeroRange`].
+    /// - If a parameter or a basis function at it is not finite, returns
+    ///   [`Error::NonFiniteKnotArithmetic`].
+    /// - If the points do not determine the surface or its control points are not finite, returns
+    ///   [`Error::GaussianEliminationFailure`].
     /// # Examples
     /// ```
     /// use truck_geometry::prelude::*;
@@ -580,14 +587,14 @@ impl<P: ControlPoint<f64>> BSplineSurface<P> {
         let (uknot_vec, vknot_vec) = knot_vecs;
         let (udegree, vdegree) = degrees;
 
-        let ucontrol_count = uknot_vec.len() - udegree - 1;
-        let vcontrol_count = vknot_vec.len() - vdegree - 1;
+        let ucontrol_count = uknot_vec.basis_count(udegree)?;
+        let vcontrol_count = vknot_vec.basis_count(vdegree)?;
         let size = ucontrol_count * vcontrol_count;
         let mut matrix = vec![vec![0.0; size]; size];
         let mut rhs = vec![P::origin(); size];
         for &((u, v), point) in parameter_points {
-            let ubasis = uknot_vec.bspline_basis_functions(udegree, 0, u);
-            let vbasis = vknot_vec.bspline_basis_functions(vdegree, 0, v);
+            let ubasis = uknot_vec.finite_basis_functions(udegree, u)?;
+            let vbasis = vknot_vec.finite_basis_functions(vdegree, v)?;
             for (local_ui, &ubasis_i) in ubasis.as_slice().iter().enumerate() {
                 for (local_vi, &vbasis_i) in vbasis.as_slice().iter().enumerate() {
                     let i = (ubasis.base() + local_ui) * vcontrol_count + vbasis.base() + local_vi;
@@ -622,6 +629,7 @@ impl<P: ControlPoint<f64>> BSplineSurface<P> {
                 matrix[i].push(rhs[i][d]);
             }
             let ans = gaussian_elimination::gaussian_elimination(&mut matrix)
+                .filter(|ans| ans.iter().all(|value| value.is_finite()))
                 .ok_or(Error::GaussianEliminationFailure)?;
             for (point, value) in control_points.iter_mut().flatten().zip(ans) {
                 point[d] = value;

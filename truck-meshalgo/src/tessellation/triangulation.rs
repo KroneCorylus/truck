@@ -7,6 +7,7 @@ use handles::FixedVertexHandle;
 use itertools::Itertools;
 use polygon_mesh::PolygonMeshEditor;
 use rustc_hash::FxHashMap as HashMap;
+use std::f64::consts::FRAC_1_SQRT_2;
 
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
@@ -94,6 +95,61 @@ where
         .or_else(|| surface.search_parameter(point, None, 100))
         .or_else(|| surface.search_nearest_parameter(point, None, 100))
         .or_else(|| surface.search_nearest_parameter(point, hint, 100))
+}
+
+/// Moves a parameter into the domain, apart from directions that are periodic or unbounded.
+fn clamp_to_domain(surface: &impl PreMeshableSurface, (u, v): (f64, f64)) -> (f64, f64) {
+    let (urange, vrange) = surface.try_range_tuple();
+    let clamp = |t: f64, range: Option<(f64, f64)>, period: Option<f64>| match (range, period) {
+        (Some((a, b)), None) => t.max(a).min(b),
+        _ => t,
+    };
+    (
+        clamp(u, urange, surface.u_period()),
+        clamp(v, vrange, surface.v_period()),
+    )
+}
+
+/// Searches the parameter of a point like Newton's method, but gets closer with every step and
+/// never leaves the domain. A surface may fold right behind an edge of its domain, where an
+/// unbounded search gets caught.
+fn search_in_domain(
+    surface: &impl PreMeshableSurface,
+    point: Point3,
+    hint: (f64, f64),
+) -> Option<(f64, f64)> {
+    let steps = |(u, v): (f64, f64), gap: Vector3| {
+        let (du, dv) = (surface.uder(u, v), surface.vder(u, v));
+        let (uu, uv, vv) = (du.dot(du), du.dot(dv), dv.dot(dv));
+        let slope = Vector2::new(du.dot(gap), dv.dot(gap));
+        [
+            Vector2::new(slope.x / uu, 0.0),
+            Vector2::new(0.0, slope.y / vv),
+            Matrix2::new(uu, uv, uv, vv)
+                .invert()
+                .map_or(Vector2::zero(), |m| m * slope),
+        ]
+    };
+    // Most trims follow an edge of the domain, so first move in one parameter only.
+    [0..1, 1..2, 0..3].into_iter().find_map(|allowed| {
+        let mut found = clamp_to_domain(surface, hint);
+        for _ in 0..100 {
+            let gap = point - surface.subs(found.0, found.1);
+            let steps = &steps(found, gap)[allowed.clone()];
+            let closer = (0..8).find_map(|halvings| {
+                let scale = 0.5_f64.powi(halvings);
+                (steps.iter())
+                    .map(|step| (found.0 + scale * step.x, found.1 + scale * step.y))
+                    .map(|uv| clamp_to_domain(surface, uv))
+                    .map(|(u, v)| (surface.subs(u, v).distance(point), (u, v)))
+                    .filter(|(distance, _)| *distance < gap.magnitude())
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+            });
+            let Some((_, next)) = closer else { break };
+            found = next;
+        }
+        surface.subs(found.0, found.1).near(&point).then_some(found)
+    })
 }
 
 fn edge_polyline<C: PolylineableCurve>(
@@ -459,10 +515,12 @@ fn repair_compressed_trims<C: PolylineableCurve, S: PreMeshableSurface>(
 }
 
 // Spatial normal correction reverses a triangle's UV winding when its chords fold.
-fn consistent_winding(mesh: &PolygonMesh) -> bool {
-    mesh.tri_faces().iter().all(|tri| {
+fn consistent_winding(mesh: &PolygonMesh) -> bool { folded_triangles(mesh).next().is_none() }
+
+fn folded_triangles(mesh: &PolygonMesh) -> impl Iterator<Item = &[StandardVertex; 3]> {
+    mesh.tri_faces().iter().filter(|tri| {
         let [a, b, c] = tri.map(|vertex| mesh.uv_coords()[vertex.uv.unwrap()]);
-        (b - a).perp_dot(c - a) >= 0.
+        (b - a).perp_dot(c - a) < 0.
     })
 }
 
@@ -556,9 +614,19 @@ impl PolyBoundaryPiece {
                 let hint = previous.filter(|&(u, v)| {
                     !surface.uder(u, v).so_small() && !surface.vder(u, v).so_small()
                 });
-                let (mut u, mut v) = match sp(surface, pt, hint) {
-                    Some(hint) => hint,
-                    None => return vec![None],
+                let mut found = sp(surface, pt, hint);
+                let inside = found.is_some_and(|(u, v)| {
+                    let (x, y) = clamp_to_domain(surface, (u, v));
+                    x.near(&u) && y.near(&v)
+                });
+                if !inside {
+                    let start = hint.or(found);
+                    found = start
+                        .and_then(|uv| search_in_domain(surface, pt, uv))
+                        .or(found);
+                }
+                let Some((mut u, mut v)) = found else {
+                    return vec![None];
                 };
                 if let (Some(up), Some((u0, _))) = (up, previous) {
                     u = get_mindiff(u, u0, up);
@@ -1066,7 +1134,111 @@ where S: PreMeshableSurface {
         &boundary_map,
     );
     orient_to_normals(&mut mesh);
+    // Swapping diagonals only makes up for parameter directions closer to parallel than to
+    // perpendicular. Other folds are chords across a curve, which need finer samples.
+    let skewed = |vertex: &StandardVertex| {
+        let uv = mesh.uv_coords()[vertex.pos];
+        let (du, dv) = (surface.uder(uv.x, uv.y), surface.vder(uv.x, uv.y));
+        du.cross(dv).magnitude() < FRAC_1_SQRT_2 * du.magnitude() * dv.magnitude()
+    };
+    if !consistent_winding(&mesh)
+        && folded_triangles(&mesh).all(|triangle| triangle.iter().any(skewed))
+    {
+        unfold(&mut mesh, surface, tol);
+        orient_to_normals(&mut mesh);
+    }
     mesh
+}
+
+/// Swaps the diagonal of two triangles wherever that improves the worse one in space and keeps
+/// both within `tol` of the surface. The triangles that look best in the parameter plane can
+/// fold where the parameters are skewed. Vertices and boundary edges stay as they are.
+fn unfold(mesh: &mut PolygonMesh, surface: &impl PreMeshableSurface, tol: f64) {
+    let mut editor = mesh.debug_editor();
+    let PolygonMeshEditor {
+        attributes:
+            StandardAttributes {
+                positions,
+                uv_coords,
+                normals,
+            },
+        faces,
+        ..
+    } = &mut editor;
+    let uv_area =
+        |[a, b, c]: [usize; 3]| (uv_coords[b] - uv_coords[a]).perp_dot(uv_coords[c] - uv_coords[a]);
+    // Largest for an equilateral triangle, negative for one facing away from the surface.
+    let quality = |triangle: [usize; 3]| {
+        if uv_area(triangle) <= 0.0 {
+            return f64::NEG_INFINITY;
+        }
+        let [p, q, r] = triangle.map(|i| positions[i]);
+        let normal = triangle
+            .iter()
+            .fold(Vector3::zero(), |n, &i| n + normals[i]);
+        let sides = p.distance2(q) + q.distance2(r) + r.distance2(p);
+        let quality = (q - p).cross(r - p).dot(normal) / (normal.magnitude() * sides);
+        // Not a number for a triangle collapsed to a point or without a normal.
+        quality.max(-1.0)
+    };
+    // Measured from the facets, as the middle of a chord may run ahead of its parameter.
+    let close = |[c, d]: [usize; 2], triangles: [[usize; 3]; 2]| {
+        let middle = (uv_coords[c] + uv_coords[d]) / 2.0;
+        let point = surface.subs(middle.x, middle.y);
+        triangles.into_iter().all(|triangle| {
+            let [p, q, r] = triangle.map(|i| positions[i]);
+            let normal = (q - p).cross(r - p);
+            (point - p).dot(normal).abs() <= tol * normal.magnitude()
+        })
+    };
+    let mut triangles: Vec<[usize; 3]> = (faces.tri_faces().iter())
+        .map(|face| face.map(|vertex| vertex.pos))
+        .map(|[a, b, c]| match uv_area([a, b, c]) < 0.0 {
+            true => [a, c, b],
+            false => [a, b, c],
+        })
+        .collect();
+    let edges = |[a, b, c]: [usize; 3]| [(a, b), (b, c), (c, a)];
+    let mut owners: HashMap<(usize, usize), usize> = HashMap::default();
+    for (i, &triangle) in triangles.iter().enumerate() {
+        owners.extend(edges(triangle).map(|edge| (edge, i)));
+    }
+    // The worse of two triangles improves with every swap, so this ends.
+    let mut unchecked: Vec<usize> = (0..triangles.len()).collect();
+    while let Some(i) = unchecked.pop() {
+        let swaps = edges(triangles[i]).into_iter().filter_map(|(a, b)| {
+            let j = *owners.get(&(b, a))?;
+            let apex = |t: [usize; 3]| t.into_iter().find(|&c| c != a && c != b);
+            let (c, d) = (apex(triangles[i])?, apex(triangles[j])?);
+            if owners.contains_key(&(c, d)) || owners.contains_key(&(d, c)) {
+                return None;
+            }
+            let swapped = [[c, a, d], [d, b, c]];
+            let worse = |[s, t]: [[usize; 3]; 2]| quality(s).min(quality(t));
+            let (now, then) = (worse([triangles[i], triangles[j]]), worse(swapped));
+            (then > now + TOLERANCE2 && close([c, d], swapped)).then_some((
+                then,
+                (a, b),
+                j,
+                swapped,
+            ))
+        });
+        let Some((_, (a, b), j, swapped)) = swaps.max_by(|x, y| x.0.total_cmp(&y.0)) else {
+            continue;
+        };
+        owners.remove(&(a, b));
+        owners.remove(&(b, a));
+        for (k, triangle) in [i, j].into_iter().zip(swapped) {
+            triangles[k] = triangle;
+            owners.extend(edges(triangle).map(|edge| (edge, k)));
+            unchecked.push(k);
+        }
+    }
+    for (face, triangle) in faces.face_iter_mut().zip(triangles) {
+        face.iter_mut()
+            .zip(triangle)
+            .for_each(|(vertex, i)| *vertex = [i, i, i].into());
+    }
 }
 
 /// A grid subdivided in only one direction can lose whole rulings to trimming,

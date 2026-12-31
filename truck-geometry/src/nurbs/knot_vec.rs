@@ -70,6 +70,28 @@ impl KnotVec {
         Ok(first)
     }
 
+    /// Returns the number of basis functions of degree `degree`. Without any, returns
+    /// [`Error::TooLargeDegree`] if the knots are too few and [`Error::ZeroRange`] if they are all
+    /// equal.
+    pub(super) fn basis_count(&self, degree: usize) -> Result<usize> {
+        match self.len().saturating_sub(degree).saturating_sub(1) {
+            0 => Err(Error::TooLargeDegree(self.len(), degree)),
+            _ if self.first() == self.last() => Err(Error::ZeroRange),
+            count => Ok(count),
+        }
+    }
+
+    /// Returns the basis functions of degree `degree` at `t`, or [`Error::NonFiniteKnotArithmetic`]
+    /// if `t` or one of them is not finite. Unlike [`Self::try_bspline_basis_functions`], accepts
+    /// any knot range on which they are finite.
+    pub(super) fn finite_basis_functions(&self, degree: usize, t: f64) -> Result<BasisWindow> {
+        let basis = self.compute_bspline_basis_functions(degree, 0, t, false)?;
+        match t.is_finite() && basis.as_slice().iter().all(|value| value.is_finite()) {
+            true => Ok(basis),
+            false => Err(Error::NonFiniteKnotArithmetic),
+        }
+    }
+
     /// Returns whether two knot vectors have the same range.
     /// # Examples
     /// ```
@@ -219,7 +241,8 @@ impl KnotVec {
     /// Calculates B-spline basis functions at `t` with degree `degree` and `der_rank`th-order derivation.
     /// # Failures
     /// - If the range of the knot vector is zero, returns [`Error::ZeroRange`].
-    /// - If the length of `self` is not more than `degree`, returns [`Error::TooLargeDegree`].
+    /// - If the length of `self` is not more than `degree + 1`, no basis function exists and this
+    ///   returns [`Error::TooLargeDegree`].
     /// - If the parameter, knot arithmetic or resulting basis coefficients are non-finite,
     ///   returns [`Error::NonFiniteKnotArithmetic`].
     /// # Remarks
@@ -306,7 +329,7 @@ impl KnotVec {
             return Err(Error::ZeroRange);
         }
         let n = self.len() - 1;
-        if n < degree {
+        if n <= degree {
             return Err(Error::TooLargeDegree(n + 1, degree));
         }
         if degree < der_rank {
@@ -769,7 +792,7 @@ impl BasisWindow {
     pub fn as_slice(&self) -> &[f64] {
         match &self.window {
             AltVec::Inline(x) => &x[..self.len],
-            AltVec::Heap(x) => x.as_slice(),
+            AltVec::Heap(x) => &x[..self.len],
         }
     }
     #[inline(always)]

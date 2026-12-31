@@ -562,7 +562,7 @@ fn join_procedural_spans(
 }
 
 // Half the target OCCT reader's default edge precision; parameter correspondence is separate.
-const SUPPORT_AGREEMENT: f64 = 5e-8;
+pub(super) const SUPPORT_AGREEMENT: f64 = 5e-8;
 
 // A linear path in an extrusion's chart has curvature only in its profile.
 // Restrict polynomial profiles to a single Bezier span: no derivative jump is hidden.

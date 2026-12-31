@@ -584,7 +584,7 @@ pub(super) fn construct(
     selected: &HashSet<EdgeID>,
     distances: &HashMap<EdgeID, [f64; 2]>,
     tol: f64,
-) -> Option<Shell> {
+) -> Option<super::chamfer_miter::Sourced> {
     let p = recognize(shell, selected, distances, tol)?;
     let stations = p.stations();
     p.certify(&stations, tol)?;
@@ -742,7 +742,17 @@ pub(super) fn construct(
         }
         result.push(Face::try_new(vec![wire], surface?).ok()?);
     }
-    (result.shell_condition() == ShellCondition::Closed).then_some(result)
+    // Bevels follow the sides along the first cap, then along the second.
+    let sources = p
+        .caps
+        .iter()
+        .flat_map(|&cap| p.sides.iter().map(move |&side| (&shell[cap], &shell[side])))
+        .map(|(cap, side)| {
+            let shared = |edge: &Edge| side.edge_iter().any(|other| other.id() == edge.id());
+            cap.edge_iter().find(shared).map(|edge| edge.id())
+        })
+        .collect();
+    (result.shell_condition() == ShellCondition::Closed).then_some((result, sources))
 }
 
 #[cfg(test)]

@@ -1,6 +1,11 @@
 use super::*;
 
-pub(super) fn build(shell: &Shell, selected: &HashSet<EdgeID>, r: f64, tol: f64) -> Option<Shell> {
+pub(super) fn build(
+    shell: &Shell,
+    selected: &HashSet<EdgeID>,
+    r: f64,
+    tol: f64,
+) -> Option<Sourced> {
     if shell.len() != 4 || selected.len() != 2 || shell.iter().any(|f| f.boundaries().len() != 1) {
         return None;
     }
@@ -364,5 +369,6 @@ pub(super) fn build(shell: &Shell, selected: &HashSet<EdgeID>, r: f64, tol: f64)
         result.push(faces[indices.iter().position(|j| *j == i)?].clone());
     }
     result.extend(faces.into_iter().skip(4));
-    Some(result)
+    let sources = [ruling, 1 - ruling].map(|i| Some(chosen[i].id()));
+    Some((result, sources.into()))
 }

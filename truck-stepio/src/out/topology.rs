@@ -87,6 +87,8 @@ pub struct StepShell<'a, P, C, S> {
     is_open: bool,
     pole_bounds: Vec<Option<Point3>>,
     pcurves: Vec<Option<EdgePcurves>>,
+    /// Used on edges without certified `pcurves`.
+    fitted_pcurves: Vec<Option<ellipse_pcurve::SurfaceCurve>>,
     certificate_failed: bool,
 }
 
@@ -230,6 +232,14 @@ where
         }
         let certificate_failed =
             pcurves.iter().any(Option::is_some) && !ellipse_runtime::eligible();
+        // Builds that select the certified writer never fall back to an uncertified fit.
+        let mut fitted_pcurves = vec![None; edges.len()];
+        if !cfg!(feature = "ellipse-reviewed-glibc") {
+            let shell: &dyn std::any::Any = shell;
+            if let Some(shell) = shell.downcast_ref() {
+                fitted_pcurves = ellipse_pcurve::surface_curves(shell, &surface_indices, cursor);
+            }
+        }
         StepShell {
             entity: shell,
             indices: StepShellIndices {
@@ -243,6 +253,7 @@ where
             is_open,
             pole_bounds,
             pcurves,
+            fitted_pcurves,
             certificate_failed,
         }
     }
@@ -310,6 +321,7 @@ where
             is_open,
             pole_bounds,
             pcurves,
+            fitted_pcurves,
             certificate_failed: _,
         } = self;
         let StepShellIndices {
@@ -403,12 +415,16 @@ where
         })?;
         edges.iter().enumerate().try_for_each(|(i, e)| {
             let same_sense = if e.curve.same_sense() { ".T." } else { ".F." };
+            let edge_geometry = match (&pcurves[i], &fitted_pcurves[i]) {
+                (Some(graph), _) => graph.start + idx,
+                (None, Some(curve)) => curve.start + idx,
+                (None, None) => curve_indices[i],
+            };
             formatter.write_fmt(format_args!(
                 "#{idx} = EDGE_CURVE('', #{edge_start}, #{edge_end}, #{edge_geometry}, {same_sense});\n",
                 idx = ep_edges + i,
                 edge_start = ep_vertices + e.vertices.0,
                 edge_end = ep_vertices + e.vertices.1,
-                edge_geometry = pcurves[i].as_ref().map_or(curve_indices[i], |graph| graph.start + idx),
             ))
         })?;
         (0..vertices.len()).try_for_each(|i| {
@@ -421,9 +437,11 @@ where
         faces.iter().zip(surface_indices).try_for_each(|(f, idx)| {
             Display::fmt(&StepDataDisplay::new(&f.surface, idx), formatter)
         })?;
-        for (edge, graph) in pcurves.iter().enumerate() {
-            if let Some(graph) = graph {
-                graph.fmt(idx, curve_indices[edge], formatter)?;
+        for (edge, graphs) in pcurves.iter().zip(fitted_pcurves).enumerate() {
+            match graphs {
+                (Some(graph), _) => graph.fmt(idx, curve_indices[edge], formatter)?,
+                (None, Some(curve)) => curve.fmt(idx, curve_indices[edge], formatter)?,
+                (None, None) => {}
             }
         }
         edges.iter().zip(curve_indices).try_for_each(|(e, idx)| {
@@ -442,8 +460,12 @@ impl<P, C, S> StepLength for StepShell<'_, P, C, S> {
             + self
                 .pcurves
                 .iter()
-                .flatten()
-                .map(StepLength::step_length)
+                .zip(&self.fitted_pcurves)
+                .map(|graphs| match graphs {
+                    (Some(graph), _) => graph.step_length(),
+                    (None, Some(curve)) => curve.step_length(),
+                    (None, None) => 0,
+                })
                 .sum::<usize>()
     }
 }
@@ -948,8 +970,8 @@ mod ellipse_graph_tests {
         }
     }
 
-    // Deliberately red until the numerical certificate is closed. This must fail
-    // on the incoming writer as well: the original graph has no SURFACE_CURVE.
+    // Default builds pass with the portable fit of `ellipse_pcurve`. This says nothing about the
+    // certified writer behind `ellipse-reviewed-glibc`, which needs its own review and activation.
     #[test]
     fn ellipse_graph_uses_each_existing_face_surface() {
         let shell = fixture();

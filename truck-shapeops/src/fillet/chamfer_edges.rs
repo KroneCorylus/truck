@@ -1,4 +1,4 @@
-use super::convex;
+use super::{chamfer_miter::Sourced, convex};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::result::Result;
 use truck_base::diagnostics::{Code, Diagnostic};
@@ -10,7 +10,7 @@ pub(super) fn chamfer_edges(
     edges: &[EdgeID],
     distance: f64,
     tol: f64,
-) -> Result<Shell, Diagnostic> {
+) -> Result<Sourced, Diagnostic> {
     let error = |code| Diagnostic::new(code, "chamfer_solid_edges", "construct_blend");
     let selected: HashSet<_> = edges.iter().copied().collect();
     let data = convex::validate(shell, &selected, tol, "chamfer_solid_edges");
@@ -170,5 +170,6 @@ pub(super) fn chamfer_edges(
     if result.shell_condition() != ShellCondition::Closed {
         return Err(error(Code::InvalidOutputTopology));
     }
-    Ok(result)
+    let sources = bevels.iter().map(|&k| Some(original_edges[k].id()));
+    Ok((result, sources.collect()))
 }

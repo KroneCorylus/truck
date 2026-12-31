@@ -114,14 +114,38 @@ pub(super) fn polygon_area(points: &[Point3]) -> Vector3 {
 }
 
 pub(super) fn sample_wire(wire: &Wire, tolerance: f64) -> Vec<Point3> {
-    wire.iter()
-        .flat_map(|edge| {
-            let curve = edge.oriented_curve();
-            let (_, mut points) = curve.parameter_division(curve.range_tuple(), tolerance);
-            points.pop();
-            points
-        })
-        .collect()
+    try_sample_wire(wire, tolerance).expect("unresolved intersection")
+}
+
+/// Points along the wire, or `None` where an intersection curve has no point on its supports.
+pub(super) fn try_sample_wire(wire: &Wire, tolerance: f64) -> Option<Vec<Point3>> {
+    let mut samples = Vec::new();
+    for edge in wire {
+        let curve = edge.oriented_curve();
+        let range = curve.range_tuple();
+        let (_, mut points) = match &curve {
+            Curve::IntersectionCurve(curve) => curve.try_parameter_division(range, tolerance)?,
+            curve => curve.parameter_division(range, tolerance),
+        };
+        points.pop();
+        samples.append(&mut points);
+    }
+    Some(samples)
+}
+
+/// Replaces `error`, about refused trims, where one of these boundaries could not be sampled.
+pub(super) fn trim_error<'a>(
+    boundaries: impl IntoIterator<Item = &'a Wire>,
+    tol: f64,
+    error: Diagnostic,
+) -> Diagnostic {
+    let mut boundaries = boundaries.into_iter();
+    if boundaries.all(|w| try_sample_wire(w, tol).is_some()) {
+        return error;
+    }
+    let mut unsampled = Diagnostic::new(Code::ProjectionFailed, error.operation, "sample_boundary");
+    unsampled.context = error.context;
+    unsampled
 }
 
 fn loops_intersect(a: &[Point3], b: &[Point3], normal: Vector3, epsilon: f64) -> bool {
@@ -210,11 +234,11 @@ fn outer_loop(loops: &[Vec<Point3>], normal: Vector3) -> Option<usize> {
 }
 
 pub(super) fn contains_patch(face: &Face, points: &[Point3], normal: Vector3, tol: f64) -> bool {
-    let loops: Vec<_> = face
-        .boundaries()
-        .iter()
-        .map(|w| sample_wire(w, tol))
-        .collect();
+    let boundaries = face.boundaries();
+    let loops = boundaries.iter().map(|w| try_sample_wire(w, tol));
+    let Some(loops) = loops.collect::<Option<Vec<_>>>() else {
+        return false;
+    };
     let Some(outer) = outer_loop(&loops, normal) else {
         return false;
     };
@@ -560,8 +584,12 @@ pub(crate) fn valid_boundaries(
 ) -> bool {
     let epsilon = tol.min(TOLERANCE);
     let original = face.boundaries();
-    let original_loops: Vec<_> = original.iter().map(|w| sample_wire(w, tol)).collect();
-    let loops: Vec<_> = boundaries.iter().map(|w| sample_wire(w, tol)).collect();
+    let sample = |wires: &[Wire]| -> Option<Vec<_>> {
+        wires.iter().map(|w| try_sample_wire(w, tol)).collect()
+    };
+    let (Some(original_loops), Some(loops)) = (sample(&original), sample(boundaries)) else {
+        return false;
+    };
     let Some(outer) = outer_loop(&original_loops, normal).filter(|&i| i < loops.len()) else {
         return false;
     };

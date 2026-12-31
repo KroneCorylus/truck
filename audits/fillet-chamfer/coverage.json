@@ -239,13 +239,13 @@
     {
       "id": "F03",
       "title": "Different radii meeting at a corner",
-      "truck_status": "unverified",
+      "truck_status": "partial",
       "priority": "P1",
       "tags": [
         "variable-radius"
       ],
       "occt_scope": "Per-edge/contour radii and general corner filling.",
-      "truck_scope": "Equal-radius joined corners are covered. The solid API now supports per-edge radii on separate straight edges, but rejects shared selected vertices when radii differ. Unequal-radius joined results remain unverified; the five captured connected unequal-radius selections now reach the kernel and fail with UnsupportedTopology.",
+      "truck_scope": "Equal-radius joined corners are covered. Per-edge radii may differ on separate straight edges and at three kinds of corner: three edges at a trivalent corner, two edges of the same sense that crease at acute, obtuse or reflex angles, and all four edges at a corner of a convex planar solid. Tied largest radii, a convex and a concave edge meeting without the third edge, nearly parallel creases, curved supports and some narrow four-edge corners remain unsupported.",
       "evidence": [
         {
           "repo": "occt",
@@ -276,12 +276,31 @@
           "path": "audits/fillet-chamfer/capture/2026-10-15-native-fillet-contours/REPORT.md",
           "find": "# Final native",
           "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/unequal_corner_fillets.rs",
+          "find": "fn convex_corner_rolls_the_smaller_rounds_over_the_largest",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/unequal_leaning_corners.rs",
+          "find": "fn two_rounds_crease_between_walls_of_any_slope",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/four_edge_apex.rs",
+          "find": "fn corner_is_convex_and_stays_inside_every_round",
+          "role": "test"
         }
       ],
       "required_outcome": "Create a valid joined corner where incident edge fillets have different specified radii, with the intended contacts and continuity.",
       "verification": [
         "The replay no longer labels unequal radii as unhandled. blend/simple/A4,P9; blend/tolblend_simple/A2; feat/featlf/E2,E3 now return UnsupportedTopology with unchanged inputs. This is clearer attempted coverage, not successful corner construction. General unequal-radius corners remain open.",
-        "At e3fab5a6, fillet schema3 captures final whole contours/radius laws after all seed assignments and exact observed native settings. Parent-failing tests preserve repeated-radius replacement, complete scope and explicit unsupported laws/representations. Full capture: 231 constructions/220 limited comparisons, 4 corrected-scope records, no successful check regression for unchanged intent. 0 losses under corrected intent remain explicit. No parity upgrade."
+        "At e3fab5a6, fillet schema3 captures final whole contours/radius laws after all seed assignments and exact observed native settings. Parent-failing tests preserve repeated-radius replacement, complete scope and explicit unsupported laws/representations. Full capture: 231 constructions/220 limited comparisons, 4 corrected-scope records, no successful check regression for unchanged intent. 0 losses under corrected intent remain explicit. No parity upgrade.",
+        "In the replay of 2026-12-31 on the uncommitted tree after 6355e53a, blend/simple/A4,P9 and feat/featlf/E2,E3 construct and pass the limited sampled comparison. blend/tolblend_simple/A2 constructs but fails it, with a largest sampled distance of 0.0397. No parity upgrade."
       ]
     },
     {
@@ -2509,7 +2528,7 @@
         "fillet"
       ],
       "occt_scope": "Intersection and constrained-filling paths.",
-      "truck_scope": "The specialized planar miter path requires perpendicular supports, but the solid-level intersection fallback already handles drafted planar rims. Equal-draft convex/cavity configurations have geometric regressions. The required continuity and more general corner configurations still need case-by-case verification.",
+      "truck_scope": "The specialized planar miter path requires perpendicular supports, but the solid-level intersection fallback already handles drafted planar rims. Equal-draft convex/cavity configurations have geometric regressions. Two rounds of different radii and the same sense crease at acute, obtuse and reflex corners with leaning walls, within an accuracy limit that refuses nearly parallel edges. The required continuity and more general corner configurations still need case-by-case verification.",
       "evidence": [
         {
           "repo": "occt",
@@ -2628,7 +2647,7 @@
         "chamfer"
       ],
       "occt_scope": "General n-corner construction exists, with documented and implementation limitations. An independent OCCT 7.9.3 pyramid chamfer probe succeeds for one through four selected ridges, including the opposite pair, but constructs different corner geometry for adjacent selections.",
-      "truck_scope": "Convex planar vertices with all incident edges selected now support exact equal-radius spherical corners when their inward-offset planes share one center; four-, five-, six- and eight-edge pyramids are tested. Inconsistent offsets and partially selected high-valence fillets remain unsupported. Pyramid chamfers with one through four selected ridges, including opposite pairs, use valid mitered bevels. OCCT uses different curved corner patches on the paired adjacent-chamfer and all-ridge-fillet fixtures.",
+      "truck_scope": "Convex planar vertices with all incident edges selected now support exact equal-radius spherical corners when their inward-offset planes share one center; four-, five-, six- and eight-edge pyramids are tested. Four unequal rounds at a corner of a convex planar solid close with a convex patch checked at sample points, though some narrow corners still fail. Other inconsistent offsets and partially selected high-valence fillets remain unsupported. Pyramid chamfers with one through four selected ridges, including opposite pairs, use valid mitered bevels. OCCT uses different curved corner patches on the paired adjacent-chamfer and all-ridge-fillet fixtures.",
       "evidence": [
         {
           "repo": "occt",
@@ -2709,7 +2728,7 @@
         "fillet"
       ],
       "occt_scope": "Constrained patch filling after intersection of blend strips.",
-      "truck_scope": "Exact special junctions exist; generic chain construction does not join several fillets at a vertex.",
+      "truck_scope": "Exact special junctions exist; generic chain construction does not join several fillets at a vertex. Chamfers on smooth spline supports may meet at convex trivalent corners with at most two selected edges.",
       "evidence": [
         {
           "repo": "occt",
@@ -2806,7 +2825,7 @@
         "degenerate"
       ],
       "occt_scope": "Singular corners and degenerate boundaries are explicitly represented.",
-      "truck_scope": "Equal-radius sequential rims on perpendicular planar and analytic cylindrical walls support collapsed spherical contacts, including representation-proven procedural cylinders and closed contours. Mixed collapsing/regular convex cylindrical corners retain exact spherical/torus support. Full cap consumption, folded offsets and near-equal transition cases remain limited.",
+      "truck_scope": "Equal-radius sequential rims on perpendicular planar and analytic cylindrical walls support collapsed spherical contacts, including representation-proven procedural cylinders and closed contours. Mixed collapsing/regular convex cylindrical corners retain exact spherical/torus support. Nearly equal radii leave a short arc or a single vertex on the cap where the ball reaches the whole corner within TOLERANCE. Full cap consumption is rejected with BlendConstructionFailed, and folded offsets remain unsupported.",
       "evidence": [
         {
           "repo": "occt",
@@ -2862,7 +2881,7 @@
         "sequential"
       ],
       "occt_scope": "Topology reconstruction can remove/replace entities; this is not a guarantee for every collapse.",
-      "truck_scope": "Touching concave rib rounds can consume a face. Ordinary chamfer construction rejects removing original faces.",
+      "truck_scope": "Touching concave rib rounds can consume a face. On a straight prism with one shell, parallel fillets or chamfers that meet exactly can consume the rectangular faces between them, one after another or selected together. Other sizes that remove an original face are rejected.",
       "evidence": [
         {
           "repo": "occt",
@@ -3068,7 +3087,7 @@
         "self-intersection"
       ],
       "occt_scope": "Local walking and topology construction do not establish universal collision correctness.",
-      "truck_scope": "The public contract excludes distant faces and other boundaries; there is no global blend collision/self-intersection check.",
+      "truck_scope": "Every public solid chamfer rejects a bevel that crosses a face it shares no vertex with, including the walls of blind pockets and cavities. Faces that share a vertex with the bevel, cavities wholly inside the removed material and all fillets are unchecked, and there is no global self-intersection check.",
       "evidence": [
         {
           "repo": "occt",
@@ -3081,6 +3100,24 @@
           "path": "truck-shapeops/src/fillet/mod.rs",
           "find": "do not perform a global collision",
           "role": "implementation"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/src/fillet/modeling.rs",
+          "find": "fn clear_of_faces",
+          "role": "implementation"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/chamfer_spline_clearance.rs",
+          "find": "fn no_chamfer_of_a_straight_edge_cuts_into_a_pocket",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/chamfer_spline_clearance.rs",
+          "find": "fn no_chamfer_cuts_into_a_cavity",
+          "role": "test"
         }
       ],
       "required_outcome": "Detect or resolve collisions with distant faces and cavities so a successful blend cannot silently leave an invalid or self-intersecting body."
@@ -3466,7 +3503,7 @@
         {
           "repo": "truck",
           "path": "truck-shapeops/src/fillet/chamfer.rs",
-          "find": "fn sample_contact_points",
+          "find": "fn unwrap_contact",
           "role": "implementation"
         },
         {

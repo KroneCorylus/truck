@@ -6,6 +6,100 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Chamfer connected edges on smooth spline supports when each corner has at most
+  two selected edges and all its edges are convex. Bevels follow the original
+  supports past the corner, with equal, unequal or per-face distances.
+  `chamfer/equal_dist_complex/C1` now builds a closed solid with valid STEP at
+  every tested scale from 1 to 10,000 times its capture. Its comparison with
+  OCCT still fails. `chamfer/equal_dist_sequence/C1/006` now passes its sampled
+  comparison; the sample that failed before lies off the trimmed face.
+- Chamfer convex edges on spline supports that share no vertex but whose bevels
+  reach the same terminal face. Some such pairs panicked with "unresolved
+  intersection". `Edge::is_geometric_consistent` now returns `false` for a curve
+  without a point at one of its ends, so a failed construction returns a
+  diagnostic, and the calls that chamfer a set of edges then try the original
+  supports. `try_chamfer_solid_edge` can still return a diagnostic for them.
+- Fillet a rim whose corner radii nearly equal the fillet radius, between a
+  plane and perpendicular planar or convex cylindrical walls. The cap contact
+  becomes a short arc or a single vertex, and larger gaps are rejected as
+  folds. Contacts too short to fit accurately use this exact construction
+  first and a bounded fit otherwise. `bugs/modalg_4/bug828` now builds, but its
+  comparison with OCCT still fails. A cap that collapses completely returns
+  `BlendConstructionFailed` instead of panicking.
+- Let parallel fillets or chamfers selected together meet exactly and consume
+  the rectangular faces between them on a straight prism with one shell,
+  including full rings. Equal rounds may also cross them at perpendicular
+  two-edge miters. Overlapping cuts are still rejected.
+  `bugs/moddata_1/bug119` now builds with its analytic volume. OCCT has no
+  result to compare it with.
+- Reject solid chamfers whose bevel cuts into a face it shares no vertex with,
+  such as the wall of a blind pocket or a cavity. They used to return a
+  self-intersecting solid. Every public solid chamfer now returns
+  `OutsideNeighbour` at `validate_clearance`. Faces that share a vertex with the
+  bevel, cavities wholly inside the removed material, fillets and the generic
+  shell chamfers are not checked.
+- Return `ProjectionFailed` at `sample_boundary` when a chamfer has to trim a
+  planar face whose boundary holds an intersection curve without a point at some
+  parameter. This used to panic with "unresolved intersection". So did
+  `try_fillet_solid_edges_with_radii` where such a curve bounds a round of a
+  selection with a crease, and it now returns the same diagnostic. Some fillet
+  paths still sample such boundaries without a diagnostic.
+- Add `try_fillet_solid_edges_with_history` and
+  `try_chamfer_solid_edges_with_history`. They map each round or bevel to its
+  selected edge, whether or not a support face disappears, and leave out faces
+  that only fill a corner. Rounds of one tangent chain may report each other's
+  edges. `try_fillet_solid_edges_with_sources` returns the same map in
+  `FilletSources`, whose `consumed_supports` tells whether rounds that meet
+  exactly cut away the faces between them. `BlendResult` is unchanged.
+- Crease two fillets of different radii at acute, obtuse and reflex corners,
+  also between leaning walls and in pockets. Both edges must have the same
+  sense and the third edge must stay unselected. Nearly parallel edges, and
+  corners too far from the origin for an accurate crease, return
+  `UnsupportedGeometry`; rounds whose ends cross return `OutsideNeighbour`. The
+  crease is a spline, so meshing it no longer solves an intersection at every
+  point, which could panic.
+- Keep both requested radii up to the pivot's arc at three-edge corners with a
+  leaning pivot. Patches that would fold around a tight arc return
+  `BlendConstructionFailed`.
+- Close a convex four-edge corner of unequal fillets with a convex patch,
+  checked for dents at sample points. A round that reaches past an opposite
+  contact returns `OutsideNeighbour`, and a corner without a patch that passes
+  returns `BlendConstructionFailed`. Some of these used to build, with dents or
+  material outside a round. Some narrow corners still fail although a convex
+  patch exists.
+- Keep the parameter search for mesh boundaries inside the surface's domain when
+  it strays, and swap diagonals of folded triangles on skewed patches where both
+  new triangles stay within the tolerance of the surface.
+- Stop fitting a fillet after 4096 sections and return `None` when a tolerance
+  or parameter range cannot be resolved. Such fits could panic or exhaust
+  memory.
+- Interpolate B-splines within the band of their matrix, factored once for all
+  coordinates, with the same results as the dense elimination. Empty input
+  returns `EmptyControlPoints` and nonfinite control points return
+  `GaussianEliminationFailure`. Correct basis windows above degree 30. Knot
+  vectors without a basis function return `TooLargeDegree`.
+- Return errors from curve and surface `least_square` instead of panicking or
+  fitting nonfinite control points: `TooLargeDegree`, `ZeroRange`,
+  `NonFiniteKnotArithmetic` or `GaussianEliminationFailure`. Finite fits are
+  unchanged.
+- Import a STEP torus whose tube crosses its axis as the revolved sheet that
+  carries the face, so parameter searches stay on it. Trim revolved surfaces by
+  their parameter curves before fitting them to the face. Correct the normals of
+  the inner sheet, and center spheres on the axis when a revolved arc misses it
+  by less than the tolerance.
+- Write ellipse arcs on cylinders to STEP with parameter curves on the existing
+  face surfaces in default builds. Each fit is checked over its whole domain in
+  ordinary `f64` arithmetic; arcs that miss it keep the plain `ELLIPSE`. The
+  feature `ellipse-reviewed-glibc` stays off and is unaffected.
+- Read trimmed conics of large radius from STEP. They were skipped although
+  rounding their trims moves them by less than the tolerance.
+- Keep large turned, moved and mitred cylinders and planes in place when reading
+  STEP, also after a second export. Rounding a unit axis tilted them by more than
+  the tolerance across a face, which changed the volume. Cylinders also accept
+  direction ratios of any length.
+- Test imported F9 material classification against independent witnesses on four
+  chart scales. The OCCT classifier oracle is unchanged and still fails.
+
 - Fillet the inner rim, radial base and outer slope of a revolved triangular
   section together in default builds. The solver fits the curves to the
   modeling tolerance on either end of the sweep, including unequal cone

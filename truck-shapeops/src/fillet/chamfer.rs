@@ -27,12 +27,17 @@ where
         + SearchParameter<D2, Point = Point3>
         + SearchNearestParameter<D2, Point = Point3>,
 {
-    let origin = surface.search_parameter(point, hint, 100)?;
+    let origin = hint
+        .filter(|&(u, v)| surface.subs(u, v).near(&point))
+        .or_else(|| surface.search_parameter(point, hint, 100))?;
     let normal = surface.normal(origin.0, origin.1);
     let inward = normal.cross(tangent) * sign;
-    let mut uv = surface.search_nearest_parameter(point + inward * distance, Some(origin), 100)?;
+    let target = point + inward * distance;
+    let mut uv = surface.search_nearest_parameter(target, Some(origin), 100)?;
     if mode == DistanceMode::TangentProjection {
-        return Some(uv);
+        // The edge is already this close, so anything farther is not the nearest point.
+        let nearest = surface.subs(uv.0, uv.1).distance(target) <= distance + TOLERANCE;
+        return nearest.then_some(uv);
     }
     // Intersect the support with the edge's normal plane and the requested distance sphere.
     let residual = |uv: (f64, f64)| {
@@ -213,24 +218,43 @@ where
     }))
 }
 
+/// Knots where the edge, and each support in either direction, is at most C1.
+#[derive(PartialEq)]
+pub(super) struct Joints {
+    pub(super) edge: Vec<f64>,
+    pub(super) supports: [[Vec<f64>; 2]; 2],
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum ContactExtent<'a> {
     Bounded,
     Cap,
     Supports(&'a [f64]),
+    /// Follows both supports for a known length past each end of the edge.
+    Corners {
+        knots: &'a [f64],
+        /// If given, the contacts are fitted separately between the joints instead of as one
+        /// smooth curve.
+        joints: Option<&'a Joints>,
+        reach: [f64; 2],
+    },
 }
 
 impl ContactExtent<'_> {
-    pub(super) fn follows_supports(self) -> bool { matches!(self, Self::Supports(_)) }
+    pub(super) fn follows_supports(self) -> bool {
+        matches!(self, Self::Supports(_) | Self::Corners { .. })
+    }
 }
 
 /// Outside a trimmed spline, intersect both supports with a plane normal to
-/// the endpoint tangent. The tangent line only locates the plane.
+/// the endpoint tangent. The tangent line only locates the plane. Between corners `seeds`
+/// returns the station's support parameters, which start the search at the next one.
 fn station<C, S>(
     edge: &C,
     [s0, s1]: [&S; 2],
     t: f64,
     extent: ContactExtent<'_>,
+    seeds: &mut [Option<(f64, f64)>; 2],
 ) -> Option<(Point3, Vector3)>
 where
     C: ParametricCurve3D + BoundedCurve,
@@ -251,12 +275,20 @@ where
     let direction = d.normalize();
     let target = p + d * (t - end);
     let section = IntersectionCurve::new(s0, s1, Line(target, target + direction));
+    let locate = |surface: &S, seed: Option<(f64, f64)>| {
+        seed.and_then(|_| surface.search_nearest_parameter(p, seed, 100))
+            .filter(|&(u, v)| surface.subs(u, v).near(&p))
+            .or_else(|| surface.search_parameter(p, None, 100))
+    };
     let (point, uv0, uv1) = section.search_triple_with_hints(
         0.,
-        Some(s0.search_parameter(p, None, 100)?),
-        Some(s1.search_parameter(p, None, 100)?),
+        Some(locate(s0, seeds[0])?),
+        Some(locate(s1, seeds[1])?),
         100,
     )?;
+    if matches!(extent, ContactExtent::Corners { .. }) {
+        *seeds = [Some(uv0.into()), Some(uv1.into())];
+    }
     let tangent = s0.normal(uv0.x, uv0.y).cross(s1.normal(uv1.x, uv1.y));
     let alignment = direction.dot(tangent);
     if !alignment.is_finite()
@@ -271,25 +303,108 @@ where
     Some((point, tangent.normalize() * alignment.signum()))
 }
 
-fn interpolate<P>(params: &[f64], points: impl Iterator<Item = P>) -> Option<BSplineCurve<P>>
-where P: ControlPoint<f64> + Copy {
+pub(super) fn interpolate<P>(
+    degree: usize,
+    params: &[f64],
+    points: impl Iterator<Item = P>,
+) -> Option<BSplineCurve<P>>
+where
+    P: ControlPoint<f64> + Copy,
+{
     let (t0, t1) = (params[0], params[params.len() - 1]);
-    let averaged_knots = params[1..params.len() - 1]
-        .windows(3)
-        .map(|p| p[0] + (p[1] - p[0]) / 3. + (p[2] - p[0]) / 3.);
-    let knot_vec = KnotVec::from(
-        [t0; 4]
-            .into_iter()
-            .chain(averaged_knots)
-            .chain([t1; 4])
-            .collect::<Vec<_>>(),
-    );
+    let mut knots = vec![t0; degree + 1];
+    knots.extend(params[1..params.len() - 1].windows(degree).map(|p| {
+        p[1..]
+            .iter()
+            .fold(p[0], |knot, t| knot + (t - p[0]) / degree as f64)
+    }));
+    knots.extend(vec![t1; degree + 1]);
     let parameter_points: Vec<_> = params.iter().copied().zip(points).collect();
-    BSplineCurve::try_interpole(knot_vec, parameter_points).ok()
+    BSplineCurve::try_interpole(knots.into(), parameter_points).ok()
+}
+
+/// Parameters between `params` where the edge or a contact crosses a joint of a support.
+/// `locate` returns the parameters of both contacts, then those of the edge on both supports.
+fn crossings(
+    params: &[f64],
+    support_joints: &[[Vec<f64>; 2]; 2],
+    locate: impl Fn(f64, &mut [Option<(f64, f64)>; 2]) -> Option<[Point2; 4]>,
+) -> Option<Vec<f64>> {
+    let mut seeds = [None; 2];
+    let samples = params
+        .iter()
+        .map(|&t| locate(t, &mut seeds).map(|uvs| (t, uvs, seeds)))
+        .collect::<Option<Vec<_>>>()?;
+    let mut found = Vec::new();
+    for (i, axis) in (0..4).flat_map(|i| [(i, 0), (i, 1)]) {
+        for &joint in &support_joints[i % 2][axis] {
+            // Running along the joint does not cross it.
+            let clear: Vec<_> = samples
+                .iter()
+                .filter(|(_, uvs, _)| (uvs[i][axis] - joint).abs() > TOLERANCE * 1e-3)
+                .collect();
+            for pair in clear.windows(2) {
+                let (mut lo, mut hi, mut seeds) = (pair[0].0, pair[1].0, pair[0].2);
+                let below = pair[0].1[i][axis] < joint;
+                if below == (pair[1].1[i][axis] < joint) {
+                    continue;
+                }
+                for _ in 0..40 {
+                    let middle = lo + (hi - lo) / 2.;
+                    if (locate(middle, &mut seeds)?[i][axis] < joint) == below {
+                        lo = middle;
+                    } else {
+                        hi = middle;
+                    }
+                }
+                found.push(lo);
+            }
+        }
+    }
+    Some(found)
+}
+
+/// Interpolates the stretches between consecutive `joints` one by one. The joints are in `params`.
+/// A stretch with few samples is a single segment of lower degree, raised to `degree`.
+fn interpolate_stretches<P>(
+    degree: usize,
+    joints: &[f64],
+    params: &[f64],
+    points: &[P],
+) -> Option<BSplineCurve<P>>
+where
+    P: ControlPoint<f64> + Tolerance,
+{
+    let mut ends: Vec<_> = joints
+        .iter()
+        .map(|joint| params.partition_point(|t| t < joint))
+        .collect();
+    ends.push(params.len() - 1);
+    let mut start = 0;
+    let mut stretches = ends.into_iter().map(|end| {
+        let range = std::mem::replace(&mut start, end)..=end;
+        let points = points[range.clone()].iter().copied();
+        let mut curve = interpolate(
+            degree.min(range.end() - range.start()),
+            &params[range],
+            points,
+        )?;
+        while curve.degree() < degree {
+            curve.elevate_degree();
+        }
+        Some(curve)
+    });
+    let first = stretches.next()??;
+    stretches.try_fold(first, |curve, next| {
+        let mut next = next?;
+        // Rounding in the ends would otherwise leave two poles at the joint.
+        *next.control_point_mut(0) = *curve.control_points().last()?;
+        curve.try_concat(&next).ok()
+    })
 }
 
 #[allow(clippy::type_complexity)]
-fn fit_contact_curves<C, S>(
+pub(super) fn fit_contact_curves<C, S>(
     edge: &C,
     [surface0, surface1]: [&S; 2],
     distances: (f64, f64),
@@ -305,20 +420,12 @@ where
     C: FilletedCurve<S> + ParameterDivision1D<Point = Point3>,
     S: FilletedSurface<C> + SearchNearestParameter<D2, Point = Point3>,
 {
-    let contact = |t, hints: &mut [Option<(f64, f64)>; 2]| {
-        let (p, tangent) = station(edge, [surface0, surface1], t, extent)?;
+    let contact = |t, hints: &mut [Option<(f64, f64)>; 2], seeds: &mut _| {
+        let (p, tangent) = station(edge, [surface0, surface1], t, extent, seeds)?;
         if extent.follows_supports() {
-            *hints = [None; 2];
+            *hints = *seeds;
         }
-        let pair = contact_pair(surface0, surface1, p, tangent, distances, hints, mode)?;
-        if extent.follows_supports()
-            && mode == DistanceMode::TangentProjection
-            && (pair[0].1.distance(p) > distances.0 + TOLERANCE
-                || pair[1].1.distance(p) > distances.1 + TOLERANCE)
-        {
-            return None;
-        }
-        Some(pair)
+        contact_pair(surface0, surface1, p, tangent, distances, hints, mode)
     };
     let (a, b) = edge.range_tuple();
     let limit = |end: f64, sign: f64| {
@@ -335,7 +442,11 @@ where
         if !speed.is_finite() || speed <= 0. {
             return None;
         }
-        let delta = sign * 2. * distance / speed;
+        let length = match extent {
+            ContactExtent::Corners { reach, .. } => reach[usize::from(sign > 0.)],
+            _ => 2. * distance,
+        };
+        let delta = sign * length / speed;
         if !delta.is_finite() || !(end + delta).is_finite() {
             return None;
         }
@@ -343,9 +454,10 @@ where
             return Some(end + delta);
         }
         let mut last = end;
+        let mut seeds = [None; 2];
         for i in 1..=32 {
             let t = end + delta * i as f64 / 32.;
-            if contact(t, &mut [None; 2]).is_none() {
+            if contact(t, &mut [None; 2], &mut seeds).is_none() {
                 break;
             }
             last = t;
@@ -373,7 +485,52 @@ where
             .collect::<Vec<_>>()
     };
     let mut params = uniform(count);
-    if let ContactExtent::Supports(knots) = extent {
+    let mut joints = Vec::new();
+    let mut degree = 3;
+    if let ContactExtent::Corners {
+        knots,
+        joints: Some(at_most_c1),
+        ..
+    } = extent
+    {
+        // A contact turns or changes pace abruptly at the ends of the edge and at the joints,
+        // which no smooth curve can follow closely on a large part.
+        let inside = |t: &&f64| t0 < **t && **t < t1;
+        joints.extend([a, b].iter().chain(&at_most_c1.edge).filter(inside));
+        joints.sort_by(f64::total_cmp);
+        joints.dedup();
+        params.extend_from_slice(&joints);
+        params.sort_by(f64::total_cmp);
+        let speed = |t: f64| edge.der(t.clamp(a, b)).magnitude();
+        for t in crossings(&params, &at_most_c1.supports, |t, seeds| {
+            let [(uv0, _), (uv1, _)] = contact(t, &mut [None; 2], seeds)?;
+            Some([uv0, uv1, seeds[0]?.into(), seeds[1]?.into()])
+        })? {
+            let distinct = |s: &f64| (s - t).abs() * speed(t) > fit_tolerance2.sqrt();
+            if [t0, t1].iter().chain(&joints).all(distinct) {
+                joints.push(t);
+            }
+        }
+        joints.sort_by(f64::total_cmp);
+        // Between the joints a high order keeps large parts within the budget.
+        degree = 5;
+        params = vec![t0];
+        let mut start = t0;
+        for &end in joints.iter().chain([&t1]) {
+            let share = (end - start) / (t1 - t0);
+            let n = ((count - 1) as f64 * share).ceil() as usize;
+            params.extend((1..n).map(|i| start + (end - start) * i as f64 / n as f64));
+            params.push(end);
+            start = end;
+        }
+        // Anchor each change of span so a short span cannot escape validation.
+        params.extend(knots.iter().filter(inside));
+        params.sort_by(f64::total_cmp);
+        params.dedup();
+        if params.len() > budget {
+            return None;
+        }
+    } else if let ContactExtent::Supports(knots) | ContactExtent::Corners { knots, .. } = extent {
         *params.last_mut()? = t1;
         // Anchor each change of span so a short span cannot escape validation.
         if knots.len() > 2 {
@@ -388,13 +545,15 @@ where
     let mut local_refinements = 0;
     loop {
         let mut hints = [None; 2];
+        let mut seeds = [None; 2];
         let samples = params
             .iter()
-            .map(|&t| contact(t, &mut hints))
+            .map(|&t| contact(t, &mut hints, &mut seeds))
             .collect::<Option<Vec<_>>>()?;
         let fit = |i: usize, surface: &S| {
-            let uv = interpolate(&params, samples.iter().map(|s| s[i].0))?;
-            let rail = interpolate(&params, samples.iter().map(|s| s[i].1))?;
+            let (uvs, points): (Vec<_>, Vec<_>) = samples.iter().map(|s| s[i]).unzip();
+            let uv = interpolate_stretches(degree, &joints, &params, &uvs)?;
+            let rail = interpolate_stretches(degree, &joints, &params, &points)?;
             Some((PCurve::new(uv, surface.clone()), rail))
         };
         let (pc0, c0) = fit(0, surface0)?;
@@ -444,6 +603,80 @@ where
             params.extend(refinement);
             params.sort_by(f64::total_cmp);
         }
+    }
+}
+
+/// Rejects collapsed or reversed offsets and fits that separate a contact edge from either
+/// its supporting face or the ruled chamfer by more than the fitting tolerance.
+/// Returns `None` when a station has no contact.
+pub(super) fn contacts_match<C, S>(
+    edge: &C,
+    [surface0, surface1]: [&S; 2],
+    distances: (f64, f64),
+    tol: f64,
+    extent: ContactExtent<'_>,
+    mode: DistanceMode,
+    (params, contacts, rails): (&[f64], &[C; 2], &[BSplineCurve<Point3>; 2]),
+) -> Option<bool>
+where
+    C: ParametricCurve3D + BoundedCurve,
+    S: ParametricSurface3D
+        + SearchParameter<D2, Point = Point3>
+        + SearchNearestParameter<D2, Point = Point3>,
+{
+    let mut seeds = [None; 2];
+    for pair in params.windows(2) {
+        for i in 0..=4 {
+            let t = pair[0] + (pair[1] - pair[0]) * i as f64 / 4.0;
+            let (p, tangent) = station(edge, [surface0, surface1], t, extent, &mut seeds)?;
+            let expected = contact_pair(
+                surface0,
+                surface1,
+                p,
+                tangent,
+                distances,
+                &mut seeds.clone(),
+                mode,
+            )?;
+            for side in 0..2 {
+                let q = contacts[side].subs(t);
+                let advance = contacts[side].der(t).dot(tangent);
+                if !advance.is_finite()
+                    || advance <= 0.0
+                    || q.distance(expected[side].1) > tol
+                    || q.distance(rails[side].subs(t)) > tol
+                {
+                    return Some(false);
+                }
+            }
+        }
+    }
+    Some(true)
+}
+
+/// The outward ruled surface between two contact rails, with the ruling parameter of each side.
+pub(super) fn ruled_bevel<C, S>(
+    edge: &C,
+    surfaces: [&S; 2],
+    [c0, c1]: [BSplineCurve<Point3>; 2],
+) -> Option<(BSplineSurface<Point3>, (f64, f64))>
+where
+    C: ParametricCurve3D,
+    S: ParametricSurface3D + SearchParameter<D2, Point = Point3>,
+{
+    let (a, b) = c0.range_tuple();
+    let p = edge.subs((a + b) / 2.);
+    let normal = |surface: &S| {
+        let (u, v) = surface.search_parameter(p, None, 100)?;
+        Some(surface.normal(u, v))
+    };
+    let outward = normal(surfaces[0])? + normal(surfaces[1])?;
+    let surface = BSplineSurface::homotopy(c0.clone(), c1.clone());
+    let ((u0, u1), (v0, v1)) = surface.range_tuple();
+    if surface.normal((u0 + u1) / 2., (v0 + v1) / 2.).dot(outward) < 0.0 {
+        Some((BSplineSurface::homotopy(c1, c0), (1.0, 0.0)))
+    } else {
+        Some((surface, (0.0, 1.0)))
     }
 }
 
@@ -528,7 +761,7 @@ fn fit_trimmed_contacts<C: ParametricCurve3D + BoundedCurve>(
     let mut local = false;
     let mut refinements = 0;
     loop {
-        let fit = |side| interpolate(&params, params.iter().map(|&t| point(side, t)));
+        let fit = |side| interpolate(3, &params, params.iter().map(|&t| point(side, t)));
         let fit = [fit(0)?, fit(1)?];
         let good = |w: &[f64]| {
             (0..=4).all(|i| {
@@ -955,26 +1188,19 @@ where
             return Err(failed().stage("validate_continuation").selection(index));
         }
         let mut contact: [C; 2] = pcurves.each_ref().map(|curve| curve.to_same_geometry());
-        // Reject collapsed/reversed offsets and fits that separate the contact edge from
-        // either its supporting face or the ruled chamfer by more than the fitting tolerance.
-        for pair in params.windows(2) {
-            for i in 0..=4 {
-                let t = pair[0] + (pair[1] - pair[0]) * i as f64 / 4.0;
-                let (p, tangent) = station(&curve, [&s0, &s1], t, extent).ok_or_else(failed)?;
-                let expected = contact_pair(&s0, &s1, p, tangent, (d0, d1), &mut [None; 2], mode)
-                    .ok_or_else(failed)?;
-                for (side, spline) in [(0, &c0), (1, &c1)] {
-                    let q = contact[side].subs(t);
-                    let advance = contact[side].der(t).dot(tangent);
-                    if !advance.is_finite()
-                        || advance <= 0.0
-                        || q.distance(expected[side].1) > tol
-                        || q.distance(spline.subs(t)) > tol
-                    {
-                        return Err(failed().stage("validate_contact").selection(index));
-                    }
-                }
-            }
+        let rails = [c0, c1];
+        if !contacts_match(
+            &curve,
+            [&s0, &s1],
+            (d0, d1),
+            tol,
+            extent,
+            mode,
+            (&params, &contact, &rails),
+        )
+        .ok_or_else(failed)?
+        {
+            return Err(failed().stage("validate_contact").selection(index));
         }
         if continue_contacts {
             let side = cap_side.ok_or_else(failed)?;
@@ -991,18 +1217,8 @@ where
             cap_sides.push(cap_side.ok_or_else(failed)?);
         }
         contacts.push(contact);
-        let t = (params[0] + params[params.len() - 1]) / 2.0;
-        let p = curve.subs(t);
-        let uv0 = s0.search_parameter(p, None, 100).ok_or_else(failed)?;
-        let uv1 = s1.search_parameter(p, None, 100).ok_or_else(failed)?;
-        let outward = s0.normal(uv0.0, uv0.1) + s1.normal(uv1.0, uv1.1);
-        let mut surface = BSplineSurface::homotopy(c0.clone(), c1.clone());
-        let ((u0, u1), (v0, v1)) = surface.range_tuple();
-        let swap = surface.normal((u0 + u1) / 2., (v0 + v1) / 2.).dot(outward) < 0.0;
-        if swap {
-            surface = BSplineSurface::homotopy(c1, c0);
-        }
-        sides.push(if swap { (1.0, 0.0) } else { (0.0, 1.0) });
+        let (surface, side) = ruled_bevel(&curve, [&s0, &s1], rails).ok_or_else(failed)?;
+        sides.push(side);
         surfaces.push(surface);
     }
     if continue_contacts && matches!(mode, DistanceMode::NormalSectionAngle { .. }) {
@@ -1389,7 +1605,7 @@ mod contact_interpolation_tests {
                     .map(|i| a + (b - a) * i as f64 / (count - 1) as f64)
                     .collect();
                 let point = |t: f64| Point3::new(1. + 2. * t, -3. + 0.5 * t, 5. - 4. * t);
-                let curve = interpolate(&params, params.iter().map(|&t| point(t))).unwrap();
+                let curve = interpolate(3, &params, params.iter().map(|&t| point(t))).unwrap();
                 assert_eq!(curve.range_tuple(), (a, b));
                 for i in 0..=1024 {
                     let t = a + (b - a) * i as f64 / 1024.;

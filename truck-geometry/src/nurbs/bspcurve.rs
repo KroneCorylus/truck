@@ -230,6 +230,9 @@ impl<P: ControlPoint<f64>> BSplineCurve<P> {
     }
 
     /// Interpole by B-spline curve with the knot vector `knot_vec`.
+    /// # Failures
+    /// Returns [`Error::GaussianEliminationFailure`] if the elimination breaks down or its control
+    /// points are not finite.
     /// # Examples
     /// ```
     /// use truck_geometry::prelude::*;
@@ -258,32 +261,33 @@ impl<P: ControlPoint<f64>> BSplineCurve<P> {
                 parameter_points.len(),
             ));
         }
+        if parameter_points.is_empty() {
+            return Err(Error::EmptyControlPoints);
+        }
 
         let degree = knot_vec.len() - parameter_points.len() - 1;
 
-        let rows = parameter_points
+        let basis = parameter_points
             .iter()
-            .map(|(t, _)| {
-                knot_vec
-                    .try_bspline_basis_functions(degree, 0, *t)
-                    .map(|vals| vals.to_full_array())
-            })
+            .map(|(t, _)| knot_vec.try_bspline_basis_functions(degree, 0, *t))
             .collect::<Result<Vec<_>>>()?;
 
-        for i in 0..P::DIM {
-            let mut rows = rows.clone();
-            rows.iter_mut()
-                .zip(parameter_points.iter())
-                .for_each(|(row, (_, p))| row.push(p[i]));
-            gaussian_elimination::gaussian_elimination(&mut rows)
-                .ok_or(Error::GaussianEliminationFailure)?
-                .into_iter()
-                .zip(parameter_points.iter_mut())
-                .for_each(|(res, (_, p))| p[i] = res);
+        if let Some(solution) = solve_banded(&basis, parameter_points) {
+            parameter_points
+                .iter_mut()
+                .zip(solution?)
+                .for_each(|((_, p), res)| *p = res);
+        } else {
+            solve_dense(&basis, parameter_points)?;
         }
 
         let control_points = parameter_points.iter().map(|(_, p)| *p).collect::<Vec<_>>();
-        Self::try_new(knot_vec, control_points)
+        let curve = Self::try_new(knot_vec, control_points)?;
+        let is_finite = |p: &P| (0..P::DIM).all(|i| p[i].is_finite());
+        match curve.control_points.iter().all(is_finite) {
+            true => Ok(curve),
+            false => Err(Error::GaussianEliminationFailure),
+        }
     }
 
     /// Interpole by B-spline curve with the knot vector `knot_vec`. cf) [`BSplineCurve::try_interpole`].
@@ -292,6 +296,13 @@ impl<P: ControlPoint<f64>> BSplineCurve<P> {
     }
 
     /// Approximates the given points using the least-squares method.
+    /// # Failures
+    /// - If `knot_vec` has no basis function of degree `degree`, returns [`Error::TooLargeDegree`].
+    /// - If the range of `knot_vec` is zero, returns [`Error::ZeroRange`].
+    /// - If a parameter or a basis function at it is not finite, returns
+    ///   [`Error::NonFiniteKnotArithmetic`].
+    /// - If the points do not determine the curve or its control points are not finite, returns
+    ///   [`Error::GaussianEliminationFailure`].
     /// # Examples
     /// ```
     /// use truck_geometry::prelude::*;
@@ -322,11 +333,11 @@ impl<P: ControlPoint<f64>> BSplineCurve<P> {
         degree: usize,
         parameter_points: &[(f64, P)],
     ) -> Result<Self> {
-        let n = knot_vec.len() - degree - 1;
+        let n = knot_vec.basis_count(degree)?;
         let mut matrix = vec![vec![0.0; n]; n];
         let mut rhs = vec![P::origin(); n];
         for &(t, point) in parameter_points {
-            let basis = knot_vec.bspline_basis_functions(degree, 0, t);
+            let basis = knot_vec.finite_basis_functions(degree, t)?;
             let base = basis.base();
             for (local_i, &basis_i) in basis.as_slice().iter().enumerate() {
                 let i = base + local_i;
@@ -351,6 +362,7 @@ impl<P: ControlPoint<f64>> BSplineCurve<P> {
                 matrix[i].push(rhs[i][d]);
             }
             let ans = gaussian_elimination::gaussian_elimination(&mut matrix)
+                .filter(|ans| ans.iter().all(|value| value.is_finite()))
                 .ok_or(Error::GaussianEliminationFailure)?;
             for (v, a) in control_points.iter_mut().zip(ans) {
                 v[d] = a;
@@ -359,6 +371,89 @@ impl<P: ControlPoint<f64>> BSplineCurve<P> {
 
         Ok(Self::new_unchecked(knot_vec, control_points))
     }
+}
+
+/// Replaces the points by the control points interpolating them.
+fn solve_dense<P: ControlPoint<f64>>(basis: &[BasisWindow], points: &mut [(f64, P)]) -> Result<()> {
+    let rows: Vec<_> = basis.iter().map(BasisWindow::to_full_array).collect();
+    for i in 0..P::DIM {
+        let mut rows = rows.clone();
+        rows.iter_mut()
+            .zip(points.iter())
+            .for_each(|(row, (_, p))| row.push(p[i]));
+        gaussian_elimination::gaussian_elimination(&mut rows)
+            .ok_or(Error::GaussianEliminationFailure)?
+            .into_iter()
+            .zip(points.iter_mut())
+            .for_each(|(res, (_, p))| p[i] = res);
+    }
+    Ok(())
+}
+
+/// Returns the control points [`solve_dense`] finds, to the last bit. This is the same elimination
+/// without the entries outside the band of the matrix, which stay zero. Returns `None` if the band
+/// is not narrower than the matrix or if a factor overflows, which would spread beyond the band.
+fn solve_banded<P: ControlPoint<f64>>(
+    basis: &[BasisWindow],
+    points: &[(f64, P)],
+) -> Option<Result<Vec<P>>> {
+    let size = basis.len();
+    let (lower, upper) = basis
+        .iter()
+        .enumerate()
+        .fold((0, 0), |(lower, upper), (row, window)| {
+            let end = window.base() + window.as_slice().len();
+            (
+                usize::max(lower, row.saturating_sub(window.base())),
+                usize::max(upper, end.saturating_sub(row + 1)),
+            )
+        });
+    let width = lower + upper + 1;
+    if width >= size {
+        return None;
+    }
+    // Each row of the band holds the columns from `row - lower` to `row + upper`.
+    let at = |row: usize, column: usize| row * width + column + lower - row;
+    let mut band = vec![0.0; size * width];
+    for (row, window) in basis.iter().enumerate() {
+        let values = window.as_slice();
+        band[at(row, window.base())..][..values.len()].copy_from_slice(values);
+    }
+
+    let mut solution: Vec<P> = points.iter().map(|(_, p)| *p).collect();
+    let subtract = |solution: &mut [P], row: usize, factor: f64, pivot: usize| {
+        (0..P::DIM).for_each(|i| solution[row][i] -= factor * solution[pivot][i]);
+    };
+    for pivot in 0..size {
+        let diagonal = band[at(pivot, pivot)];
+        if diagonal == 0.0 {
+            return Some(Err(Error::GaussianEliminationFailure));
+        }
+        for row in pivot + 1..usize::min(pivot + lower + 1, size) {
+            let entry = band[at(row, pivot)];
+            if entry != 0.0 {
+                let factor = entry / diagonal;
+                if !factor.is_finite() {
+                    return None;
+                }
+                for column in pivot + 1..=pivot + upper {
+                    band[at(row, column)] -= factor * band[at(pivot, column)];
+                }
+                subtract(&mut solution, row, factor, pivot);
+            }
+        }
+    }
+    for pivot in (0..size).rev() {
+        let diagonal = band[at(pivot, pivot)];
+        for row in pivot.saturating_sub(upper)..pivot {
+            let entry = band[at(row, pivot)];
+            if entry != 0.0 {
+                subtract(&mut solution, row, entry / diagonal, pivot);
+            }
+        }
+        (0..P::DIM).for_each(|i| solution[pivot][i] /= diagonal);
+    }
+    Some(Ok(solution))
 }
 
 impl<P> BSplineCurve<P>
@@ -1406,4 +1501,126 @@ fn cubic_bezier_interpolation_test() {
     assert_near!(bspcurve.back(), pt1);
     assert_near!(der.front(), der0);
     assert_near!(der.back(), der1);
+}
+
+#[test]
+fn banded_interpolation_matches_the_dense_elimination() {
+    // Whether the band solver handles the samples. If so, both solvers must agree to the last bit.
+    let banded = |knots: &[f64], samples: &[f64]| {
+        let knots = KnotVec::from(knots.to_vec());
+        let degree = knots.len() - samples.len() - 1;
+        let basis: Vec<_> = samples
+            .iter()
+            .map(|t| knots.bspline_basis_functions(degree, 0, *t))
+            .collect();
+        let mut points: Vec<_> = samples
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (*t, Point2::new((9.0 * t).sin(), i as f64 * 1.0e3)))
+            .collect();
+        let bits = |p: Point2| [p.x.to_bits(), p.y.to_bits()];
+        let got = solve_banded(&basis, &points);
+        let expected = solve_dense(&basis, &mut points)
+            .map(|()| points.iter().map(|(_, p)| bits(*p)).collect::<Vec<_>>());
+        got.map(|got| {
+            let got = got.map(|p| p.into_iter().map(bits).collect::<Vec<_>>());
+            assert_eq!(got.ok(), expected.as_ref().ok().cloned());
+            expected.is_ok()
+        })
+    };
+    for degree in [1, 2, 3, 4, 5, 30, 31, 32] {
+        // The band is narrower than the matrix from `2 * degree + 2` samples on.
+        let sizes = [2 * degree + 2, 23, 150];
+        for size in sizes.into_iter().filter(|size| *size > 2 * degree + 1) {
+            for grading in [0.0, 3.0, 12.0] {
+                // The spacing grows by a factor of e^grading and wobbles from sample to sample.
+                let mut samples = vec![0.0];
+                for i in 1..size {
+                    let step = (grading * i as f64 / size as f64).exp() * (1.5 + (i as f64).sin());
+                    samples.push(samples[i - 1] + step);
+                }
+                let mut knots = vec![samples[0]; degree + 1];
+                let interior = samples[1..size - 1].windows(degree);
+                knots.extend(interior.map(|w| w.iter().sum::<f64>() / degree as f64));
+                knots.extend(vec![samples[size - 1]; degree + 1]);
+                assert_eq!(banded(&knots, &samples), Some(true));
+
+                let mut neighbors = samples.clone();
+                neighbors.swap(size / 2, size / 2 + 1);
+                banded(&knots, &neighbors);
+
+                let mut repeated = samples.clone();
+                repeated[size / 2] = repeated[size / 2 - 1];
+                assert_ne!(banded(&knots, &repeated), None);
+
+                let mut reversed = samples.clone();
+                reversed.reverse();
+                assert_eq!(banded(&knots, &reversed), None);
+            }
+        }
+    }
+
+    // The first pivot is so small that eliminating the second row overflows.
+    let knots = [-1.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 5.0];
+    let samples = [-1.0e-310, -0.5, 1.0, 2.0, 3.0, 4.0, 5.0];
+    assert_eq!(banded(&knots, &samples), None);
+}
+
+#[test]
+fn overflowing_interpolation_is_an_error() {
+    // The first control point is about `-value / gap`, as `gap` is the first basis function at the
+    // first sample. Neighbors that fit differ in one magnitude.
+    for (gap, value, fits) in [
+        (1.0e-3, 1.0e150, true),
+        (1.0e-200, 1.0, true),
+        (1.0e-200, 1.0e150, false),
+        (1.0e-310, 1.0, false),
+        (0.5, f64::INFINITY, false),
+        (0.5, f64::NAN, false),
+    ] {
+        for (knots, samples, banded) in [
+            (vec![-1.0, -1.0, 0.0, 0.0], vec![-gap, 0.0], false),
+            (
+                vec![-1.0, -1.0, 0.0, 1.0, 2.0, 3.0, 3.0],
+                vec![-gap, 0.5, 1.5, 2.5, 3.0],
+                true,
+            ),
+        ] {
+            let knots = KnotVec::from(knots);
+            let mut points: Vec<_> = samples.iter().map(|t| (*t, Point2::new(*t, 0.0))).collect();
+            points[1].1.y = value;
+            let basis: Vec<_> = samples
+                .iter()
+                .map(|t| knots.bspline_basis_functions(1, 0, *t))
+                .collect();
+            assert_eq!(solve_banded(&basis, &points).is_some(), banded);
+
+            let curve = BSplineCurve::try_interpole(knots, points.clone());
+            if !fits {
+                assert!(matches!(curve, Err(Error::GaussianEliminationFailure)));
+                continue;
+            }
+            let curve = curve.unwrap();
+            for (t, p) in points {
+                let error = curve.subs(t) - p;
+                assert!(error.x.abs() < 1.0e-14 && error.y.abs() < 1.0e-14 * value);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_vanishing_first_pivot_is_an_error_until_the_samples_are_sorted() {
+    let knots = KnotVec::from(vec![-1.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 5.0]);
+    let fit = |samples: [f64; 7]| {
+        let points = samples.map(|t| (t, Point2::new(t, t * t)));
+        (points, BSplineCurve::try_interpole(knots.clone(), points))
+    };
+    let (_, unsorted) = fit([-1.0e-310, -0.5, 1.0, 2.0, 3.0, 4.0, 5.0]);
+    assert!(matches!(unsorted, Err(Error::GaussianEliminationFailure)));
+    let (points, sorted) = fit([-0.5, -1.0e-310, 1.0, 2.0, 3.0, 4.0, 5.0]);
+    let curve = sorted.unwrap();
+    points
+        .iter()
+        .for_each(|(t, p)| assert_near!(curve.subs(*t), *p));
 }

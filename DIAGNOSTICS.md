@@ -68,7 +68,9 @@ from non-finite parameters or overflowing extrapolation; it still panics on zero
 insufficient-knot structural errors. It does not convert arithmetic overflow into a new
 exception inside generic infallible curve/surface evaluation. Call the fallible basis API
 when arithmetic diagnostics are required, and validate computed geometry at solver or
-operation boundaries. Constructor derivative bounds use degree-wide supports
+operation boundaries. Curve and surface `least_square` report the zero-range and arithmetic
+conditions too, and `TRUCK_GEOMETRY_GAUSSIAN_ELIMINATION_FAILURE` when no finite fit is
+found. Constructor derivative bounds use degree-wide supports
 and define a conservative supported-domain policy; a failed bound is not proof that
 an exact derivative is unrepresentable. Cuts, insertion, unchecked construction and
 parameter transforms do not revalidate these constructor bounds. This does not provide
@@ -81,7 +83,7 @@ computations with extreme control point values.
 | --- | --- |
 | Shell partitions | `try_split_shell`, `try_split_shell_by_plane`, `try_trim_shell` |
 | Booleans | `try_and`, `try_or`, `try_subtract`, `try_subtract_with_effect`, `try_solid_components` |
-| Modeling blends | `try_fillet_solid_edges`, `try_fillet_solid_edges_with_radii`, `try_fillet_solid_along_wire`, `try_chamfer_solid_edge`, `try_chamfer_solid_along_wire`, `try_chamfer_solid_along_wire_chord`, `try_chamfer_solid_along_wire_angle` |
+| Modeling blends | `try_fillet_solid_edges`, `try_fillet_solid_edges_with_history`, `try_fillet_solid_edges_with_sources`, `try_fillet_solid_edges_with_radii`, `try_fillet_solid_along_wire`, `try_chamfer_solid_edge`, `try_chamfer_solid_edges`, `try_chamfer_solid_edges_with_distances`, `try_chamfer_solid_edges_with_history`, `try_chamfer_solid_along_wire`, `try_chamfer_solid_along_wire_chord`, `try_chamfer_solid_along_wire_angle` |
 | Generic shell blends | `try_fillet_edges`, `try_fillet_along_wire`, `try_chamfer_along_wire` |
 | Local operations | `try_move_faces`, `try_offset_faces`, `try_replace_surfaces`, `try_delete_face`, `try_draft`, `try_shell`, `try_thicken`, `try_thicken_between`, `try_intersect_surfaces` |
 | Meshing | `triangulation_with_diagnostics`, `robust_triangulation_with_diagnostics`, `try_triangulation` |
@@ -167,6 +169,26 @@ return only `Option`; their callers report a construction/projection/division fa
 its stage rather than claiming an unproven mathematical cause. For example, failure to lift
 an intersection is not reported as proof that surfaces do not meet. Only diagnostics with
 an identified source include a `cause`.
+
+Every public solid chamfer compares its bevels with the faces of the solid that share no
+vertex with them, including those of other shells. A bevel that cuts into one, or that cannot
+be told apart from it, returns `TRUCK_OUTSIDE_NEIGHBOUR` at `validate_clearance`. The check
+compares meshes at the requested tolerance. It does not cover faces that share a vertex with
+the bevel or a cavity wholly inside the removed material. Fillets and the generic shell blends
+have no such check.
+
+A chamfer that trims a planar face returns `TRUCK_PROJECTION_FAILED` at `sample_boundary` when
+an intersection curve in the boundary has no point at some parameter. So does
+`try_fillet_solid_edges_with_radii` when such a curve bounds a round of a selection with a
+crease, because it cannot tell whether the ends of that round cross. Ends that do cross return
+`TRUCK_OUTSIDE_NEIGHBOUR` at `separate_ends`.
+
+`try_fillet_solid_edges_with_history` and `try_chamfer_solid_edges_with_history` map each round
+or bevel to its selected edge. Faces that only fill a corner have no entry.
+`try_fillet_solid_edges_with_sources` returns the map as `FilletSources::edges`, with
+`consumed_supports` set when rounds that meet exactly cut away the faces between them. These
+maps describe the result only on success. `try_fillet_solid_edges_with_radii` and the wire APIs
+do not return one, and `BlendResult` has no such field.
 
 Low-level optional queries, explicitly panicking constructors and the `Option` forms of
 operations have their own documented contracts. Application callbacks and custom curve/surface implementations

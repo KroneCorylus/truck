@@ -1,4 +1,5 @@
 use super::*;
+use crate::common::{trim_error, TRIM_AGREEMENT};
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub enum ParameterTrim {
@@ -89,24 +90,22 @@ impl TrimmedConic {
         } else if b < a {
             b += tau;
         }
-        if b <= a || !b.is_finite() || phase_error((a, b)) > TOLERANCE * 0.01 {
+        if b <= a || !b.is_finite() || trim_error(1.0, (a, b)) > TRIM_AGREEMENT {
             return Err("TRIMMED_CURVE has an invalid periodic interval".into());
         }
         Ok((a, b))
     }
 }
 
-// Includes rounded period shifts, the binary64 period error and Processor's
-// lo + hi - t reflection. Keep this arithmetic below 1% of point tolerance.
-fn phase_error((a, b): (f64, f64)) -> f64 { 16. * f64::EPSILON * (a.abs() + b.abs() + 2. * PI) }
-
 fn finite_placement<const N: usize>(matrix: &[[f64; N]; N], range: (f64, f64)) -> bool {
+    let length = |axis: &[f64; N]| axis.iter().fold(0.0, |length: f64, x| length.hypot(*x));
     matrix.iter().flatten().all(|x| x.is_finite())
         && (0..N - 1).all(|i| {
             let axes = matrix[0][i].abs() + matrix[1][i].abs();
             (matrix[N - 1][i].abs() + axes).is_finite()
-                && axes * phase_error(range) <= TOLERANCE * 0.01 / (N as f64)
         })
+        // Placements have perpendicular axes, so the longer one bounds the speed along the conic.
+        && trim_error(length(&matrix[0]).max(length(&matrix[1])), range) <= TRIM_AGREEMENT
 }
 
 impl TryFrom<&TrimmedConic> for Curve3D {

@@ -1,3 +1,19 @@
+use std::f64::consts::TAU;
+use truck_base::tolerance::TOLERANCE;
+
+/// How far rounded trims may move a point of a conic.
+pub(crate) const TRIM_AGREEMENT: f64 = TOLERANCE * 0.01;
+
+/// Bounds how far rounding moves the points of a conic trimmed to `range` by its parameters, with
+/// axes no longer than `radius`.
+///
+/// Unwrapping an end by one binary64 turn, the two cuts of a reversed arc and its reflection
+/// `lo + hi - t` add up to at most 7.35 roundings of values up to `|a| + |b| + TAU`, each by half
+/// an epsilon. This charges eight.
+pub(crate) fn trim_error(radius: f64, (a, b): (f64, f64)) -> f64 {
+    radius * 4.0 * f64::EPSILON * (a.abs() + b.abs() + TAU)
+}
+
 /// Attribute of STEP part
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PartAttrs {

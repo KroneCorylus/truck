@@ -314,7 +314,10 @@ impl<C: Clone> Cuts<C> {
 /// Contact curves must remain regular: rounding the rim where an existing convex cylindrical
 /// fillet meets a perpendicular plane requires a smaller radius. Equal radii collapse one
 /// contact curve to a point and require a spherical corner with different topology; larger
-/// radii fold the offset surface. These cases return `None`.
+/// radii fold the offset surface. These cases return `None`. A slightly smaller radius leaves a
+/// contact too short to search beside the rounding of its coordinates, so its fitted face may
+/// miss its own boundary. [`super::fillet_solid_along_wire`] rejects such faces and builds the
+/// collapsed and short contacts between planes and cylinders exactly.
 ///
 /// Returns the shell with the faces along the chain trimmed and one fillet face per chain edge
 /// appended, in chain order. The fillet faces share their cross edges, so the blend is tangent
@@ -354,12 +357,65 @@ where
     ApproxFilletSurface<S, S>: ToSameGeometry<S>,
     NurbsCurve<Vector4>: ToSameGeometry<C>,
 {
-    fillet_along_wire_impl(shell, wire, radius.clone(), tol, false).or_else(|error| {
-        if error.stage == "trim_faces" && !wire.is_cyclic() && wire.len() > 1 {
-            fillet_along_wire_impl(shell, wire, radius, tol, true).or(Err(error))
-        } else {
-            Err(error)
-        }
+    try_fillet_along_wire_or(shell, wire, radius, tol, || None)
+}
+
+/// [`try_fillet_along_wire`] for supports that may have an `exact` construction. It runs at most
+/// once: before fitting a contact too short to search accurately, or after a failed construction.
+pub(super) fn try_fillet_along_wire_or<C, S, R>(
+    shell: &Shell<Point3, C, S>,
+    wire: &Wire<Point3, C>,
+    radius: R,
+    tol: f64,
+    exact: impl FnOnce() -> Option<Shell<Point3, C, S>>,
+) -> Result<Shell<Point3, C, S>, Diagnostic>
+where
+    C: FilletedCurve<S> + TryInto<Line<Point3>>,
+    S: FilletedSurface<C>,
+    R: ScalarFunctionD1,
+    PCurve<BSplineCurve<Point2>, S>: ToSameGeometry<C>,
+    IntersectionCurve<C, S, S>: ToSameGeometry<C>,
+    ApproxFilletSurface<S, S>: ToSameGeometry<S>,
+    NurbsCurve<Vector4>: ToSameGeometry<C>,
+{
+    let mut exact = Some(exact);
+    let mut exact = || exact.take().and_then(|build| build());
+    fillet_along_wire_impl(shell, wire, radius.clone(), tol, false, &mut exact)
+        .or_else(|error| {
+            if error.stage == "trim_faces" && !wire.is_cyclic() && wire.len() > 1 {
+                fillet_along_wire_impl(shell, wire, radius, tol, true, &mut exact).or(Err(error))
+            } else {
+                Err(error)
+            }
+        })
+        .or_else(|error| {
+            if error.code == Code::BlendConstructionFailed {
+                exact().ok_or(error)
+            } else {
+                Err(error)
+            }
+        })
+}
+
+/// Whether a contact over `range` is too short for its coordinates: a search along it cannot
+/// settle below the rounding of its points, and here that exceeds the search accuracy.
+fn has_short_contact(
+    mut contact: impl FnMut(f64) -> Option<ContactCircle>,
+    (v0, v1): (f64, f64),
+) -> bool {
+    let [Some(c0), Some(c1), Some(c2)] = [v0, (v0 + v1) / 2.0, v1].map(&mut contact) else {
+        return false;
+    };
+    let sides: [fn(&ContactCircle) -> Point3; 2] =
+        [|c| c.contact_point0().point, |c| c.contact_point1().point];
+    sides.into_iter().any(|side| {
+        let points = [&c0, &c1, &c2].map(side);
+        let size = points
+            .iter()
+            .flat_map(|p| [p.x, p.y, p.z])
+            .fold(0.0, |size: f64, x| size.max(x.abs()));
+        let length = points[0].distance(points[1]) + points[1].distance(points[2]);
+        f64::EPSILON * size * (v1 - v0) > TOLERANCE2 * length
     })
 }
 
@@ -369,6 +425,7 @@ fn fillet_along_wire_impl<C, S, R>(
     radius: R,
     tol: f64,
     continue_open: bool,
+    exact: &mut dyn FnMut() -> Option<Shell<Point3, C, S>>,
 ) -> Result<Shell<Point3, C, S>, Diagnostic>
 where
     C: FilletedCurve<S> + TryInto<Line<Point3>>,
@@ -661,7 +718,7 @@ where
             }
         }
     }
-    let mut surfaces = Vec::with_capacity(n);
+    let mut trackers = Vec::with_capacity(n);
     for k in 0..n {
         let rbf = &rbfs[k];
         let spine = rbf.edge_curve();
@@ -691,51 +748,67 @@ where
         } else {
             Vec::new()
         };
-        surfaces.push(
+        let divisions = if polar { 64.0 } else { 8.0 };
+        let step = (b - a).max(ranges[k].1 - ranges[k].0) / divisions;
+        trackers.push(move |t: f64| {
+            if !continued {
+                return rbf.contact_circle(t);
+            }
+            // Follow one UV branch through guide poles and displaced closed seams.
+            let mut previous = *contacts.iter().min_by(|x, y| {
+                (x.curve_parameter() - t)
+                    .abs()
+                    .total_cmp(&(y.curve_parameter() - t).abs())
+            })?;
+            let start = previous.curve_parameter();
+            if start == t {
+                return Some(previous);
+            }
+            let steps = ((t - start).abs() / step).ceil().max(1.0) as usize;
+            for i in 1..=steps {
+                let v = start + (t - start) * i as f64 / steps as f64;
+                let [cp0, cp1] = [previous.contact_point0(), previous.contact_point1()];
+                let sign = (previous.center() - cp0.point)
+                    .dot(rbf.surface0().normal(cp0.uv.x, cp0.uv.y))
+                    .signum();
+                previous = ContactCircle::try_from_contacts(
+                    (rbf.edge_curve().subs(v), rbf.edge_curve().der(v)),
+                    v,
+                    rbf.surface0(),
+                    rbf.surface1(),
+                    sign * rbf.radius().subs(v),
+                    [cp0.uv, cp1.uv],
+                )?;
+            }
+            contacts.push(previous);
+            Some(previous)
+        });
+    }
+    // An exact construction avoids fitting solver noise along a short contact. Without one the
+    // fit still decides: its refinement is bounded, and it usually resolves the contact.
+    let short = trackers
+        .iter()
+        .zip(&ranges)
+        .any(|(tracker, &range)| has_short_contact(tracker.clone(), range));
+    if short {
+        if let Some(shell) = exact() {
+            return Ok(shell);
+        }
+    }
+    let surfaces = trackers
+        .into_iter()
+        .enumerate()
+        .map(|(k, tracker)| {
             ApproxFilletSurface::approx_contact_circles(
-                rbf.surface0(),
-                rbf.surface1(),
+                rbfs[k].surface0(),
+                rbfs[k].surface1(),
                 ranges[k],
                 tol,
-                |t| {
-                    if !continued {
-                        return rbf.contact_circle(t);
-                    }
-                    // Follow one UV branch through guide poles and displaced closed seams.
-                    let mut previous = *contacts.iter().min_by(|x, y| {
-                        (x.curve_parameter() - t)
-                            .abs()
-                            .total_cmp(&(y.curve_parameter() - t).abs())
-                    })?;
-                    let start = previous.curve_parameter();
-                    if start == t {
-                        return Some(previous);
-                    }
-                    let divisions = if polar { 64.0 } else { 8.0 };
-                    let step = (b - a).max(ranges[k].1 - ranges[k].0) / divisions;
-                    let steps = ((t - start).abs() / step).ceil().max(1.0) as usize;
-                    for i in 1..=steps {
-                        let v = start + (t - start) * i as f64 / steps as f64;
-                        let [cp0, cp1] = [previous.contact_point0(), previous.contact_point1()];
-                        let sign = (previous.center() - cp0.point)
-                            .dot(rbf.surface0().normal(cp0.uv.x, cp0.uv.y))
-                            .signum();
-                        previous = ContactCircle::try_from_contacts(
-                            (rbf.edge_curve().subs(v), rbf.edge_curve().der(v)),
-                            v,
-                            rbf.surface0(),
-                            rbf.surface1(),
-                            sign * rbf.radius().subs(v),
-                            [cp0.uv, cp1.uv],
-                        )?;
-                    }
-                    contacts.push(previous);
-                    Some(previous)
-                },
+                tracker,
             )
-            .ok_or_else(|| failed().stage("approximate_surface").selection(k))?,
-        );
-    }
+            .ok_or_else(|| failed().stage("approximate_surface").selection(k))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
 
     let contact_curves = surfaces
         .iter()
@@ -1335,14 +1408,15 @@ where
         let mut loop_edges = Vec::with_capacity(m);
         for (i, curve) in curves.into_iter().enumerate() {
             let k = run.chain[i];
+            // A collapsing contact can meet one existing vertex with both ends.
             let (a, b) = (vertex_at(i, true), vertex_at(i, false));
             let (contact, loop_edge) = match side {
                 0 => {
-                    let edge = Edge::new(&a, &b, curve);
+                    let edge = Edge::try_new(&a, &b, curve).ok()?;
                     (edge.clone(), edge)
                 }
                 _ => {
-                    let edge = Edge::new(&b, &a, curve.inverse());
+                    let edge = Edge::try_new(&b, &a, curve.inverse()).ok()?;
                     (edge.clone(), edge.inverse())
                 }
             };

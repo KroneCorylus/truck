@@ -4,6 +4,7 @@ mod f9;
 mod g4;
 #[path = "g8.rs"]
 mod g8;
+use super::chamfer_miter::Sourced;
 use super::planar::{neighborhood, valid_boundaries};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::result::Result;
@@ -22,7 +23,7 @@ pub(super) fn fillet(
     selected: &HashSet<EdgeID>,
     radius: f64,
     tol: f64,
-) -> Result<Shell, Diagnostic> {
+) -> Result<Sourced, Diagnostic> {
     fillet_impl(shell, selected, radius, tol, false)
 }
 
@@ -31,7 +32,7 @@ pub(super) fn fillet_chains(
     selected: &HashSet<EdgeID>,
     radius: f64,
     tol: f64,
-) -> Option<Result<Shell, Diagnostic>> {
+) -> Option<Result<Sourced, Diagnostic>> {
     let data =
         super::planar::collect_neighborhood(shell, selected, "fillet_solid_edges", true).ok()?;
     data.incident
@@ -47,7 +48,7 @@ fn fillet_impl(
     radius: f64,
     tol: f64,
     chains: bool,
-) -> Result<Shell, Diagnostic> {
+) -> Result<Sourced, Diagnostic> {
     let error = |code| {
         Diagnostic::new(code, "fillet_solid_edges", "construct_local_fillet")
             .parameter("radius", radius)
@@ -1743,6 +1744,7 @@ fn fillet_impl(
     let mut trims = Vec::new();
     let mut arcs: Vec<Option<[Wire; 2]>> = vec![None; data.original_edges.len()];
     let mut generated = Vec::new();
+    let mut sources = Vec::new();
     for (k, edge) in data.original_edges.iter().enumerate() {
         let axis = edge.back().point() - edge.front().point();
         let make_line = |a: &Vertex, b: &Vertex| {
@@ -1960,6 +1962,7 @@ fn fillet_impl(
             Face::try_new(vec![boundary], surface)
                 .map_err(|e| error(Code::InvalidOutputTopology).with_coded_source(e))?,
         );
+        sources.push(Some(edge.id()));
         trims.push([line_a, line_b]);
         arcs[k] = Some([arc0, arc1]);
     }
@@ -2067,7 +2070,8 @@ fn fillet_impl(
     if result.shell_condition() != ShellCondition::Closed {
         return Err(error(Code::InvalidOutputTopology));
     }
-    Ok(result)
+    sources.resize(result.len() - shell.len(), None);
+    Ok((result, sources))
 }
 fn tangent_pair(
     data: &super::planar::Neighborhood,

@@ -233,25 +233,63 @@ pub(in crate::fillet) fn build(
 
 fn clearance(tol: f64) -> f64 { (8. * tol).max(100. * TOLERANCE) }
 
-/// Whether two rounds meeting at `corner` have a crease within the construction tolerance.
-/// `radii` are the larger and smaller radius; `edges` run away from the corner along the
-/// smaller and larger round, in the plane they share.
-pub(in crate::fillet) fn admits_crease(
-    radii: [f64; 2],
-    corner: Point3,
-    [u, v]: [Vector3; 2],
-    normal: Vector3,
-    tol: f64,
-) -> bool {
-    let [a, b] = radii;
-    b > clearance(tol)
-        && a - b > clearance(tol)
-        && u.dot(v).abs() <= TOLERANCE
-        && seam(a, b, corner, u, v, normal, tol).is_some()
+/// Distance a crease may keep from its cylinders, half for its fit and half for roundoff.
+fn accuracy(tol: f64) -> f64 { (tol * 1e-5).min(TOLERANCE * 0.01) }
+
+fn distinct([a, b]: [f64; 2], tol: f64) -> bool {
+    a.min(b) > clearance(tol) && (a - b).abs() > clearance(tol)
 }
 
-/// The crease between perpendicular cylinders of different radii tangent to one plane,
-/// from their common contact on that plane to the end of the smaller quarter round.
+/// Distance of a round from its contact line at `depth` below the plane it is tangent to.
+fn reach(radius: f64, depth: f64) -> f64 { (depth * (2. * radius - depth)).sqrt() }
+
+/// Steps along a crease in the plane two rounds are tangent to. `steps[i]` runs along the other
+/// round's axis, one unit away from the contact line of round `i` in the direction `outward[i]`.
+/// Their length is one over the sine of the angle between the axes.
+fn crease_steps(axes: [Vector3; 2], outward: [Vector3; 2]) -> [Vector3; 2] {
+    [(1, 0), (0, 1)].map(|(other, i)| axes[other] / axes[other].dot(outward[i]))
+}
+
+/// Allowance for a crease measured from cylinders, whose distance to either axis depends on
+/// how closely `steps` and `d` are dual to `outward` and `d`.
+fn crease_error(
+    radii: [f64; 2],
+    start: Point3,
+    outward: [Vector3; 2],
+    steps: [Vector3; 2],
+    d: Vector3,
+) -> f64 {
+    let size = radii[0].max(radii[1]) * steps[0].magnitude().max(steps[1].magnitude());
+    frame_error([steps[0], steps[1], d], [outward[0], outward[1], d], size)
+        + arithmetic_error(start, size)
+}
+
+/// Whether two rounds meeting at `corner` have a crease within the construction tolerance.
+/// `edges` are unit vectors along the rounded edges. The crease ends at `depth` below their
+/// plane.
+pub(in crate::fillet) fn admits_crease(
+    radii: [f64; 2],
+    depth: f64,
+    corner: Point3,
+    edges: [Vector3; 2],
+    tol: f64,
+) -> bool {
+    let d = edges[0].cross(edges[1]).normalize();
+    let outward = edges.map(|edge| edge.cross(d));
+    let steps = crease_steps(edges, outward);
+    let error = crease_error(radii, corner, outward, steps, d);
+    distinct(radii, tol)
+        && error < accuracy(tol) * 0.5
+        && spline_crease(radii, depth, corner, steps, d, tol).is_some()
+}
+
+/// The crease between cylinders tangent to one plane, from their common contact on that plane to
+/// the wall where the shallower round ends. The walls may lean either way. The cylinders may
+/// cross at any angle that [`admits_crease`] accepts, which excludes nearly parallel ones.
+///
+/// The cylinders touch at that contact, so near it their intersection cannot be sampled reliably.
+/// The crease is therefore returned with any error below `TOLERANCE`, although a new corner is
+/// only admitted with the finer [`accuracy`].
 pub(in crate::fillet) fn crease(
     first: &Surface,
     second: &Surface,
@@ -266,105 +304,156 @@ pub(in crate::fillet) fn crease(
         } => Some((origin, axis.normalize(), radius)),
         _ => None,
     };
-    let (mut large, mut small) = (cylinder(first)?, cylinder(second)?);
-    if large.2 < small.2 {
-        std::mem::swap(&mut large, &mut small);
-    }
-    let (a, b) = (large.2, small.2);
-    if b <= clearance(tol) || a - b <= clearance(tol) || large.1.dot(small.1).abs() > TOLERANCE {
+    let sides = [cylinder(first)?, cylinder(second)?];
+    let radii = sides.map(|(_, _, radius)| radius);
+    if sides[0].1.cross(sides[1].1).so_small() {
         return None;
     }
-    let inward = |p: Point3, (origin, axis, radius): (Point3, Vector3, f64)| {
-        let delta = origin - p;
-        (delta - axis * delta.dot(axis)) / radius
+    let inward = |p: Point3| {
+        sides.map(|(origin, axis, radius)| {
+            let delta = origin - p;
+            (delta - axis * delta.dot(axis)) / radius
+        })
     };
-    let reversed = !inward(ends[0], large).near(&inward(ends[0], small));
+    let [a, b] = inward(ends[0]);
+    let reversed = !a.near(&b);
     let [start, end] = if reversed { [ends[1], ends[0]] } else { ends };
-    let d = inward(start, large);
-    if !d.near(&inward(start, small)) || !d.magnitude().near(&1.) {
+    let inward = inward(start);
+    // Directions carry less roundoff than positions, which a skew frame would magnify.
+    let axes = sides.map(|(_, axis, _)| axis);
+    let d = axes[0].cross(axes[1]).normalize();
+    let d = d * d.dot(inward[0]).signum();
+    if !inward.iter().all(|n| n.near(&d)) {
         return None;
     }
-    let toward_start = |axis: Vector3| axis * (start - end).dot(axis).signum();
-    let (u, v) = (toward_start(small.1), toward_start(large.1));
-    let expected = start - u * (2. * a * b - b * b).sqrt() - v * b + d * b;
+    let depth = (end - start).dot(d);
+    let outward = axes.map(|axis| {
+        let across = axis.cross(d);
+        across * (end - start).dot(across).signum()
+    });
+    let steps = crease_steps(axes, outward);
+    let expected =
+        start + steps[0] * reach(radii[0], depth) + steps[1] * reach(radii[1], depth) + d * depth;
     if !expected.near(&end) {
         return None;
     }
-    let mut curve = seam(a, b, start - u * a - v * b, u, v, d, tol)?;
+    // The crease follows circles about `start + d * radius`, off the axes by `radius * (d - n)`.
+    let off = inward
+        .iter()
+        .zip(radii)
+        .map(|(n, radius)| radius * (d - n).magnitude())
+        .fold(0., f64::max);
+    let error = crease_error(radii, start, outward, steps, d) + off;
+    let mut curve = (error < TOLERANCE)
+        .then(|| spline_crease(radii, depth, start, steps, d, tol))
+        .flatten()?;
     if reversed {
         curve.invert();
     }
     Some(curve)
 }
 
-fn seam(a: f64, b: f64, o: Point3, u: Vector3, v: Vector3, d: Vector3, tol: f64) -> Option<Curve> {
-    let eps = (tol * 1e-5).min(TOLERANCE * 0.01);
-    // Keep products, square roots and reciprocals away from overflow/underflow.
-    if !tol.is_finite()
-        || !eps.is_finite()
-        || eps <= 0.
-        || !(1e-50..=1e50).contains(&b)
-        || !(b..=1e50).contains(&a)
-        || !(0..3).all(|i| [o[i], u[i], v[i], d[i]].iter().all(|x| x.is_finite()))
-    {
-        return None;
-    }
-    let axes = [u, v, d];
+/// Position error from treating the measured frames `axes` and `dual` as dual to each other,
+/// for a crease of this size. An orthonormal frame is its own dual.
+/// For F=[u v d], ||F-Q||₂ <= ||FᵀF-I||₂ <= defect, where Q is
+/// its orthogonal polar factor. Local positions have norm < 2*size; 8*size
+/// also covers projection/reconstruction through the admitted frame.
+/// For a skew frame F with dual G, a position is F times coordinates below 2*size, and
+/// GᵀF-I bounds how far its coordinates along G are off.
+fn frame_error(axes: [Vector3; 3], dual: [Vector3; 3], size: f64) -> f64 {
     let defect = (0..3)
         .map(|i| {
             (0..3)
-                .map(|j| (axes[i].dot(axes[j]) - if i == j { 1. } else { 0. }).abs())
+                .map(|j| (dual[i].dot(axes[j]) - if i == j { 1. } else { 0. }).abs())
                 .sum::<f64>()
         })
         .fold(0_f64, f64::max)
         + 64. * f64::EPSILON;
-    if defect >= 0.01 {
+    if defect < 0.01 {
+        8. * size * defect
+    } else {
+        f64::INFINITY
+    }
+}
+
+/// Absolute forward-error allowance, using EPSILON (twice unit roundoff).
+/// Local point/derivative/control arithmetic costs < 128 eps*size; world
+/// conversion < 16 eps*(|o|₁+8 size). The cubic basis evaluator has three
+/// recurrence levels (including `1-b`), then four products/additions.
+/// On triple-knot spans its nonzero denominators are the span width;
+/// basis absolute errors, including joins/endpoints, cost < 128 eps.
+/// 1024 covers these errors, frame extraction arithmetic and bound rounding.
+/// This is a conservative FP error model, not formal interval certification.
+fn arithmetic_error(o: Point3, size: f64) -> f64 {
+    1024. * f64::EPSILON * (o.x.abs() + o.y.abs() + o.z.abs() + 8. * size)
+}
+
+/// The box crease: `u`, `v` and `d` point inward from the corner `o`, `a` is the inset along
+/// `u` and `b` along `v`.
+fn seam(a: f64, b: f64, o: Point3, u: Vector3, v: Vector3, d: Vector3, tol: f64) -> Option<Curve> {
+    if b > a {
         return None;
     }
-    // For F=[u v d], ||F-Q||₂ <= ||FᵀF-I||₂ <= defect, where Q is
-    // its orthogonal polar factor. Local positions have norm < 2a; 8a
-    // also covers projection/reconstruction through the admitted frame.
-    let frame_error = 8. * a * defect;
-    // Absolute forward-error allowance, using EPSILON (twice unit roundoff).
-    // Local point/derivative/control arithmetic costs < 128 eps*a; world
-    // conversion < 16 eps*(|o|₁+8a). The cubic basis evaluator has three
-    // recurrence levels (including `1-b`), then four products/additions.
-    // On triple-knot spans its nonzero denominators are the span width;
-    // basis absolute errors, including joins/endpoints, cost < 128 eps.
-    // 1024 covers these errors, frame extraction arithmetic and bound rounding.
-    // This is a conservative FP error model, not formal interval certification.
-    let arithmetic_error = 1024. * f64::EPSILON * (o.x.abs() + o.y.abs() + o.z.abs() + 8. * a);
-    if frame_error + arithmetic_error >= eps * 0.5 {
+    let error = frame_error([u, v, d], [u, v, d], a) + arithmetic_error(o, a);
+    (error < accuracy(tol) * 0.5)
+        .then(|| spline_crease([a, b], b, o + u * a + v * b, [-u, -v], d, tol))
+        .flatten()
+}
+
+/// Fits `start + steps[0] reach(radii[0], s) + steps[1] reach(radii[1], s) + d s` for `s`
+/// from zero to `depth`.
+fn spline_crease(
+    radii: [f64; 2],
+    depth: f64,
+    start: Point3,
+    steps: [Vector3; 2],
+    d: Vector3,
+    tol: f64,
+) -> Option<Curve> {
+    let eps = accuracy(tol);
+    // Keep products, square roots and reciprocals away from overflow/underflow.
+    if !eps.is_finite()
+        || eps <= 0.
+        || depth <= 0.
+        || !radii
+            .iter()
+            .all(|r| (1e-50..=1e50).contains(r) && depth < 2. * r)
+        || !(0..3).all(|i| {
+            [start[i], steps[0][i], steps[1][i], d[i]]
+                .iter()
+                .all(|x| x.is_finite())
+        })
+    {
         return None;
     }
-    // d=b*t² removes the square-root singularity. For g=t*sqrt(A-Bt²),
-    // max |g''''|=15*A²*B²/(A-B)^(7/2) <= 60b for either coordinate
-    // when a>=b. ||F||₂<2 gives M<=120*sqrt(2)*b in world space.
-    // Reserve half the unchanged target for arithmetic/frame error. Actual
-    // rounded knot widths are checked below; triple knots preserve each
+    // s=depth*t² removes the square-root singularity. For g=t*sqrt(A-Bt²) with
+    // A=2*r*depth and B=depth², |g''''|=15*A²*B²*t/(A-Bt²)^(7/2) grows with t.
+    // Actual rounded knot widths are checked below; triple knots preserve each
     // piece's Hermite bound M*h⁴/384 without a continuity solve.
-    let bound = 120. * 2_f64.sqrt() * b;
     let truncation = eps * 0.5;
+    let bound: f64 = radii
+        .iter()
+        .zip(steps)
+        .map(|(r, step)| {
+            let rest = 2. * r - depth;
+            60. * step.magnitude() * depth * (r / rest).powi(2) * (depth / rest).powf(1.5)
+        })
+        .sum();
     let count = (bound / (384. * truncation)).powf(0.25).ceil() + 1.;
     if !(1. ..=4096.).contains(&count) {
         return None;
     }
     let count = count as usize;
     let point = |t: f64| {
-        Point3::new(
-            a - t * (2. * a * b - b * b * t * t).sqrt(),
-            b - b * t * (2. - t * t).sqrt(),
-            b * t * t,
-        )
+        let s = depth * t * t;
+        start + steps[0] * reach(radii[0], s) + steps[1] * reach(radii[1], s) + d * s
     };
     let derivative = |t: f64| {
-        Vector3::new(
-            -(2. * a * b - 2. * b * b * t * t) / (2. * a * b - b * b * t * t).sqrt(),
-            -b * (2. - 2. * t * t) / (2. - t * t).sqrt(),
-            2. * b * t,
-        )
+        let s = depth * t * t;
+        let rate = |r: f64| 2. * (r - s) * (depth / (2. * r - s)).sqrt();
+        steps[0] * rate(radii[0]) + steps[1] * rate(radii[1]) + d * (2. * depth * t)
     };
-    let mut controls = Vec::new();
+    let mut controls = vec![start];
     let mut knots = vec![0.; 4];
     for i in 0..count {
         let (t, s) = (i as f64 / count as f64, (i + 1) as f64 / count as f64);
@@ -372,21 +461,11 @@ fn seam(a: f64, b: f64, o: Point3, u: Vector3, v: Vector3, d: Vector3, tol: f64)
         if bound * h.powi(4) / 384. >= truncation {
             return None;
         }
-        let p = [
-            point(t),
+        controls.extend([
             point(t) + derivative(t) * h / 3.,
             point(s) - derivative(s) * h / 3.,
             point(s),
-        ];
-        if p.windows(2)
-            .any(|p| p[1].x > p[0].x + eps || p[1].y > p[0].y + eps || p[1].z < p[0].z - eps)
-        {
-            return None;
-        }
-        if i == 0 {
-            controls.push(o + u * p[0].x + v * p[0].y + d * p[0].z);
-        }
-        controls.extend(p[1..].iter().map(|p| o + u * p.x + v * p.y + d * p.z));
+        ]);
         knots.extend(std::iter::repeat_n(s, if i + 1 == count { 4 } else { 3 }));
     }
     Some(BSplineCurve::new(KnotVec::from(knots), controls).into())
@@ -395,6 +474,41 @@ fn seam(a: f64, b: f64, o: Point3, u: Vector3, v: Vector3, d: Vector3, tol: f64)
 #[cfg(test)]
 mod numerical_tests {
     use super::*;
+    #[test]
+    fn oblique_creases_stay_within_the_fit_budget() {
+        let place = |v: Vector3| {
+            Matrix4::from_axis_angle(Vector3::new(1., 2., 3.).normalize(), Rad(0.73))
+                .transform_vector(v)
+        };
+        let corner = Point3::new(12., -7., 30.);
+        let d = place(Vector3::unit_z());
+        let radii = [1., 0.5];
+        for angle in [1_f64, 20., 60., 89., 91., 135., 179.] {
+            let (y, x) = angle.to_radians().sin_cos();
+            let edges = [Vector3::unit_x(), Vector3::new(x, y, 0.)].map(place);
+            // Depth 0.6 passes the center of the smaller round, as below an overhanging wall.
+            for depth in [0.2, 0.5, 0.6] {
+                assert!(admits_crease(radii, depth, corner, edges, 0.001));
+                let outward = edges.map(|edge| edge.cross(d));
+                let steps = crease_steps(edges, outward);
+                let curve = spline_crease(radii, depth, corner, steps, d, 0.001).unwrap();
+                for i in 0..=4096 {
+                    let p = curve.subs(i as f64 / 4096.);
+                    for k in 0..2 {
+                        let center = corner + d * radii[k];
+                        let distance = (p - center).cross(edges[k]).magnitude();
+                        assert!((distance - radii[k]).abs() < 1e-8, "{angle} {distance}");
+                    }
+                }
+            }
+        }
+        // Almost parallel axes magnify the error of the measured frame without bound.
+        let edges = [Vector3::unit_x(), Vector3::new(1., 1e-4, 0.).normalize()];
+        assert!(!admits_crease(radii, 0.5, corner, edges, 0.001));
+        let far = Point3::new(1e9, 0., 0.);
+        let edges = [Vector3::unit_x(), Vector3::new(0.6, 0.8, 0.)];
+        assert!(!admits_crease(radii, 0.5, far, edges, 0.001));
+    }
     #[test]
     fn translated_seam_requires_roundoff_budget() {
         let c = seam(

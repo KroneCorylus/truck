@@ -108,6 +108,38 @@ pub(super) fn trimmed_revolution(
     )))
 }
 
+/// A plane with axes as long as its face, if unit axes would tilt it within the face.
+///
+/// A plane stores the ends of its axes, whose rounding grows with the coordinates.
+pub(super) fn long_plane(
+    source: &SurfaceAny,
+    boundaries: &[Vec<CompressedEdgeIndex>],
+    edges: &[CompressedEdge<Curve3D>],
+) -> Option<truck::Plane> {
+    let SurfaceAny::ElementarySurface(source) = source else {
+        return None;
+    };
+    let ElementarySurfaceAny::Plane(source) = source.as_ref() else {
+        return None;
+    };
+    let unit = truck::Plane::from(source.as_ref());
+    let placement = Matrix4::from(&source.position);
+    let (x, y) = (placement.x.truncate(), placement.y.truncate());
+    let (mut length, mut tilt) = (0_f64, 0_f64);
+    for index in boundaries.iter().flatten() {
+        let curve = &edges.get(index.index)?.curve;
+        let (a, b) = curve.range_tuple();
+        for t in [a, (a + b) / 2., b] {
+            let p = curve.subs(t) - unit.origin();
+            let (u, v) = (p.dot(x), p.dot(y));
+            length = length.max(u.abs()).max(v.abs());
+            tilt = tilt.max(((unit.u_axis() - x) * u + (unit.v_axis() - y) * v).magnitude());
+        }
+    }
+    let end = |axis: Vector3| unit.origin() + axis * length;
+    (tilt > TOLERANCE * 0.01).then(|| truck::Plane::new(unit.origin(), end(x), end(y)))
+}
+
 pub(super) fn fit(
     surface: &mut Surface,
     boundaries: &[Vec<CompressedEdgeIndex>],
@@ -126,6 +158,10 @@ fn fitted(
     if let Surface::ElementarySurface(ElementarySurface::ConicalSurface(cone)) = surface {
         return fitted_cone(cone, &boundary_control_hull(boundaries, edges)?)
             .map(|cone| Surface::ElementarySurface(ElementarySurface::ConicalSurface(cone)));
+    }
+    if let Surface::ElementarySurface(ElementarySurface::ToroidalSurface(torus)) = surface {
+        return torus_sheet(torus, boundaries, edges)
+            .map(|sheet| Surface::SweptCurve(SweptCurve::RevolutedCurve(sheet)));
     }
     let mut profile_controls = Vec::new();
     let (origin, normal, vector) = match surface {
@@ -194,7 +230,9 @@ fn fitted(
         lo = lo.min(v - base_hi);
         hi = hi.max(v - base_lo);
     }
-    let padding = TOLERANCE / denominator.abs();
+    // Parameter searches stop at steps below `TOLERANCE2`, which must not reach the face from
+    // the ends of a long support.
+    let padding = (TOLERANCE / denominator.abs()).max(4. * TOLERANCE2 * (hi - lo));
     lo -= padding;
     hi += padding;
     if !lo.is_finite() || !hi.is_finite() || !(hi - lo).is_finite() {
@@ -375,6 +413,68 @@ fn boundary_control_hull(
         controls.extend(positive_control_hull(source)?);
     }
     (!controls.is_empty()).then_some(controls)
+}
+
+/// The sheet that carries the face of a torus whose tube crosses its axis.
+///
+/// Near the axis both sheets lie within `TOLERANCE` of a point, half a turn apart, so a
+/// parameter search over the whole tube can leave the face.
+fn torus_sheet(
+    torus: &step_geometry::ToroidalSurface,
+    boundaries: &[Vec<CompressedEdgeIndex>],
+    edges: &[CompressedEdge<Curve3D>],
+) -> Option<StepRevolutedCurve> {
+    let entity = torus.entity();
+    let (center, major, minor) = (
+        entity.center(),
+        entity.large_radius(),
+        entity.small_radius(),
+    );
+    if major >= minor {
+        return None;
+    }
+    let inverse = torus.transform().invert()?;
+    // The largest excess of the distance to one sheet over the distance to the other.
+    let (mut outer_excess, mut inner_excess) = (0_f64, 0_f64);
+    for index in boundaries.iter().flatten() {
+        let curve = &edges.get(index.index)?.curve;
+        let (a, b) = curve.range_tuple();
+        for i in 0..=8 {
+            let p = inverse.transform_point(curve.subs(a + (b - a) * i as f64 / 8.)) - center;
+            let radial = p.x.hypot(p.y);
+            let [outer, inner] =
+                [radial - major, radial + major].map(|r| (r.hypot(p.z) - minor).abs());
+            outer_excess = outer_excess.max(outer - inner);
+            inner_excess = inner_excess.max(inner - outer);
+        }
+    }
+    if outer_excess.min(inner_excess) > TOLERANCE {
+        return None;
+    }
+    // The inner sheet is the tube across the axis, turned by half a turn.
+    let offset = if outer_excess <= inner_excess {
+        major
+    } else {
+        -major
+    };
+    let pole = (-offset / minor).acos();
+    let (x, z) = (Vector3::unit_x(), Vector3::unit_z());
+    let meridian = Processor::with_transform(
+        TrimmedCurve::new(UnitCircle::new(), (-pole, pole)),
+        Matrix4::from_cols(
+            (minor * x).extend(0.),
+            (minor * z).extend(0.),
+            x.cross(z).extend(0.),
+            (center + offset * x).to_homogeneous(),
+        ),
+    );
+    let mut sheet = torus.map_ref(|_| {
+        let meridian = Curve3D::Conic(Conic3D::Ellipse(meridian));
+        RevolutedCurve::by_revolution(meridian, center, z)
+    });
+    // Torus coordinates are (turn, tube); revolution coordinates are (tube, turn).
+    sheet.invert();
+    Some(sheet)
 }
 
 fn fitted_cone(

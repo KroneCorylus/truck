@@ -414,6 +414,7 @@ impl<T> StepDisplay<T> {
 }
 
 mod assy;
+mod ellipse_pcurve;
 mod ellipse_runtime;
 mod geometry;
 mod topology;

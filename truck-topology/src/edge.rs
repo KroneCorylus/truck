@@ -389,17 +389,20 @@ impl<P, C> Edge<P, C> {
 
     /// Returns the consistence of the geometry of end vertices
     /// and the geometry of edge.
+    /// An edge whose curve has no point at one of its ends is not consistent.
     #[inline(always)]
     pub fn is_geometric_consistent(&self) -> bool
     where
         P: Tolerance,
         C: BoundedCurve<Point = P>, {
         let curve = self.curve.lock();
-        let geom_front = curve.front();
-        let geom_back = curve.back();
-        let top_front = self.absolute_front().point.lock();
-        let top_back = self.absolute_back().point.lock();
-        geom_front.near(&*top_front) && geom_back.near(&*top_back)
+        let (t0, t1) = curve.range_tuple();
+        let ends = [(t0, self.absolute_front()), (t1, self.absolute_back())];
+        ends.into_iter().all(|(t, vertex)| {
+            curve
+                .try_subs(t)
+                .is_some_and(|point| point.near(&*vertex.point.lock()))
+        })
     }
 
     #[inline(always)]

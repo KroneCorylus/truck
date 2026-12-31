@@ -1,5 +1,6 @@
 //! Blend operations on modeling solids.
 
+use super::chamfer_miter::Sourced;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use truck_base::diagnostics::{validate_tolerance, Code, Diagnostic};
 use truck_modeling::{
@@ -16,6 +17,8 @@ mod chamfer_exit;
 #[cfg(feature = "i2-reviewed-glibc")]
 #[path = "i2_runtime.rs"]
 mod i2_runtime;
+#[path = "spline_clearance.rs"]
+mod spline_clearance;
 #[path = "unequal_network.rs"]
 mod unequal_network;
 
@@ -27,14 +30,34 @@ fn fillet_solid_revolved_junction(
     edges: &[EdgeID],
     radius: f64,
     tol: f64,
+    sources: &mut HashMap<FaceID, EdgeID>,
 ) -> Option<BlendResult> {
+    // Both builders add the rounds of the inner rim, the end's base and its outer slope.
+    let rounds = || {
+        let input = &solid.boundaries()[0];
+        let straight = |id| {
+            input
+                .edge_iter()
+                .any(|e| e.id() == id && matches!(e.curve(), truck_modeling::Curve::Line(_)))
+        };
+        let on_base = |id| {
+            input.iter().any(|face| {
+                let selected = face.edge_iter().filter(|e| edges.contains(&e.id()));
+                let ids: Vec<_> = selected.map(|e| e.id()).collect();
+                ids.contains(&id) && ids.iter().any(|&id| !straight(id))
+            })
+        };
+        let mut rounds = edges.to_vec();
+        rounds.sort_by_key(|&id| (straight(id), !on_base(id)));
+        rounds.into_iter().map(Some).collect()
+    };
     #[cfg(not(feature = "i2-reviewed-glibc"))]
     {
         let [shell] = solid.boundaries().as_slice() else {
             return None;
         };
         let shell = super::cone::build(shell, edges, radius, tol)?;
-        finish(solid, 0, shell, tol).ok()
+        finish_sourced(solid, 0, (shell, rounds()), tol, sources).ok()
     }
     #[cfg(feature = "i2-reviewed-glibc")]
     {
@@ -47,7 +70,7 @@ fn fillet_solid_revolved_junction(
         validate_selection(solid, edges, "fillet_solid_edges").ok()?;
         let selected = edges.iter().copied().collect();
         let shell = super::i2::build_for_solid(&solid.boundaries()[0], &selected, radius)?;
-        let result = finish(solid, 0, shell, tol).ok()?;
+        let result = finish_sourced(solid, 0, (shell, rounds()), tol, sources).ok()?;
         i2_runtime::eligible().then_some(result)
     }
 }
@@ -68,6 +91,17 @@ pub struct BlendResult {
     pub generated_faces: Vec<Face>,
 }
 
+/// Where the faces added by a fillet come from, for callers that name them.
+#[derive(Clone, Debug, Default)]
+pub struct FilletSources {
+    /// The selected edge behind each round. Rounds of one tangent chain may report each other's
+    /// edges. Faces that only fill a corner are left out.
+    pub edges: HashMap<FaceID, EdgeID>,
+    /// Whether rounds that meet exactly cut away the support faces between them. A face
+    /// covered by concave rounds is filled by a union instead and does not count.
+    pub consumed_supports: bool,
+}
+
 fn shell_index(solid: &Solid, edge: EdgeID) -> Option<usize> {
     solid
         .boundaries()
@@ -79,19 +113,66 @@ fn finish(solid: &Solid, index: usize, shell: Shell, tol: f64) -> Result<BlendRe
     finish_against(solid, index, &solid.boundaries()[index], shell, tol)
 }
 
-fn consume_support(
+/// [`finish`], recording the selected edge behind each round or bevel.
+fn finish_sourced(
     solid: &Solid,
-    edge: EdgeID,
-    blend: super::planar_edge::Blend,
+    index: usize,
+    (shell, edges): Sourced,
     tol: f64,
+    sources: &mut HashMap<FaceID, EdgeID>,
+) -> Result<BlendResult, Diagnostic> {
+    let result = finish(solid, index, shell, tol)?;
+    if edges.len() == result.generated_faces.len() {
+        let generated = result.generated_faces.iter().map(|face| face.id());
+        sources.extend(
+            generated
+                .zip(edges)
+                .filter_map(|(id, edge)| Some((id, edge?))),
+        );
+    }
+    Ok(result)
+}
+
+fn chamfer_straight_edges(
+    shell: &Shell,
+    edges: &[(EdgeID, [f64; 2])],
+    tol: f64,
+) -> Result<Sourced, Diagnostic> {
+    let blends: Vec<_> = edges
+        .iter()
+        .map(|&(id, d)| (id, super::planar_edge::Blend::Chamfer(d)))
+        .collect();
+    blend_straight_edges(shell, &blends, tol)
+}
+
+fn blend_straight_edges(
+    shell: &Shell,
+    edges: &[(EdgeID, super::planar_edge::Blend)],
+    tol: f64,
+) -> Result<Sourced, Diagnostic> {
+    let sequence = super::planar_edge::blend_sequence(shell, edges, tol, false)?;
+    let sources = sequence.sources.into_iter().map(Some).collect();
+    Ok((sequence.shell, sources))
+}
+
+fn consume_supports(
+    solid: &Solid,
+    edges: &[(EdgeID, super::planar_edge::Blend)],
+    tol: f64,
+    sources: &mut HashMap<FaceID, EdgeID>,
 ) -> Option<BlendResult> {
     let [original] = solid.boundaries().as_slice() else {
         return None;
     };
-    let (shell, consumed) = super::planar_edge::blend_one(original, edge, blend, tol, true).ok()?;
-    let mut retained = original.clone();
-    retained.remove(consumed?);
-    finish_against(solid, 0, &retained, shell, tol).ok()
+    let sequence = super::planar_edge::blend_sequence(original, edges, tol, true).ok()?;
+    if sequence.retained.len() == original.len() {
+        return None;
+    }
+    let retained = sequence.retained.iter().map(|&i| original[i].clone());
+    let result = finish_against(solid, 0, &retained.collect(), sequence.shell, tol).ok()?;
+    let generated = result.generated_faces.iter().map(|face| face.id());
+    sources.extend(generated.zip(sequence.sources));
+    Some(result)
 }
 
 fn finish_against(
@@ -122,11 +203,12 @@ fn finish_against(
         if let Surface::Plane(plane) = old.oriented_surface() {
             let boundaries = face.boundaries();
             if !super::planar::valid_boundaries(old, &boundaries, plane.normal(), tol) {
-                return Err(
-                    Diagnostic::new(Code::OutsideNeighbour, "blend", "validate_trims")
-                        .shell(index)
-                        .face(i),
-                );
+                let refused = Diagnostic::new(Code::OutsideNeighbour, "blend", "validate_trims")
+                    .shell(index)
+                    .face(i);
+                let wires = old.boundaries();
+                let wires = wires.iter().chain(&boundaries);
+                return Err(super::planar::trim_error(wires, tol, refused));
             }
         }
     }
@@ -150,6 +232,23 @@ fn finish_against(
     })
 }
 
+/// Rejects a chamfer whose bevels cut into a face away from them, such as the wall of a pocket.
+/// Each public chamfer checks its result once, whichever construction built it.
+fn clear_of_faces(
+    result: BlendResult,
+    tol: f64,
+    operation: &'static str,
+) -> Result<BlendResult, Diagnostic> {
+    let bevels = &result.generated_faces;
+    if !spline_clearance::interferes(&result.solid, bevels, tol) {
+        return Ok(result);
+    }
+    let mut shells = result.solid.boundaries().iter();
+    let index = shells.position(|shell| shell.iter().any(|face| face == &bevels[0]));
+    let error = Diagnostic::new(Code::OutsideNeighbour, operation, "validate_clearance");
+    Err(error.shell(index.unwrap_or_default()))
+}
+
 /// Fillets a tangent-continuous wire belonging to one boundary of a modeling solid.
 ///
 /// The base construction and radius parameterization are those of [`super::fillet_along_wire`]. In
@@ -163,13 +262,14 @@ fn finish_against(
 /// invalid parameters, failed construction, or non-closed output. The input is never modified.
 /// Exact straight boundaries at open ends may extend toward the selected endpoint to meet
 /// a reentrant contact; curved end boundaries retain their existing trimmed domains.
-/// A constant-radius rim on perpendicular planar and analytic cylindrical walls may collapse
-/// a convex cylindrical contact to one vertex when both radii are equal. The corner becomes
-/// spherical; larger convex cylindrical corners retain circular contacts and toroidal patches,
-/// while straight rim sections remain cylindrical. The cap must retain a nonzero boundary,
-/// and open ends require straight transverse boundaries. Analytic recognition includes
-/// procedural cylinders with proven translated circular sections. Folded offsets (larger
-/// radii) remain unsupported by this collapsed-contact construction.
+/// A constant-radius rim on perpendicular planar and analytic cylindrical walls may shrink
+/// a convex cylindrical contact to a short arc or one vertex when both radii are equal or nearly
+/// so. The corner becomes spherical where the ball reaches all of it within `TOLERANCE`; larger
+/// convex cylindrical corners retain circular contacts and toroidal patches, while straight rim
+/// sections remain cylindrical. The cap must retain a nonzero boundary; one that collapses
+/// completely returns [`Code::BlendConstructionFailed`]. Open ends require straight transverse
+/// boundaries. Analytic recognition includes procedural cylinders with proven translated circular
+/// sections. Fillet radii that exceed the corner by more fold the offset and are rejected.
 pub fn fillet_solid_along_wire<R: ScalarFunctionD1>(
     solid: &Solid,
     wire: &Wire,
@@ -202,13 +302,10 @@ pub fn try_fillet_solid_along_wire<R: ScalarFunctionD1>(
             "validate_input",
         ));
     }
-    let shell = super::try_fillet_along_wire(&solid.boundaries()[index], wire, radius.clone(), tol)
-        .or_else(|error| {
-            if error.code != Code::BlendConstructionFailed {
-                return Err(error);
-            }
-            super::collapsed_contacts::fillet(&solid.boundaries()[index], wire, radius.clone())
-                .ok_or(error)
+    let boundary = &solid.boundaries()[index];
+    let shell =
+        super::along_wire::try_fillet_along_wire_or(boundary, wire, radius.clone(), tol, || {
+            super::collapsed_contacts::fillet(boundary, wire, radius.clone())
         })
         .map_err(|e| e.operation(operation).shell(index))?;
     finish(solid, index, shell, tol)
@@ -300,8 +397,11 @@ pub fn fillet_solid_edges(
 }
 
 /// Diagnostic variant of [`fillet_solid_edges`], preserving the input on failure.
-/// A single cut on a prism can meet the opposite edge of a rectangular face
-/// exactly. That face disappears and has no entry in `modified_faces`.
+/// On a prism, a single cut can meet the opposite edge of a rectangular face
+/// exactly, and parallel cuts selected together can meet each other. The face
+/// between them disappears and has no entry in `modified_faces`. Other selected
+/// edges may cross these cuts on supports of their own, meeting them only at
+/// perpendicular two-edge miters.
 pub fn try_fillet_solid_edges(
     solid: &Solid,
     edges: &[EdgeID],
@@ -309,6 +409,36 @@ pub fn try_fillet_solid_edges(
     tol: f64,
 ) -> Result<BlendResult, Diagnostic> {
     try_fillet_solid_edges_impl(solid, edges, radius, tol, true)
+}
+
+/// [`try_fillet_solid_edges`] with generated-face to selected-edge correspondence.
+///
+/// `edge_sources` maps every round to its edge, as [`FilletSources::edges`]. Clears
+/// `edge_sources` on entry; its contents describe the result only on success.
+pub fn try_fillet_solid_edges_with_history(
+    solid: &Solid,
+    edges: &[EdgeID],
+    radius: f64,
+    tol: f64,
+    edge_sources: &mut HashMap<FaceID, EdgeID>,
+) -> Result<BlendResult, Diagnostic> {
+    let mut sources = FilletSources::default();
+    let result = try_fillet_solid_edges_with_sources(solid, edges, radius, tol, &mut sources);
+    *edge_sources = sources.edges;
+    result
+}
+
+/// [`try_fillet_solid_edges_with_history`], also telling how the rounds were built. Replaces
+/// `sources`, which describe the result only on success.
+pub fn try_fillet_solid_edges_with_sources(
+    solid: &Solid,
+    edges: &[EdgeID],
+    radius: f64,
+    tol: f64,
+    sources: &mut FilletSources,
+) -> Result<BlendResult, Diagnostic> {
+    *sources = FilletSources::default();
+    fillet_edges_with_sources(solid, edges, radius, tol, true, sources)
 }
 
 // A flush boss leaves a seam between coplanar end faces. The seam is
@@ -319,6 +449,7 @@ fn fillet_across_planar_seam(
     edges: &[EdgeID],
     radius: f64,
     tol: f64,
+    sources: &mut HashMap<FaceID, EdgeID>,
 ) -> Option<BlendResult> {
     use truck_modeling::{InnerSpace, MetricSpace};
     let input = &solid.boundaries()[index];
@@ -374,14 +505,15 @@ fn fillet_across_planar_seam(
                     // Two concave edges and one convex edge form the reverse of a
                     // two-convex, one-concave toroidal corner.
                     let reversed: Shell = shell.iter().map(Face::inverse).collect();
-                    super::planar_fillet::fillet(&reversed, &selected, radius, tol)
-                        .map(|rounded| rounded.iter().map(Face::inverse).collect())
+                    super::planar_fillet::fillet(&reversed, &selected, radius, tol).map(
+                        |(rounded, edges)| (rounded.iter().map(Face::inverse).collect(), edges),
+                    )
                 })
                 .ok()?;
             let mut boundaries = solid.boundaries().clone();
             boundaries[index] = shell;
             let merged = Solid::try_new(boundaries).ok()?;
-            let mut result = finish(&merged, index, rounded, tol).ok()?;
+            let mut result = finish_sourced(&merged, index, rounded, tol, sources).ok()?;
             // Both halves of the cap name the same surviving face. Removing
             // input i shifted every subsequent face back by one position.
             result.modified_faces = input
@@ -406,7 +538,23 @@ fn try_fillet_solid_edges_impl(
     tol: f64,
     allow_revolved: bool,
 ) -> Result<BlendResult, Diagnostic> {
+    let sources = &mut FilletSources::default();
+    fillet_edges_with_sources(solid, edges, radius, tol, allow_revolved, sources)
+}
+
+fn fillet_edges_with_sources(
+    solid: &Solid,
+    edges: &[EdgeID],
+    radius: f64,
+    tol: f64,
+    allow_revolved: bool,
+    sources: &mut FilletSources,
+) -> Result<BlendResult, Diagnostic> {
     let operation = "fillet_solid_edges";
+    let FilletSources {
+        edges: rounds,
+        consumed_supports,
+    } = sources;
     validate_tolerance(tol, operation)?;
     Solid::try_new(solid.boundaries().clone()).map_err(|e| {
         Diagnostic::new(Code::InvalidInputTopology, operation, "validate_input")
@@ -423,11 +571,12 @@ fn try_fillet_solid_edges_impl(
     };
     let index = validate_selection(solid, edges, operation)?;
     if allow_revolved {
-        if let Some(result) = fillet_solid_revolved_junction(solid, edges, radius, tol) {
+        if let Some(result) = fillet_solid_revolved_junction(solid, edges, radius, tol, rounds) {
             return Ok(result);
         }
     }
-    let shell = super::try_fillet_edges(&solid.boundaries()[index], edges, radius, tol)
+    let radii = edges.iter().map(|&id| (id, radius));
+    let shell = super::edges::fillet_convex_edges(&solid.boundaries()[index], radii, tol)
         .or_else(|error| match error.code {
             Code::UnsupportedGeometry | Code::UnsupportedTopology | Code::NonPlanarFace => {
                 super::planar_fillet::fillet(
@@ -441,14 +590,11 @@ fn try_fillet_solid_edges_impl(
                         local.code,
                         Code::NonPlanarFace | Code::UnsupportedGeometry | Code::UnsupportedTopology
                     ) {
-                        super::planar_edge::blend_edges(
-                            &solid.boundaries()[index],
-                            &edges
-                                .iter()
-                                .map(|&id| (id, super::planar_edge::Blend::Fillet(radius)))
-                                .collect::<Vec<_>>(),
-                            tol,
-                        )
+                        let blends: Vec<_> = edges
+                            .iter()
+                            .map(|&id| (id, super::planar_edge::Blend::Fillet(radius)))
+                            .collect();
+                        blend_straight_edges(&solid.boundaries()[index], &blends, tol)
                     } else {
                         Err(local)
                     }
@@ -464,20 +610,22 @@ fn try_fillet_solid_edges_impl(
         })
         .map_err(|e| e.operation(operation).shell(index));
     match shell {
-        Ok(shell) => finish(solid, index, shell, tol).map_err(|e| e.operation(operation)),
-        Err(error) => super::additive::fillet(solid, edges, radius, tol).or_else(|_| {
+        Ok(shell) => {
+            finish_sourced(solid, index, shell, tol, rounds).map_err(|e| e.operation(operation))
+        }
+        Err(error) => super::additive::fillet(solid, edges, radius, tol, rounds).or_else(|_| {
             if error.code == Code::OutsideNeighbour {
-                if let [edge] = edges {
-                    if let Some(result) = consume_support(
-                        solid,
-                        *edge,
-                        super::planar_edge::Blend::Fillet(radius),
-                        tol,
-                    ) {
-                        return Ok(result);
-                    }
+                let blends: Vec<_> = edges
+                    .iter()
+                    .map(|&id| (id, super::planar_edge::Blend::Fillet(radius)))
+                    .collect();
+                if let Some(result) = consume_supports(solid, &blends, tol, rounds) {
+                    *consumed_supports = true;
+                    return Ok(result);
                 }
-                if let Some(result) = fillet_across_planar_seam(solid, index, edges, radius, tol) {
+                if let Some(result) =
+                    fillet_across_planar_seam(solid, index, edges, radius, tol, rounds)
+                {
                     return Ok(result);
                 }
             }
@@ -485,10 +633,11 @@ fn try_fillet_solid_edges_impl(
                 error.code,
                 Code::UnsupportedGeometry | Code::UnsupportedTopology | Code::NonPlanarFace
             ) {
-                if let Some(result) = mixed_curved_corner(solid, index, edges, radius, tol) {
+                if let Some(result) = mixed_curved_corner(solid, index, edges, radius, tol, rounds)
+                {
                     return Ok(result);
                 }
-                if let Some(result) = separate_contours(solid, index, edges, radius, tol) {
+                if let Some(result) = separate_contours(solid, index, edges, radius, tol, rounds) {
                     return Ok(result);
                 }
                 if let Some(result) = super::planar_fillet::fillet_chains(
@@ -498,7 +647,8 @@ fn try_fillet_solid_edges_impl(
                     tol,
                 ) {
                     let shell = result.map_err(|e| e.shell(index))?;
-                    return finish(solid, index, shell, tol).map_err(|e| e.operation(operation));
+                    return finish_sourced(solid, index, shell, tol, rounds)
+                        .map_err(|e| e.operation(operation));
                 }
             }
             Err(error)
@@ -517,16 +667,24 @@ fn try_fillet_solid_edges_impl(
 ///   largest radius when all senses agree, is rounded first. The other two rounds then roll
 ///   around it as one tangent chain, easing from one radius to the other along the arc.
 ///   Tied largest radii are unsupported.
-/// - Two perpendicular edges of the same sense whose third edge is not selected. The two
-///   cylinders meet at their crease; they are not tangent there. Radii and their difference
-///   must exceed the construction clearance (`max(8 * tol, 100 * TOLERANCE)`).
+/// - Two edges of the same sense at a trivalent corner whose third edge is not selected. The
+///   corner may be acute, obtuse or reflex and the walls may lean, but the common face must be
+///   planar. The two cylinders meet at their crease; they are not tangent there. Radii and their
+///   difference must exceed the construction clearance (`max(8 * tol, 100 * TOLERANCE)`). The
+///   ends of a round must not cross, and the larger round must leave part of the other edge.
+///   Edges too close to parallel, or a corner too far from the origin, for an accurate crease
+///   return [`Code::UnsupportedGeometry`].
 /// - Two tangent edges of equal radius, as part of a chain.
-/// - Four edges at a corner of a convex planar solid, all selected. A patch tangent to the
-///   four rounds within 0.001 radians closes the corner.
+/// - Four edges at a corner of a convex planar solid, all selected. A convex patch tangent to
+///   the four rounds within 0.001 radians closes the corner; sample points are checked for
+///   dents. A round that reaches past a contact on the opposite side returns
+///   [`Code::OutsideNeighbour`]. [`Code::BlendConstructionFailed`] means that no patch was
+///   found, which can happen at narrow corners that have one.
 ///
 /// A convex and a concave edge meeting without the third edge are unsupported: the smaller
 /// round would have to fade to zero. So are junctions on solids with cavities.
-/// Contacts must fit the supporting faces. This operation
+/// Contacts must fit the supporting faces. Parallel rounds on a prism may meet exactly and
+/// remove the face between them, as in [`try_fillet_solid_edges`]. This operation
 /// does not detect intersections with distant faces or other shells.
 /// Selection order does not affect construction order. Face history relates the original
 /// solid to the final result. Empty selection returns the original solid and empty history;
@@ -572,7 +730,7 @@ pub fn try_fillet_solid_edges_with_radii(
                             return Err(error);
                         }
                         match super::edges::fillet_convex_edges(shell, edges.iter().copied(), tol) {
-                            Ok(shell) => finish(solid, index, shell, tol),
+                            Ok((shell, _)) => finish(solid, index, shell, tol),
                             Err(local)
                                 if matches!(
                                     local.code,
@@ -593,16 +751,19 @@ pub fn try_fillet_solid_edges_with_radii(
             );
         }
     }
-    let shell = super::planar_edge::blend_edges(
-        shell,
-        &edges
-            .iter()
-            .map(|&(id, r)| (id, super::planar_edge::Blend::Fillet(r)))
-            .collect::<Vec<_>>(),
-        tol,
-    )
-    .map_err(|e| e.operation(operation).shell(index))?;
-    finish(solid, index, shell, tol).map_err(|e| e.operation(operation))
+    let blends: Vec<_> = edges
+        .iter()
+        .map(|&(id, r)| (id, super::planar_edge::Blend::Fillet(r)))
+        .collect();
+    match super::planar_edge::blend_edges(shell, &blends, tol) {
+        Ok(shell) => finish(solid, index, shell, tol),
+        Err(error) if error.code == Code::OutsideNeighbour => {
+            consume_supports(solid, &blends, tol, &mut HashMap::default())
+                .ok_or_else(|| error.shell(index))
+        }
+        Err(error) => Err(error.shell(index)),
+    }
+    .map_err(|e| e.operation(operation))
 }
 
 fn separate_contours(
@@ -611,6 +772,7 @@ fn separate_contours(
     selected: &[EdgeID],
     radius: f64,
     tol: f64,
+    sources: &mut HashMap<FaceID, EdgeID>,
 ) -> Option<BlendResult> {
     let shell = &solid.boundaries()[index];
     let mut selected: HashSet<_> = selected.iter().copied().collect();
@@ -658,6 +820,7 @@ fn separate_contours(
     }
     let mut current = solid.clone();
     let mut generated = HashSet::default();
+    let mut rounds = HashMap::default();
     for wire in wires {
         if !wire
             .iter()
@@ -665,13 +828,20 @@ fn separate_contours(
         {
             return None;
         }
+        let selected: Vec<_> = wire.iter().map(|e| e.id()).collect();
         let result = if super::along_wire::is_tangent_continuous(&wire, wire.is_cyclic()) {
-            try_fillet_solid_along_wire(&current, &wire, radius, tol)
+            let result = try_fillet_solid_along_wire(&current, &wire, radius, tol).ok()?;
+            let faces = result.generated_faces.iter().map(|face| face.id());
+            rounds.extend(faces.zip(selected));
+            result
         } else {
-            let selected: Vec<_> = wire.iter().map(|e| e.id()).collect();
-            try_fillet_solid_edges_impl(&current, &selected, radius, tol, false)
-        }
-        .ok()?;
+            let mut contour = FilletSources::default();
+            let result =
+                fillet_edges_with_sources(&current, &selected, radius, tol, false, &mut contour)
+                    .ok()?;
+            rounds.extend(contour.edges);
+            result
+        };
         if result
             .modified_faces
             .iter()
@@ -682,10 +852,12 @@ fn separate_contours(
         generated.extend(result.generated_faces.iter().map(|f| f.id()));
         current = result.solid;
     }
-    finish(solid, index, current.boundaries()[index].clone(), tol).ok()
+    let result = finish(solid, index, current.boundaries()[index].clone(), tol).ok()?;
+    sources.extend(rounds);
+    Some(result)
 }
 
-/// Equal-distance chamfers on sharp edges with planar or cylindrical support.
+/// Equal-distance chamfers on sharp edges with planar, cylindrical or smooth spline support.
 ///
 /// Distances are measured on both adjacent faces, perpendicular to each selected edge.
 /// Bevel planes trim one another: two meet along a miter, shortening the unselected edge.
@@ -700,15 +872,18 @@ fn separate_contours(
 /// boundaries that approach a hole within twice `tol` are rejected. Convex chamfers remove
 /// material; concave chamfers add material between the support faces. Curved geometry at a
 /// touched vertex is supported for straight plane/cylinder lips and their planar rim edges.
-/// These bevels meet at exact surface intersections. Use
+/// These bevels meet at exact surface intersections. Edges on spline supports without creases
+/// may meet at convex corners of three edges, at most two of them selected; their bevels follow
+/// the original supports past the corner. Use
 /// [`try_chamfer_solid_edges_with_distances`] for unequal distances.
 /// Separate tangent-continuous wires can also be chamfered together using the wire API's
 /// supported geometry. Planar rims with perpendicular planar walls and convex cylindrical
 /// corners may include sharp line-line junctions, sharing miter sections between strips.
 /// Wires may share original support faces, but a later wire must not modify an earlier bevel.
 /// Components follow input-shell order, independent of selection order.
-/// Sizes that remove an original face, an unselected edge, or a bevel contact are rejected.
-/// The chamfers must not intersect distant faces or another boundary of the solid.
+/// Sizes that remove an original face, an unselected edge, or a bevel contact are rejected,
+/// except for the exact contacts described in [`try_chamfer_solid_edges`].
+/// Chamfers that cut into a distant face or another boundary of the solid are rejected.
 ///
 /// Original face replacements precede the generated bevel faces in the history. Geometry
 /// added on planar and cylindrical rims consists of exact planes, cones and contact curves. Boundary sampling
@@ -725,6 +900,8 @@ pub fn chamfer_solid_edges(
 
 /// An isolated chamfer may consume short neighboring edges or, on a prism,
 /// one entire rectangular face if its opposite edge is the exact contact.
+/// Parallel chamfers selected together may also meet exactly and remove the
+/// rectangular faces between them.
 /// Planar chamfers may cross curved terminal edges within their existing parameter bounds.
 ///
 /// Diagnostic variant of [`chamfer_solid_edges`]. Unsupported junctions return
@@ -734,6 +911,51 @@ pub fn try_chamfer_solid_edges(
     edges: &[EdgeID],
     distance: f64,
     tol: f64,
+) -> Result<BlendResult, Diagnostic> {
+    chamfer_edges_with_sources(solid, edges, distance, tol, &mut HashMap::default())
+        .or_else(|error| {
+            let edges: Vec<_> = edges.iter().map(|&id| (id, [distance; 2])).collect();
+            chamfer_separate_splines(solid, &edges, tol, error, &mut HashMap::default())
+        })
+        .and_then(|result| clear_of_faces(result, tol, "chamfer_solid_edges"))
+}
+
+/// Last resort for a valid selection that every other construction left as unsupported: edges
+/// that share no vertex, at least one of them on a spline support. Otherwise returns `error`.
+fn chamfer_separate_splines(
+    solid: &Solid,
+    edges: &[(EdgeID, [f64; 2])],
+    tol: f64,
+    error: Diagnostic,
+    sources: &mut HashMap<FaceID, EdgeID>,
+) -> Result<BlendResult, Diagnostic> {
+    let unsupported = matches!(
+        error.code,
+        Code::NonPlanarFace | Code::UnsupportedGeometry | Code::UnsupportedTopology
+    );
+    let [shell] = solid.boundaries().as_slice() else {
+        return Err(error);
+    };
+    if !unsupported {
+        return Err(error);
+    }
+    let selected = edges.iter().map(|&(id, _)| id).collect();
+    let distances = edges.iter().copied().collect();
+    let Some(result) =
+        super::chamfer_miter::chamfer_separate_splines(shell, &selected, &distances, tol)
+    else {
+        return Err(error);
+    };
+    let shell = result.map_err(|e| e.shell(0))?;
+    finish_sourced(solid, 0, shell, tol, sources).map_err(|e| e.operation("chamfer_solid_edges"))
+}
+
+fn chamfer_edges_with_sources(
+    solid: &Solid,
+    edges: &[EdgeID],
+    distance: f64,
+    tol: f64,
+    sources: &mut HashMap<FaceID, EdgeID>,
 ) -> Result<BlendResult, Diagnostic> {
     let operation = "chamfer_solid_edges";
     validate_tolerance(tol, operation)?;
@@ -767,15 +989,14 @@ pub fn try_chamfer_solid_edges(
             Code::NonPlanarFace | Code::UnsupportedGeometry | Code::UnsupportedTopology
         ) || retry_outside
         {
-            super::planar_edge::blend_edges(
-                &solid.boundaries()[index],
-                &edges
-                    .iter()
-                    .map(|&id| (id, super::planar_edge::Blend::Chamfer([distance; 2])))
-                    .collect::<Vec<_>>(),
-                tol,
-            )
-            .map_err(|next| if retry_outside { error } else { next })
+            let edges: Vec<_> = edges.iter().map(|&id| (id, [distance; 2])).collect();
+            chamfer_straight_edges(&solid.boundaries()[index], &edges, tol).map_err(|next| {
+                if retry_outside {
+                    error
+                } else {
+                    next
+                }
+            })
         } else {
             Err(error)
         }
@@ -801,15 +1022,17 @@ pub fn try_chamfer_solid_edges(
         }
     })
     .map_err(|e| e.shell(index));
-    match (shell, edges) {
-        (Err(error), [edge]) if error.code == Code::OutsideNeighbour => consume_support(
-            solid,
-            *edge,
-            super::planar_edge::Blend::Chamfer([distance; 2]),
-            tol,
-        )
-        .ok_or(error),
-        (shell, _) => finish(solid, index, shell?, tol).map_err(|e| e.operation(operation)),
+    match shell {
+        Err(error) if error.code == Code::OutsideNeighbour => {
+            let blends: Vec<_> = edges
+                .iter()
+                .map(|&id| (id, super::planar_edge::Blend::Chamfer([distance; 2])))
+                .collect();
+            consume_supports(solid, &blends, tol, sources).ok_or(error)
+        }
+        shell => {
+            finish_sourced(solid, index, shell?, tol, sources).map_err(|e| e.operation(operation))
+        }
     }
 }
 
@@ -853,7 +1076,11 @@ pub struct ChamferCornerPreference {
 /// include sharp line-line junctions: adjacent strips share their miter section.
 /// An isolated chamfer may consume short neighboring edges or, on a prism,
 /// one entire rectangular face if its opposite edge is the exact contact.
+/// Parallel chamfers selected together may also meet exactly and remove the
+/// rectangular faces between them.
 /// Planar chamfers may cross curved terminal edges within their existing parameter bounds.
+/// Convex edges on spline supports that share no vertex follow those supports past their ends
+/// to the terminal faces. Those that meet have the corners described in [`chamfer_solid_edges`].
 /// On cylindrical supports, distances use the nearest point to the perpendicular tangent
 /// offset. Unrelated curved faces and inner boundary loops are preserved. Convex two-edge
 /// bevels trim along their plane intersection; concave junctions retain their transition. Mixed three-edge corners use a
@@ -866,6 +1093,42 @@ pub fn try_chamfer_solid_edges_with_distances(
     preferences: &[ChamferCornerPreference],
     tol: f64,
 ) -> Result<BlendResult, Diagnostic> {
+    let sources = &mut HashMap::default();
+    try_chamfer_solid_edges_with_history(solid, edges, preferences, tol, sources)
+}
+
+/// [`try_chamfer_solid_edges_with_distances`] with exact generated-face to selected-edge
+/// correspondence.
+///
+/// `edge_sources` maps every bevel to its edge, whichever construction built it. Faces that
+/// only fill a junction between bevels are left out. Clears `edge_sources` on entry; its
+/// contents describe the result only on success.
+pub fn try_chamfer_solid_edges_with_history(
+    solid: &Solid,
+    edges: &[(EdgeID, [f64; 2])],
+    preferences: &[ChamferCornerPreference],
+    tol: f64,
+    edge_sources: &mut HashMap<FaceID, EdgeID>,
+) -> Result<BlendResult, Diagnostic> {
+    chamfer_edges_by_distances(solid, edges, preferences, tol, edge_sources)
+        .or_else(|error| {
+            if preferences.is_empty() {
+                chamfer_separate_splines(solid, edges, tol, error, edge_sources)
+            } else {
+                Err(error)
+            }
+        })
+        .and_then(|result| clear_of_faces(result, tol, "chamfer_solid_edges"))
+}
+
+fn chamfer_edges_by_distances(
+    solid: &Solid,
+    edges: &[(EdgeID, [f64; 2])],
+    preferences: &[ChamferCornerPreference],
+    tol: f64,
+    edge_sources: &mut HashMap<FaceID, EdgeID>,
+) -> Result<BlendResult, Diagnostic> {
+    edge_sources.clear();
     let operation = "chamfer_solid_edges";
     validate_tolerance(tol, operation)?;
     for (_, distances) in edges {
@@ -893,7 +1156,7 @@ pub fn try_chamfer_solid_edges_with_distances(
     }
     let ids: Vec<_> = edges.iter().map(|&(id, _)| id).collect();
     if preferences.is_empty() && edges.iter().all(|(_, d)| *d == [edges[0].1[0]; 2]) {
-        return try_chamfer_solid_edges(solid, &ids, edges[0].1[0], tol);
+        return chamfer_edges_with_sources(solid, &ids, edges[0].1[0], tol, edge_sources);
     }
     Solid::try_new(solid.boundaries().clone()).map_err(|e| {
         Diagnostic::new(Code::InvalidInputTopology, operation, "validate_input")
@@ -912,7 +1175,8 @@ pub fn try_chamfer_solid_edges_with_distances(
             tol,
         )
         .map_err(|e| e.shell(index))?;
-        return finish(solid, index, shell, tol).map_err(|e| e.operation(operation));
+        return finish_sourced(solid, index, shell, tol, edge_sources)
+            .map_err(|e| e.operation(operation));
     }
     let shell = super::chamfer_miter::chamfer(
         &solid.boundaries()[index],
@@ -932,15 +1196,13 @@ pub fn try_chamfer_solid_edges_with_distances(
             Code::NonPlanarFace | Code::UnsupportedGeometry | Code::UnsupportedTopology
         ) || retry_outside
         {
-            super::planar_edge::blend_edges(
-                &solid.boundaries()[index],
-                &edges
-                    .iter()
-                    .map(|&(id, d)| (id, super::planar_edge::Blend::Chamfer(d)))
-                    .collect::<Vec<_>>(),
-                tol,
-            )
-            .map_err(|next| if retry_outside { error } else { next })
+            chamfer_straight_edges(&solid.boundaries()[index], edges, tol).map_err(|next| {
+                if retry_outside {
+                    error
+                } else {
+                    next
+                }
+            })
         } else {
             Err(error)
         }
@@ -957,17 +1219,16 @@ pub fn try_chamfer_solid_edges_with_distances(
         }
     })
     .map_err(|e| e.shell(index));
-    match (shell, edges) {
-        (Err(error), [(edge, setbacks)]) if error.code == Code::OutsideNeighbour => {
-            consume_support(
-                solid,
-                *edge,
-                super::planar_edge::Blend::Chamfer(*setbacks),
-                tol,
-            )
-            .ok_or(error)
+    match shell {
+        Err(error) if error.code == Code::OutsideNeighbour => {
+            let blends: Vec<_> = edges
+                .iter()
+                .map(|&(id, d)| (id, super::planar_edge::Blend::Chamfer(d)))
+                .collect();
+            consume_supports(solid, &blends, tol, edge_sources).ok_or(error)
         }
-        (shell, _) => finish(solid, index, shell?, tol).map_err(|e| e.operation(operation)),
+        shell => finish_sourced(solid, index, shell?, tol, edge_sources)
+            .map_err(|e| e.operation(operation)),
     }
 }
 
@@ -976,7 +1237,7 @@ fn chamfer_selection_wires(
     index: usize,
     selected: &[(EdgeID, [f64; 2])],
     tol: f64,
-) -> Option<Shell> {
+) -> Option<Sourced> {
     chamfer_disjoint_wires(solid, index, selected, tol)
         .or_else(|| chamfer_tangent_components(solid, index, selected, tol))
 }
@@ -989,7 +1250,7 @@ fn chamfer_tangent_components(
     index: usize,
     selected: &[(EdgeID, [f64; 2])],
     tol: f64,
-) -> Option<Shell> {
+) -> Option<Sourced> {
     let shell = &solid.boundaries()[index];
     let cap = shell.iter().find(|f| {
         matches!(f.surface(), Surface::Plane(_))
@@ -1060,6 +1321,7 @@ fn chamfer_tangent_components(
     }
     let mut current = solid.clone();
     let mut generated = HashSet::default();
+    let mut sources = Vec::new();
     for wire in curves {
         if !wire
             .iter()
@@ -1091,7 +1353,8 @@ fn chamfer_tangent_components(
                 return None;
             }
         }
-        let next = try_chamfer_solid_along_wire(&current, &wire, d[0], d[1], tol).ok()?;
+        let (next, edges) = chamfer_wire_with_sources(&current, &wire, d, tol).ok()?;
+        sources.extend(edges);
         if next
             .modified_faces
             .iter()
@@ -1103,6 +1366,7 @@ fn chamfer_tangent_components(
         current = next.solid;
     }
     let mut planar = Vec::new();
+    let mut originals = HashMap::default();
     for edge in lines {
         let faces: Vec<_> = shell
             .iter()
@@ -1137,8 +1401,9 @@ fn chamfer_tangent_components(
         }
         let d = selected.iter().find(|(id, _)| *id == edge.id())?.1;
         planar.push((residual.id(), d));
+        originals.insert(residual.id(), edge.id());
     }
-    let next = super::chamfer_miter::chamfer(
+    let (next, edges) = super::chamfer_miter::chamfer(
         &current.boundaries()[index],
         current.boundaries().len() == 1,
         &planar.iter().map(|(id, _)| *id).collect(),
@@ -1146,20 +1411,12 @@ fn chamfer_tangent_components(
         &[],
         tol,
     )
-    .or_else(|_| {
-        super::planar_edge::blend_edges(
-            &current.boundaries()[index],
-            &planar
-                .iter()
-                .map(|&(id, d)| (id, super::planar_edge::Blend::Chamfer(d)))
-                .collect::<Vec<_>>(),
-            tol,
-        )
-    })
+    .or_else(|_| chamfer_straight_edges(&current.boundaries()[index], &planar, tol))
     .ok()?;
+    sources.extend(edges.into_iter().map(|edge| edge.map(|id| originals[&id])));
     finish(&current, index, next, tol)
         .ok()
-        .map(|result| result.solid.boundaries()[index].clone())
+        .map(|result| (result.solid.boundaries()[index].clone(), sources))
 }
 
 fn chamfer_disjoint_wires(
@@ -1167,7 +1424,7 @@ fn chamfer_disjoint_wires(
     index: usize,
     selected: &[(EdgeID, [f64; 2])],
     tol: f64,
-) -> Option<Shell> {
+) -> Option<Sourced> {
     let shell = &solid.boundaries()[index];
     let mut ids: HashSet<_> = selected.iter().map(|(id, _)| *id).collect();
     let mut edges: Vec<_> = shell.edge_iter().filter(|e| ids.remove(&e.id())).collect();
@@ -1232,6 +1489,7 @@ fn chamfer_disjoint_wires(
     }
     let mut current = solid.clone();
     let mut generated = HashSet::default();
+    let mut sources = Vec::new();
     for (wire, d) in wires {
         if !wire
             .iter()
@@ -1246,9 +1504,11 @@ fn chamfer_disjoint_wires(
             d[1],
             tol,
         );
-        let next = match exact {
-            Some(shell) => finish(&current, index, shell, tol),
-            None => try_chamfer_solid_along_wire(&current, &wire, d[0], d[1], tol),
+        let (next, edges) = match exact {
+            Some((shell, edges)) => {
+                finish(&current, index, shell, tol).map(|result| (result, edges))
+            }
+            None => chamfer_wire_with_sources(&current, &wire, d, tol),
         }
         .or_else(|error| {
             if wire.len() != 1
@@ -1271,9 +1531,12 @@ fn chamfer_disjoint_wires(
             } else {
                 [d[1], d[0]]
             };
-            try_chamfer_solid_edge(&current, edge.id(), d[0], d[1], tol)
+            let result = chamfer_single_edge(&current, edge.id(), d, tol)?;
+            let edges = vec![Some(edge.id()); result.generated_faces.len()];
+            Ok((result, edges))
         })
         .ok()?;
+        sources.extend(edges);
         if next
             .modified_faces
             .iter()
@@ -1284,7 +1547,7 @@ fn chamfer_disjoint_wires(
         generated.extend(next.generated_faces.iter().map(|f| f.id()));
         current = next.solid;
     }
-    Some(current.boundaries()[index].clone())
+    Some((current.boundaries()[index].clone(), sources))
 }
 
 /// Chamfers an open or closed tangent-continuous wire of a modeling solid.
@@ -1328,6 +1591,16 @@ pub fn try_chamfer_solid_along_wire(
     d1: f64,
     tol: f64,
 ) -> Result<BlendResult, Diagnostic> {
+    let (result, _) = chamfer_wire_with_sources(solid, wire, [d0, d1], tol)?;
+    clear_of_faces(result, tol, "chamfer_solid_along_wire")
+}
+
+fn chamfer_wire_with_sources(
+    solid: &Solid,
+    wire: &Wire,
+    [d0, d1]: [f64; 2],
+    tol: f64,
+) -> Result<(BlendResult, Vec<Option<EdgeID>>), Diagnostic> {
     chamfer_solid_wire(
         solid,
         wire,
@@ -1350,13 +1623,9 @@ pub fn try_chamfer_solid_along_wire_chord(
     d1: f64,
     tol: f64,
 ) -> Result<BlendResult, Diagnostic> {
-    chamfer_solid_wire(
-        solid,
-        wire,
-        (d0, d1),
-        tol,
-        super::chamfer::DistanceMode::NormalSection,
-    )
+    let mode = super::chamfer::DistanceMode::NormalSection;
+    let (result, _) = chamfer_solid_wire(solid, wire, (d0, d1), tol, mode)?;
+    clear_of_faces(result, tol, "chamfer_solid_along_wire")
 }
 
 /// Chamfers a tangent wire with a reference chord and a bevel angle in each normal section.
@@ -1417,15 +1686,17 @@ pub fn try_chamfer_solid_along_wire_angle(
         },
     )
     .map_err(|e| e.operation(operation))
+    .and_then(|(result, _)| clear_of_faces(result, tol, operation))
 }
 
+/// Chamfers a wire, also returning the edge behind each generated face.
 fn chamfer_solid_wire(
     solid: &Solid,
     wire: &Wire,
     (d0, d1): (f64, f64),
     tol: f64,
     mode: super::chamfer::DistanceMode,
-) -> Result<BlendResult, Diagnostic> {
+) -> Result<(BlendResult, Vec<Option<EdgeID>>), Diagnostic> {
     let operation = "chamfer_solid_along_wire";
     validate_tolerance(tol, operation)?;
     Solid::try_new(solid.boundaries().clone()).map_err(|e| {
@@ -1473,10 +1744,15 @@ fn chamfer_solid_wire(
             mode,
         )
     };
+    let mut sources = selected.into_iter().map(Some).collect();
     // Rims of perpendicular planes and coaxial convex cylinders have an exact chamfer.
     let exact = (mode == super::chamfer::DistanceMode::TangentProjection)
         .then(|| super::chamfer_rim::chamfer(&solid.boundaries()[index], wire, d0, d1, tol))
-        .flatten();
+        .flatten()
+        .map(|(shell, edges)| {
+            sources = edges;
+            shell
+        });
     let shell = exact
         .ok_or_else(|| Diagnostic::new(Code::BlendConstructionFailed, operation, "exact_rim"))
         .or_else(|_| build(ContactExtent::Bounded))
@@ -1527,14 +1803,14 @@ fn chamfer_solid_wire(
             build(ContactExtent::Supports(&knots))
         })
         .map_err(|e| e.operation(operation).shell(index))?;
-    let shell = shell
+    let shell: Option<Shell> = shell
         .into_iter()
         .map(|face| {
             if solid.boundaries()[index]
                 .iter()
                 .any(|old| old.id() == face.id())
             {
-                return face;
+                return Some(face);
             }
             let surface = face.oriented_surface();
             if !matches!(
@@ -1542,14 +1818,19 @@ fn chamfer_solid_wire(
                 Some((truck_modeling::Elementary::Cylinder { .. }, _))
             ) || face.is_geometric_consistent()
             {
-                return face;
+                return Some(face);
             }
             let boundaries = face.boundaries();
-            let surface = super::planar_edge::extend_surface(surface, &boundaries, tol);
-            Face::new(boundaries, surface)
+            let surface = super::planar_edge::extend_surface(surface, &boundaries, tol)?;
+            Some(Face::new(boundaries, surface))
         })
         .collect();
-    finish(solid, index, shell, tol).map_err(|e| e.operation(operation))
+    let shell = shell.ok_or_else(|| {
+        Diagnostic::new(Code::ProjectionFailed, operation, "sample_boundary").shell(index)
+    })?;
+    finish(solid, index, shell, tol)
+        .map(|result| (result, sources))
+        .map_err(|e| e.operation(operation))
 }
 
 // A normal section has to be continuous through every interior knot.
@@ -2125,8 +2406,9 @@ fn can_continue_chamfer_contacts(shell: &Shell, wire: &Wire) -> bool {
 /// Straight edges between planar faces support curved terminations, including extension
 /// along cylindrical rulings; their end curves remain exact surface intersections.
 /// Distances have the meaning described by [`super::simple_chamfer`]. The chamfer must fit within
-/// those faces and must not intersect distant faces or another shell. Returns `None` for invalid
-/// parameters, unsupported topology or failed construction, without modifying the input.
+/// those faces and must not intersect distant faces or another shell, which is checked. Returns
+/// `None` for invalid parameters, unsupported topology or failed construction, without modifying
+/// the input.
 pub fn chamfer_solid_edge(
     solid: &Solid,
     edge: EdgeID,
@@ -2145,6 +2427,16 @@ pub fn try_chamfer_solid_edge(
     d1: f64,
     tol: f64,
 ) -> Result<BlendResult, Diagnostic> {
+    let result = chamfer_single_edge(solid, edge, [d0, d1], tol)?;
+    clear_of_faces(result, tol, "chamfer_solid_edge")
+}
+
+fn chamfer_single_edge(
+    solid: &Solid,
+    edge: EdgeID,
+    [d0, d1]: [f64; 2],
+    tol: f64,
+) -> Result<BlendResult, Diagnostic> {
     let operation = "chamfer_solid_edge";
     validate_tolerance(tol, operation)?;
     Solid::try_new(solid.boundaries().clone()).map_err(|e| {
@@ -2155,7 +2447,8 @@ pub fn try_chamfer_solid_edge(
     positive(d0, "d0", operation)?;
     positive(d1, "d1", operation)?;
 
-    match try_chamfer_solid_edges_with_distances(solid, &[(edge, [d0, d1])], &[], tol) {
+    let sources = &mut HashMap::default();
+    match chamfer_edges_by_distances(solid, &[(edge, [d0, d1])], &[], tol, sources) {
         Ok(result) => return Ok(result),
         Err(error)
             if matches!(
@@ -2282,6 +2575,7 @@ fn mixed_curved_corner(
     selected: &[EdgeID],
     radius: f64,
     tol: f64,
+    sources: &mut HashMap<FaceID, EdgeID>,
 ) -> Option<BlendResult> {
     use truck_modeling::*;
     if selected.len() != 3 {
@@ -2412,13 +2706,225 @@ fn mixed_curved_corner(
         }
     }
     let second = try_fillet_solid_along_wire(&first.solid, &path?, radius, fit_tol).ok()?;
-    finish(solid, index, second.solid.boundaries()[index].clone(), tol).ok()
+    let shell = second.solid.boundaries()[index].clone();
+    // The middle of the path rounds the end of the concave round, not a selected edge.
+    let rounds = vec![
+        Some(edges[concave].id()),
+        Some(convex[0].id()),
+        None,
+        Some(convex[1].id()),
+    ];
+    finish_sourced(solid, index, (shell, rounds), tol, sources).ok()
 }
 
 #[cfg(test)]
 mod output_tests {
     use super::*;
     use truck_modeling::*;
+
+    fn prism(points: &[(f64, f64)]) -> Solid {
+        let vertices: Vec<_> = points
+            .iter()
+            .map(|&(x, y)| builder::vertex(Point3::new(x, y, 0.)))
+            .collect();
+        let wire: Wire = (0..vertices.len())
+            .map(|i| builder::line(&vertices[i], &vertices[(i + 1) % vertices.len()]))
+            .collect();
+        let base = builder::try_attach_plane(&[wire]).unwrap();
+        builder::tsweep(&base, Vector3::unit_z() * 10.)
+    }
+
+    #[test]
+    fn generated_faces_report_their_edges_when_supports_vanish() {
+        let edge = |solid: &Solid, (x, y): (f64, f64)| {
+            let at = |v: &Vertex| (v.point().x - x).hypot(v.point().y - y) < TOLERANCE;
+            let edge = solid.edge_iter().find(|e| at(e.front()) && at(e.back()));
+            edge.unwrap().id()
+        };
+        // Each generated face spans the contacts of the edge it reports.
+        let check = |result: &BlendResult,
+                     sources: &HashMap<FaceID, EdgeID>,
+                     expected: &[(EdgeID, [(f64, f64); 2])]| {
+            assert_eq!(result.generated_faces.len(), expected.len());
+            assert_eq!(sources.len(), expected.len());
+            for face in &result.generated_faces {
+                let source = sources[&face.id()];
+                let (_, contacts) = expected.iter().find(|(id, _)| *id == source).unwrap();
+                for &(x, y) in contacts {
+                    assert!(face
+                        .vertex_iter()
+                        .any(|v| v.point().near(&Point3::new(x, y, 0.))));
+                }
+            }
+        };
+
+        let mut sources = HashMap::default();
+        // The first bevel removes the wall x = 0 and so also meets the slanted wall.
+        let triangle = prism(&[(0., 0.), (8., 0.), (0., 3.)]);
+        let [a, b] = [(0., 0.), (8., 0.)].map(|corner| edge(&triangle, corner));
+        let slant = 73_f64.sqrt();
+        let far = (8. - 24. / slant, 9. / slant);
+        for selected in [[a, b], [b, a]] {
+            let distances = selected.map(|id| (id, [3.; 2]));
+            let result = try_chamfer_solid_edges_with_history(
+                &triangle,
+                &distances,
+                &[],
+                0.001,
+                &mut sources,
+            )
+            .unwrap();
+            let expected = [(a, [(3., 0.), (0., 3.)]), (b, [(5., 0.), far])];
+            check(&result, &sources, &expected);
+        }
+
+        // A failure leaves no sources from an earlier call.
+        let oversized = [(a, [4.; 2]), (b, [4.; 2])];
+        assert!(try_chamfer_solid_edges_with_history(
+            &triangle,
+            &oversized,
+            &[],
+            0.001,
+            &mut sources
+        )
+        .is_err());
+        assert!(sources.is_empty());
+
+        // Two concave rounds fill the floor of a channel.
+        let channel = prism(&[
+            (-10., -5.),
+            (10., -5.),
+            (10., 9.),
+            (3., 9.),
+            (3., 0.),
+            (-3., 0.),
+            (-3., 9.),
+            (-10., 9.),
+        ]);
+        let [a, b] = [(-3., 0.), (3., 0.)].map(|corner| edge(&channel, corner));
+        for selected in [[a, b], [b, a]] {
+            let result =
+                try_fillet_solid_edges_with_history(&channel, &selected, 3., 0.001, &mut sources)
+                    .unwrap();
+            let expected = [(a, [(-3., 3.), (0., 0.)]), (b, [(3., 3.), (0., 0.)])];
+            check(&result, &sources, &expected);
+        }
+    }
+
+    #[test]
+    fn bevels_report_their_edges_when_supports_survive() {
+        let find = |solid: &Solid, middle: Point3| {
+            let mut edges = solid.edge_iter();
+            let edge = edges.find(|e| e.front().point().midpoint(e.back().point()).near(&middle));
+            edge.unwrap().id()
+        };
+        let mut sources = HashMap::default();
+        // The rim's bevel ends on both walls of the upright.
+        let wedge = prism(&[(0., 0.), (8., 0.), (0., 6.)]);
+        let upright = find(&wedge, Point3::new(0., 0., 5.));
+        let rim = find(&wedge, Point3::new(4., 3., 10.));
+        for selected in [[upright, rim], [rim, upright]] {
+            for distances in [[0.5; 2], [0.4, 0.7]] {
+                let edges = selected.map(|id| (id, distances));
+                let result =
+                    try_chamfer_solid_edges_with_history(&wedge, &edges, &[], 0.001, &mut sources)
+                        .unwrap();
+                assert_eq!((result.generated_faces.len(), sources.len()), (2, 2));
+                for face in &result.generated_faces {
+                    let on_rim = face.vertex_iter().all(|v| v.point().z > 9.);
+                    let expected = if on_rim { rim } else { upright };
+                    assert_eq!(sources[&face.id()], expected);
+                }
+            }
+        }
+
+        // The face between three bevels belongs to none of them.
+        let block = prism(&[(0., 0.), (8., 0.), (8., 6.), (0., 6.)]);
+        let corner = [(0., 0., 5.), (4., 0., 10.), (0., 3., 10.)]
+            .map(|(x, y, z)| (find(&block, Point3::new(x, y, z)), [1.; 2]));
+        let result =
+            try_chamfer_solid_edges_with_history(&block, &corner, &[], 0.001, &mut sources)
+                .unwrap();
+        assert_eq!(result.generated_faces.len(), 4);
+        let reported: HashSet<_> = sources.values().copied().collect();
+        assert_eq!(reported, corner.iter().map(|&(id, _)| id).collect());
+        assert_eq!(sources.len(), 3);
+    }
+
+    #[test]
+    fn rounds_report_their_edges_and_whether_they_consumed_supports() {
+        let find = |solid: &Solid, middle: (f64, f64, f64)| {
+            let near = |e: &Edge| {
+                e.front()
+                    .point()
+                    .midpoint(e.back().point())
+                    .near(&middle.into())
+            };
+            solid.edge_iter().find(near).unwrap().id()
+        };
+        let wedge = [(0., 0.), (8., 0.), (0., 6.)];
+        let block = [(0., 0.), (8., 0.), (8., 6.), (0., 6.)];
+        let ell = [(0., 0.), (9., 0.), (9., 3.), (3., 3.), (3., 9.), (0., 9.)];
+        // Profile, middles of the selected edges, radius, corner faces, and consumed supports.
+        type Case<'a> = (&'a [(f64, f64)], &'a [(f64, f64, f64)], f64, usize, bool);
+        let cases: [Case<'_>; 5] = [
+            // The rim's round ends on both walls of the upright.
+            (&wedge, &[(0., 0., 5.), (4., 3., 10.)], 0.5, 0, false),
+            (
+                &block,
+                &[(0., 0., 5.), (4., 0., 10.), (0., 3., 10.)],
+                1.,
+                1,
+                false,
+            ),
+            (
+                &ell,
+                &[(3., 3., 5.), (9., 0., 5.), (4.5, 0., 10.)],
+                1.,
+                0,
+                false,
+            ),
+            (
+                &ell,
+                &[(3., 3., 5.), (6., 3., 10.), (3., 6., 10.)],
+                1.,
+                1,
+                false,
+            ),
+            (&block, &[(0., 0., 5.), (0., 6., 5.)], 3., 0, true),
+        ];
+        let mut sources = FilletSources::default();
+        for (profile, middles, radius, corners, consumed) in cases {
+            let solid = prism(profile);
+            let mut edges: Vec<_> = middles.iter().map(|&at| find(&solid, at)).collect();
+            for _ in 0..2 {
+                edges.reverse();
+                let result = try_fillet_solid_edges_with_sources(
+                    &solid,
+                    &edges,
+                    radius,
+                    0.001,
+                    &mut sources,
+                )
+                .unwrap();
+                assert_eq!(sources.consumed_supports, consumed);
+                assert_eq!(result.generated_faces.len(), edges.len() + corners);
+                assert_eq!(sources.edges.len(), edges.len());
+                for edge in &edges {
+                    let (face, _) = sources.edges.iter().find(|(_, id)| *id == edge).unwrap();
+                    let face = result.generated_faces.iter().find(|f| f.id() == *face);
+                    let edge = solid.edge_iter().find(|e| e.id() == *edge).unwrap();
+                    let (from, to) = (edge.front().point(), edge.back().point());
+                    let along = (to - from).normalize();
+                    // The contacts of a square corner lie `radius` from its edge; others are
+                    // farther along the wedge's faces.
+                    let away = |v: Vertex| (v.point() - from).cross(along).magnitude();
+                    let reach = face.unwrap().vertex_iter().map(away).fold(0., f64::max);
+                    assert!(reach < 2.5 * radius, "{reach} from {from:?} to {to:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn topological_closure_does_not_accept_off_surface_boundaries() {

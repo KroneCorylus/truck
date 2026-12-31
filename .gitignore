@@ -46,3 +46,10 @@ WIP/
 !truck-shapeops/tests/fixtures/chamfer-sequence/*.json
 !truck-shapeops/tests/fixtures/chamfer-sequence/*.step
 !truck-stepio/tests/fixtures/import-repair/equal-dist-c1-006-trim.json
+
+# Inputs pinned by the F9 classifier oracle and tests/f9_imported_classification.rs.
+!audits/fillet-chamfer/oracles/fixtures/f9-classification/source.step
+!audits/fillet-chamfer/oracles/fixtures/f9-classification/truck.step
+
+# Apex cone embedded by truck-meshalgo/tests/cone_apex.rs.
+!truck-meshalgo/tests/cone-apex.json

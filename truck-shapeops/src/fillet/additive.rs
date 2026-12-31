@@ -4,6 +4,12 @@ use std::result::Result;
 use truck_base::diagnostics::{Code, Diagnostic};
 use truck_modeling::*;
 
+#[derive(Clone, Copy)]
+enum Origin {
+    Face(FaceID),
+    Edge(EdgeID),
+}
+
 // A concave round ending on transverse planes adds an exact swept circular segment.
 // Union trims it across split caps and stepped supports, including a fully consumed gap face.
 pub(super) fn fillet(
@@ -11,6 +17,7 @@ pub(super) fn fillet(
     selected: &[EdgeID],
     radius: f64,
     tol: f64,
+    sources: &mut HashMap<FaceID, EdgeID>,
 ) -> Result<BlendResult, Diagnostic> {
     let error = |code| Diagnostic::new(code, "fillet_solid_edges", "add_concave_rounds");
     let chosen: HashSet<_> = selected.iter().copied().collect();
@@ -18,7 +25,10 @@ pub(super) fn fillet(
     let mut fillers = Vec::new();
     let mut direction: Option<Vector3> = None;
     let mut patches: Vec<(FaceID, [Point3; 4])> = Vec::new();
-    let mut origins: HashMap<_, _> = solid.face_iter().map(|f| (f.id(), Some(f.id()))).collect();
+    let mut origins: HashMap<_, _> = solid
+        .face_iter()
+        .map(|f| (f.id(), Origin::Face(f.id())))
+        .collect();
     for face in solid.face_iter() {
         for edge in face.edge_iter() {
             if !chosen.contains(&edge.id()) || !seen.insert(edge.id()) {
@@ -97,7 +107,7 @@ pub(super) fn fillet(
                     Surface::Plane(plane) => {
                         let normal = plane.normal().normalize();
                         if normal.cross(axis).magnitude() <= TOLERANCE {
-                            Some(
+                            Origin::Face(
                                 caps[usize::from(
                                     (plane.origin() - start).dot(axis).abs()
                                         > delta.magnitude() / 2.,
@@ -105,12 +115,12 @@ pub(super) fn fillet(
                                 .id(),
                             )
                         } else if normal.cross(n).magnitude() <= TOLERANCE {
-                            Some(face.id())
+                            Origin::Face(face.id())
                         } else {
-                            Some(other.id())
+                            Origin::Face(other.id())
                         }
                     }
-                    _ => None,
+                    _ => Origin::Edge(edge.id()),
                 };
                 origins.insert(f.id(), source);
             }
@@ -134,9 +144,14 @@ pub(super) fn fillet(
     let mut generated_faces = Vec::new();
     for face in result.face_iter() {
         match origins[&face.id()] {
-            Some(source) if source != face.id() => modified_faces.push((source, face.clone())),
-            Some(_) => {}
-            None => generated_faces.push(face.clone()),
+            Origin::Face(source) if source != face.id() => {
+                modified_faces.push((source, face.clone()))
+            }
+            Origin::Face(_) => {}
+            Origin::Edge(edge) => {
+                generated_faces.push(face.clone());
+                sources.insert(face.id(), edge);
+            }
         }
     }
     let order: HashMap<_, _> = solid

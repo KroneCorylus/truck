@@ -1,5 +1,10 @@
 use super::{rbf_surface::*, *};
 
+/// Bounds one adaptive fit. Finely detailed contacts need thousands of sections, but the section
+/// frames differentiate the contacts: once samples are closer than rounding resolves, refinement
+/// only enlarges the error.
+const MAX_FITTED_SECTIONS: usize = 4096;
+
 impl<S0, S1> ApproxFilletSurface<S0, S1> {
     /// Returns the first surface.
     pub const fn surface0(&self) -> &S0 { &self.surface0 }
@@ -631,7 +636,8 @@ where
 
     /// Fits rolling-ball sections on fixed supports, including sections initialized
     /// by continuing contacts from an adjacent support patch. Failed or collapsed
-    /// sections return `None`; the same adaptive fitting tolerance applies.
+    /// sections return `None`; the same adaptive fitting tolerance applies. So do a tolerance
+    /// the sections cannot resolve and a parameter range too narrow to subdivide.
     pub fn approx_contact_circles(
         surface0: &S0,
         surface1: &S1,
@@ -688,12 +694,12 @@ where
 
             let make_uv0 = move |&(v, cc): &(f64, ContactCircle)| (v, cc.contact_point0().uv);
             let uv0s = continuous_parameters(surface0, ccs.iter().map(make_uv0));
-            let parameter_curve0 = BSplineCurve::interpole(knot_vec.clone(), uv0s);
+            let parameter_curve0 = BSplineCurve::try_interpole(knot_vec.clone(), uv0s).ok()?;
             let pcurve0 = PCurve::new(&parameter_curve0, surface0);
 
             let make_uv1 = move |&(v, cc): &(f64, ContactCircle)| (v, cc.contact_point1().uv);
             let uv1s = continuous_parameters(surface1, ccs.iter().map(make_uv1));
-            let parameter_curve1 = BSplineCurve::interpole(knot_vec.clone(), uv1s);
+            let parameter_curve1 = BSplineCurve::try_interpole(knot_vec.clone(), uv1s).ok()?;
             let pcurve1 = PCurve::new(&parameter_curve1, surface1);
 
             let mut raw_tangent_vecs0 = Vec::new();
@@ -729,9 +735,11 @@ where
                 raw_tangent_vecs1.push((v, vec1.truncate()));
             }
 
-            let tangent_curve0 = BSplineCurve::interpole(knot_vec.clone(), raw_tangent_vecs0);
-            let tangent_curve1 = BSplineCurve::interpole(knot_vec.clone(), raw_tangent_vecs1);
-            let weights_curve = BSplineCurve::interpole(knot_vec.clone(), raw_weights);
+            let tangent_curve0 =
+                BSplineCurve::try_interpole(knot_vec.clone(), raw_tangent_vecs0).ok()?;
+            let tangent_curve1 =
+                BSplineCurve::try_interpole(knot_vec.clone(), raw_tangent_vecs1).ok()?;
+            let weights_curve = BSplineCurve::try_interpole(knot_vec.clone(), raw_weights).ok()?;
             let weights_points = weights_curve.destruct().1;
             let weights = weights_points.into_iter().map(|x| x.x).collect();
 
@@ -767,6 +775,9 @@ where
                     tangent_vecs1: approx.tangent_vecs1,
                     weights: approx.weights,
                 });
+            }
+            if ccs.len() + added_ccs.len() > MAX_FITTED_SECTIONS {
+                return None;
             }
             ccs.extend(added_ccs);
             ccs.sort_by(|(x, _), (y, _)| x.partial_cmp(y).unwrap());

@@ -835,7 +835,7 @@ impl<C, T: One> StepSurface for Processor<RevolutedCurve<C>, T> {
 
 /// Axis placement with `axis` as the z direction and any perpendicular unit vector as the
 /// reference direction.
-fn placement(origin: Point3, axis: Vector3) -> MatrixAsAxis<Matrix4> {
+pub(super) fn placement(origin: Point3, axis: Vector3) -> MatrixAsAxis<Matrix4> {
     let seed = match axis.x.abs() < 0.9 {
         true => Vector3::unit_x(),
         false => Vector3::unit_y(),
@@ -960,7 +960,9 @@ impl StepSurface for ModelingSurface {
     }
 }
 
-fn ellipse_axes(transform: &Matrix4) -> (Vector3, Vector3, VectorAsDirection<Vector3>, f64) {
+pub(super) fn ellipse_axes(
+    transform: &Matrix4,
+) -> (Vector3, Vector3, VectorAsDirection<Vector3>, f64) {
     let (mut a, mut b) = (transform[0].truncate(), transform[1].truncate());
     let mut phase = 0.0;
     let axis =
@@ -2062,7 +2064,7 @@ impl EllipsePcurve {
         ellipse_runtime::eligible().then_some(candidate)
     }
 
-    pub(super) fn reference_length(&self) -> usize { 3 + self.curve.step_length() }
+    pub(super) fn reference_length(&self) -> usize { PCURVE_ENTITIES + self.curve.step_length() }
 
     pub(super) fn fmt_reference(
         &self,
@@ -2070,16 +2072,29 @@ impl EllipsePcurve {
         surface: usize,
         f: &mut Formatter<'_>,
     ) -> Result {
-        let repr = idx + 1;
-        let context = idx + 2;
-        let uv = idx + 3;
-        f.write_fmt(format_args!(
-            "#{idx} = PCURVE('', #{surface}, #{repr});\n\
+        fmt_pcurve(&self.curve, idx, surface, f)
+    }
+}
+
+/// Entities that [`fmt_pcurve`] writes before the curve itself.
+pub(super) const PCURVE_ENTITIES: usize = 3;
+
+/// Writes an open parameter curve on `#surface`.
+pub(super) fn fmt_pcurve(
+    curve: &BSplineCurve<Point2>,
+    idx: usize,
+    surface: usize,
+    f: &mut Formatter<'_>,
+) -> Result {
+    let repr = idx + 1;
+    let context = idx + 2;
+    let uv = idx + PCURVE_ENTITIES;
+    f.write_fmt(format_args!(
+        "#{idx} = PCURVE('', #{surface}, #{repr});\n\
 #{repr} = DEFINITIONAL_REPRESENTATION('', (#{uv}), #{context});\n\
 #{context} = (GEOMETRIC_REPRESENTATION_CONTEXT(2) PARAMETRIC_REPRESENTATION_CONTEXT() REPRESENTATION_CONTEXT('2D SPACE', ''));\n"
-        ))?;
-        fmt_bspline_curve(&self.curve, uv, f, true)
-    }
+    ))?;
+    fmt_bspline_curve(curve, uv, f, true)
 }
 
 #[cfg(test)]

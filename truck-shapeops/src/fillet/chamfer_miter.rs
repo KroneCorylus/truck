@@ -1,8 +1,15 @@
-use super::planar::{neighborhood, polygon_area, valid_boundaries, valid_polygon};
+use super::planar::{neighborhood, polygon_area, trim_error, valid_boundaries, valid_polygon};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::result::Result;
 use truck_base::diagnostics::{Code, Diagnostic};
 use truck_modeling::*;
+
+#[path = "chamfer_spline_network.rs"]
+mod chamfer_spline_network;
+
+/// A blended shell, and the selected edge behind each face it adds after the original ones.
+/// Faces that only fill a junction have no edge.
+pub(super) type Sourced = (Shell, Vec<Option<EdgeID>>);
 
 fn miter(
     shell: &Shell,
@@ -11,7 +18,7 @@ fn miter(
     tol: f64,
     preferences: &[super::ChamferCornerPreference],
     data: super::planar::Neighborhood,
-) -> Result<Shell, Diagnostic> {
+) -> Result<Sourced, Diagnostic> {
     let partial =
         data.cylinders.iter().any(Option::is_some) && selected.len() != data.original_edges.len();
     let distance = distances
@@ -986,7 +993,9 @@ fn miter(
         }
         if let Some((normal, _)) = data.planes[f] {
             if !valid_boundaries(face, &boundaries, normal, tol) {
-                return Err(error(Code::OutsideNeighbour).face(f));
+                let refused = error(Code::OutsideNeighbour).face(f);
+                let wires = face.boundaries();
+                return Err(trim_error(wires.iter().chain(&boundaries), tol, refused));
             }
             result.push(
                 Face::try_new(boundaries, face.oriented_surface())
@@ -1006,6 +1015,7 @@ fn miter(
             }
         }
     }
+    let mut sources = Vec::new();
     let bevel_polygons = bevels.iter().enumerate().filter_map(|(k, bevel)| {
         let (normal, _) = (*bevel)?;
         let [[a, b], [c, d]] = contacts[k].clone();
@@ -1013,9 +1023,13 @@ fn miter(
         polygon.extend(corners[k][0].clone());
         polygon.extend([c, d]);
         polygon.extend(corners[k][1].clone());
-        Some((normal, polygon))
+        Some((Some(data.original_edges[k].id()), normal, polygon))
     });
-    for (normal, polygon) in bevel_polygons.chain(transitions) {
+    let transitions = transitions
+        .into_iter()
+        .map(|(normal, polygon)| (None, normal, polygon));
+    for (source, normal, polygon) in bevel_polygons.chain(transitions) {
+        sources.push(source);
         let points: Vec<_> = polygon.iter().map(Vertex::point).collect();
         if !valid_polygon(&points, normal, epsilon) {
             return Err(error(Code::OutsideNeighbour));
@@ -1050,6 +1064,7 @@ fn miter(
         if surface.normal(uv.0, uv.1).dot(polygon_area(&points)) < 0. {
             surface.invert();
         }
+        sources.push(Some(data.original_edges[k].id()));
         result.push(
             Face::try_new(vec![wire], surface)
                 .map_err(|e| error(Code::InvalidOutputTopology).with_coded_source(e))?,
@@ -1061,6 +1076,7 @@ fn miter(
             (KnotVec::bezier_knot(1), KnotVec::bezier_knot(1)),
             vec![vec![a, d], vec![b, c]],
         );
+        sources.push(None);
         result.push(
             Face::try_new(
                 vec![(0..4)
@@ -1074,7 +1090,7 @@ fn miter(
     if result.shell_condition() != ShellCondition::Closed {
         return Err(error(Code::InvalidOutputTopology));
     }
-    Ok(result)
+    Ok((result, sources))
 }
 
 fn shared_line(
@@ -1107,7 +1123,7 @@ fn quarter_cylinder_corner(
     selected: &HashSet<EdgeID>,
     distances: &HashMap<EdgeID, [f64; 2]>,
     tol: f64,
-) -> Option<Result<Shell, Diagnostic>> {
+) -> Option<Result<Sourced, Diagnostic>> {
     if shell.len() != 5 || selected.len() != 3 {
         return None;
     }
@@ -1357,7 +1373,9 @@ fn quarter_cylinder_corner(
         if result.shell_condition() != ShellCondition::Closed {
             return Err(error(Code::InvalidOutputTopology));
         }
-        Ok(result)
+        let source = |k: usize| Some(data.original_edges[k].id());
+        let sources = vec![source(rim), source(lip), source(straight), None];
+        Ok((result, sources))
     })())
 }
 
@@ -2327,7 +2345,7 @@ pub(super) fn chamfer(
     distances: &HashMap<EdgeID, [f64; 2]>,
     preferences: &[super::ChamferCornerPreference],
     tol: f64,
-) -> Result<Shell, Diagnostic> {
+) -> Result<Sourced, Diagnostic> {
     if !preferences.is_empty() {
         let data =
             super::planar::collect_neighborhood(shell, selected, "chamfer_solid_edges", true)?;
@@ -2439,6 +2457,13 @@ pub(super) fn chamfer(
     {
         Ok(()) => miter(shell, selected, distances, tol, &[], data),
         Err(original) => {
+            if single_shell {
+                if let Some(result) =
+                    chamfer_spline_network::construct(shell, selected, distances, &data, tol)
+                {
+                    return result;
+                }
+            }
             if let Some((f, support)) = cylinder {
                 data.cylinders[f] = Some(support);
             }
@@ -2450,6 +2475,19 @@ pub(super) fn chamfer(
             Err(original)
         }
     }
+}
+
+/// Chamfers edges that share no vertex, at least one of them on a spline support. Returns `None`
+/// outside that family. Other constructions keep precedence, so call this once they have failed.
+pub(super) fn chamfer_separate_splines(
+    shell: &Shell,
+    selected: &HashSet<EdgeID>,
+    distances: &HashMap<EdgeID, [f64; 2]>,
+    tol: f64,
+) -> Option<Result<Sourced, Diagnostic>> {
+    let data =
+        super::planar::collect_neighborhood(shell, selected, "chamfer_solid_edges", false).ok()?;
+    chamfer_spline_network::construct_separate(shell, selected, distances, &data, tol)
 }
 
 #[cfg(test)]
