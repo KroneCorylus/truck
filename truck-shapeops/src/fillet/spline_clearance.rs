@@ -117,17 +117,27 @@ fn are_apart(a: &[Point3], b: &[Point3], gap: f64) -> bool {
 /// vertices, or cannot be told apart from it. Returns the reason if a face that may be close to
 /// one could not be meshed.
 pub(super) fn interferes(solid: &Solid, bevels: &[Face], tol: f64) -> Result<bool, Code> {
+    faces_interfere(solid.boundaries(), bevels, tol)
+}
+
+/// [`interferes`] for shells that need not be closed.
+pub(in crate::fillet) fn faces_interfere(
+    shells: &[Shell],
+    bevels: &[Face],
+    tol: f64,
+) -> Result<bool, Code> {
     // The mesher goes no finer.
     let tol = tol.max(TOLERANCE);
     let new: HashSet<_> = bevels.iter().map(Face::id).collect();
     // The new faces come last, so that each pair is met once.
-    let (mut faces, last): (Vec<_>, Vec<_>) = solid
-        .face_iter()
+    let (mut faces, last): (Vec<_>, Vec<_>) = shells
+        .iter()
+        .flatten()
         .partition(|face| !new.contains(&face.id()));
     let first_bevel = faces.len();
     faces.extend(last);
     let mut pairs = close_pairs(&faces, first_bevel, 2. * tol);
-    let size = size(solid);
+    let size = size(shells);
     let flat = |i: usize| matches!(faces[i].surface(), Surface::Plane(_));
     let mut meshed = HashMap::default();
     // Meshes of flat faces cost little, and spare most of the others.
@@ -156,8 +166,9 @@ pub(super) fn interferes(solid: &Solid, bevels: &[Face], tol: f64) -> Result<boo
 }
 
 /// The diagonal of a box around the vertices.
-fn size(solid: &Solid) -> f64 {
-    let vertices = solid.vertex_iter().map(|v| v.point());
+fn size(shells: &[Shell]) -> f64 {
+    let vertices = shells.iter().flat_map(Shell::vertex_iter);
+    let vertices = vertices.map(|v| v.point());
     vertices.collect::<Bounds>().diagonal().magnitude()
 }
 
@@ -354,7 +365,7 @@ pub(super) fn engulfs(input: &Solid, result: &BlendResult, tol: f64) -> Result<b
     // Together, the faces taken away and the faces put in their place enclose that space.
     let changed = [&old[..], &new].concat();
     let mut engulfed = Ok(true);
-    for t in levels(size(input), tol) {
+    for t in levels(size(input.boundaries()), tol) {
         let meshes = meshes(&changed, t).into_iter();
         let meshes = match meshes.collect::<Result<Vec<_>, _>>() {
             Ok(meshes) => meshes,

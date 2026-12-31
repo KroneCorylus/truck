@@ -158,6 +158,46 @@ of the solvers' internal approximation settings. Legacy schema-1 fillets remain
 explicitly labeled seed-only. Captured contour membership must cover all active
 seeds, and every contour must be connected, unbranched and associated with a seed.
 
+## Shells
+
+96 captures have a shell and no solid. They are replayed and counted apart from
+the solids:
+
+```sh
+cargo build --release -p truck-shapeops --example replay_occt_blend
+COMPARE=target/occt-capture-plugin/compare_shells \
+  python3 audits/fillet-chamfer/capture/replay_shells.py OUTPUT [CASE_GLOB]
+python3 -m unittest discover -s audits/fillet-chamfer/capture
+bash audits/fillet-chamfer/capture/test_compare_shells.sh OCCT_SDK_ROOT OUTPUT
+```
+
+`build.sh` makes `compare_shells` beside `compare_shapes`. The script calls
+`replay_occt_blend PREFIX --shell`; without `--shell` the replay still requires
+one solid. `OUTPUT/summary.json` holds every result.
+
+A pass needs all of these. A missing, malformed or impossible value fails, and so does a
+program that is absent, crashes or exits with an error, whatever it wrote before:
+
+- The operation succeeds, leaves its input unchanged and writes STEP that OCCT
+  reads as one valid, oriented, manifold shell.
+- Both results have the same number of components and of boundary loops, which
+  are zero only for closed shells. Edges are not compared, because Truck splits
+  closed ones.
+- The areas differ by at most 0.001 times the total edge length.
+- The normals of both results agree in direction at every sample.
+- The sampled distances between the surfaces, and between the free boundaries,
+  are at most 0.001 both ways.
+
+For a fillet of one radius, `round` gives the largest sampled distance of each
+result from the ball that rolls on the input faces. `reference_off` marks a
+result that follows the ball where OCCT's does not. It explains a failure and
+never makes a pass. The check takes the nearest point of each surface, so it does
+not apply to a ball larger than a rounded corner that it follows, as in
+`blend/simple/X1`. There is no such check for chamfers yet.
+
+Distances are samples and no bounds. The import may move a vertex or an edge by
+1e-4, and refuses inputs that need more or whose faces do not determine an edge.
+
 ## Stored shape tolerances
 
 Input and native result metadata include `stored_tolerances`, the maximum stored
@@ -177,8 +217,8 @@ do not turn the stored budget into a synthetic geometry-error measurement.
 ## Limits
 
 - This route does not yet express unequal-radius corners, variable laws,
-  nonrational fillet representations, C0/C2 internal approximation continuity,
-  open shells or multiple solids. Face-dependent chamfer
+  nonrational fillet representations, C0/C2 internal approximation continuity
+  or multiple solids. [Shells](#shells) have their own route. Face-dependent chamfer
   contours still require a planar seed reference and either two planar supports
   or a perpendicular plane/cylinder rim at every matched edge. Rejection here does not prove no equivalent Truck route exists.
 - STEP conversion and closed-edge healing can fail before a blend is attempted.

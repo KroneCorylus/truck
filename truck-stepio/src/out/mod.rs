@@ -425,4 +425,4 @@ pub use geometry::{StepCylinder, StepEllipse};
 use crate::common::PartAttrs;
 
 mod modeling;
-pub use modeling::prepare_for_step;
+pub use modeling::{prepare_for_step, prepare_shell_for_step};

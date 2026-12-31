@@ -6,6 +6,29 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Add `try_fillet_shell_along_wire` and `try_chamfer_shell_along_wire` for shells
+  that may be open. The wire may be closed or end on the free boundary, which
+  then continues across the blend. `ChamferSize` gives two chords or a length and
+  an angle. Both check clearance, trimmed holes and the boundary of the result.
+  An edge of another shell gives `UnknownEdge`.
+- Build distance-angle chamfers on concave edges. They used to return
+  `BlendConstructionFailed` at `find_contact`, also on solids.
+- Add `Table::to_repaired_shells`, which imports the shells of a surface model
+  as `to_repaired_solid` imports a solid. It moves vertices that their faces do
+  not determine to the nearest common point, and projects free edges onto their
+  face, within the same budget.
+- Add `prepare_shell_for_step`, which is `prepare_for_step` for one shell.
+- Fillet a rim past convex corners tighter than the fillet radius, between a plane
+  and perpendicular planar walls. The rounds of both walls meet in a crease, and
+  the corner keeps a wedge of a torus. These rims used to return
+  `BlendConstructionFailed`. Concave cylindrical corners of the same rim are
+  built exactly too. This builds `blend/simple/X1`.
+- Fillet along a wire whose vertices lie on seams between faces of one plane,
+  cylinder, cone, sphere or torus, when the ball crosses the seams at different
+  places. Every original face stays, trimmed at its seams. This builds
+  `blend/complex/G9`. Both captures still fail the comparison with OCCT. There
+  sampled points of Truck's round are within 1.8e-5 of the rolling ball for G9,
+  and its volume agrees with a separate integral for X1.
 - Fillet edges that meet at corners between curved supports, such as an ellipsoid,
   a cone or a spline wall. Two selected edges beside an unselected one meet in a
   crease. Where all three edges are selected, the ball rolls around the round of
@@ -70,9 +93,8 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
   supports. `try_chamfer_solid_edge` can still return a diagnostic for them.
 - Fillet a rim whose corner radii nearly equal the fillet radius, between a
   plane and perpendicular planar or convex cylindrical walls. The cap contact
-  becomes a short arc or a single vertex, and larger gaps are rejected as
-  folds. Contacts too short to fit accurately use this exact construction
-  first and a bounded fit otherwise. `bugs/modalg_4/bug828` now builds, but its
+  becomes a short arc or a single vertex. Contacts too short to fit accurately
+  use this exact construction first and a bounded fit otherwise. `bugs/modalg_4/bug828` now builds, but its
   comparison with OCCT still fails. A cap that collapses completely returns
   `BlendConstructionFailed` instead of panicking.
 - Let parallel fillets or chamfers selected together meet exactly and consume

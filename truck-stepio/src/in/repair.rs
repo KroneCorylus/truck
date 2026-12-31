@@ -119,6 +119,32 @@ impl Table {
         solid: &ManifoldSolidBrepHolder,
         budget: RepairBudget,
     ) -> Result<(Solid, Vec<Repaired>), RepairError> {
+        let shells = std::iter::once(&solid.outer).map(ref_id);
+        let shells = shells.chain(solid.voids.iter().map(ref_id));
+        let (boundaries, repaired) = self.repaired_shells(shells, budget, false)?;
+        Ok((CompressedSolid { boundaries }, repaired))
+    }
+
+    /// Converts the shells of a surface model, which may be open, as [`Self::to_repaired_solid`]
+    /// converts those of a solid.
+    ///
+    /// Vertices and edges of a shell often have too few supports to determine them. Such a vertex
+    /// moves to the nearest point that lies on all its supports, and a free edge is projected onto
+    /// its only one, within the same budget.
+    pub fn to_repaired_shells(
+        &self,
+        shells: &ShellBasedSurfaceModelHolder,
+        budget: RepairBudget,
+    ) -> Result<(Vec<Shell>, Vec<Repaired>), RepairError> {
+        self.repaired_shells(shells.sbsm_boundary.iter().map(ref_id), budget, true)
+    }
+
+    fn repaired_shells(
+        &self,
+        ids: impl Iterator<Item = u64>,
+        budget: RepairBudget,
+        nearest: bool,
+    ) -> Result<(Vec<Shell>, Vec<Repaired>), RepairError> {
         if ![budget.vertex, budget.edge]
             .iter()
             .all(|b| b.is_finite() && *b >= 0.)
@@ -126,11 +152,12 @@ impl Table {
             return Err(RepairError::InvalidBudget);
         }
         let mut repaired = Vec::new();
-        let boundaries = std::iter::once(ref_id(&solid.outer))
-            .chain(solid.voids.iter().map(ref_id))
+        let shells = ids
             .map(|id| {
                 let (holder, forward) = self.oriented_shell_holder(id)?;
-                let mut shell = ShellRepair::new(self, holder, budget)?.run(&mut repaired)?;
+                let mut repair = ShellRepair::new(self, holder, budget)?;
+                repair.nearest = nearest;
+                let mut shell = repair.run(&mut repaired)?;
                 if !forward {
                     shell
                         .faces
@@ -140,7 +167,7 @@ impl Table {
                 Ok(shell)
             })
             .collect::<Result<_, RepairError>>()?;
-        Ok((CompressedSolid { boundaries }, repaired))
+        Ok((shells, repaired))
     }
 
     fn oriented_shell_holder(&self, id: u64) -> Result<(&ShellHolder, bool), RepairError> {
@@ -181,6 +208,8 @@ struct ShellRepair<'a> {
     table: &'a Table,
     shell: &'a ShellHolder,
     budget: RepairBudget,
+    /// Whether vertices that their supports do not determine move to the nearest common point.
+    nearest: bool,
     vertex_ids: Vec<u64>,
     vertices: Vec<Point3>,
     edges: Vec<EdgeSource>,
@@ -324,6 +353,7 @@ impl<'a> ShellRepair<'a> {
             table,
             shell,
             budget,
+            nearest: false,
             vertex_ids,
             vertices,
             edges,
@@ -477,11 +507,22 @@ impl<'a> ShellRepair<'a> {
             entity: "VERTEX_POINT",
             reason,
         };
-        if supports.len() < 3 {
+        let meet = |plane, start| meet(&supports, &mut vec![None; supports.len()], plane, start);
+        if supports.len() < 3 && !self.nearest {
             return Err(ambiguous("fewer than three supports meet at the vertex"));
         }
-        let solve = |start| meet(&supports, &mut vec![None; supports.len()], None, start);
-        let solved = solve(point)
+        let met = meet(None, point);
+        let open = match met {
+            None if self.nearest => undetermined(&supports, point),
+            _ => None,
+        };
+        let solve = |start| match open {
+            None => meet(None, start),
+            Some(Undetermined::Direction(axis)) => meet(Some((point, axis)), start),
+            Some(Undetermined::Plane) => common_foot(&supports, point),
+        };
+        let solved = open
+            .map_or(met, |_| solve(point))
             .ok_or_else(|| ambiguous("the supports do not meet transversally near the vertex"))?;
         let displacement = solved.distance(point);
         if displacement > budget {
@@ -564,8 +605,8 @@ impl<'a> ShellRepair<'a> {
         Ok(curve)
     }
 
-    /// The intersection of the two supports of `edge` that follows the imported curve, and its
-    /// largest distance to that curve.
+    /// The intersection of the two supports of `edge` that follows the imported curve, or the
+    /// projection of that curve onto the only support, and its largest distance to that curve.
     fn rebuild_edge(&self, edge: &EdgeSource) -> Result<(Curve3D, f64), RepairError> {
         let ends = self.ends(edge);
         let ambiguous = |reason| RepairError::Ambiguous {
@@ -574,7 +615,8 @@ impl<'a> ShellRepair<'a> {
             reason,
         };
         let supports = match edge.faces[..] {
-            [a, b] if a != b => [&self.supports[a], &self.supports[b]],
+            [a, b] if a != b => vec![&self.supports[a], &self.supports[b]],
+            [a] => vec![&self.supports[a]],
             _ => return Err(ambiguous("the edge does not separate two faces")),
         };
         let locate = |point| {
@@ -587,8 +629,13 @@ impl<'a> ShellRepair<'a> {
         }
         let mut crossing = Crossing {
             guide: &edge.guide,
+            hints: vec![None; supports.len()],
             supports,
-            hints: vec![None; 2],
+            range,
+            shifts: [
+                ends.0 - edge.guide.subs(range.0),
+                ends.1 - edge.guide.subs(range.1),
+            ],
             displacement: 0.,
         };
         let failed = || ambiguous("the two supports do not cross transversally along the edge");
@@ -822,16 +869,91 @@ impl Station {
     }
 }
 
-/// Two supports crossed by the normal planes of a guide curve.
+/// What the supports of a vertex leave open.
+#[derive(Clone, Copy)]
+enum Undetermined {
+    /// The supports cross along this direction.
+    Direction(Vector3),
+    /// The supports share their tangent plane.
+    Plane,
+}
+
+fn undetermined(supports: &[&ModelingSurface], point: Point3) -> Option<Undetermined> {
+    let normals: Vec<_> = supports
+        .iter()
+        .map(|support| nearest(support, point, None).map(|(u, v)| support.normal(u, v)))
+        .collect::<Option<_>>()?;
+    let pairs = (1..normals.len()).flat_map(|i| (0..i).map(move |j| (i, j)));
+    let axis = pairs
+        .map(|(i, j)| normals[i].cross(normals[j]))
+        .max_by(|a, b| a.magnitude2().total_cmp(&b.magnitude2()))
+        .filter(|axis| axis.magnitude() > TRANSVERSALITY);
+    let Some(axis) = axis.map(InnerSpace::normalize) else {
+        return Some(Undetermined::Plane);
+    };
+    normals
+        .iter()
+        .all(|normal| normal.dot(axis).abs() <= TRANSVERSALITY)
+        .then_some(Undetermined::Direction(axis))
+}
+
+/// The point of the first support nearest `point`, if it lies on all `supports`.
+fn common_foot(supports: &[&ModelingSurface], point: Point3) -> Option<Point3> {
+    let foot = |support: &ModelingSurface, point| {
+        let (u, v) = nearest(support, point, None)?;
+        Some(support.subs(u, v))
+    };
+    let common = foot(supports.first()?, point)?;
+    supports
+        .iter()
+        .all(|support| foot(support, common).is_some_and(|p| p.distance(common) <= RESIDUAL))
+        .then_some(common)
+}
+
+/// Two supports crossed by the normal planes of a guide curve, or one support below the guide.
 struct Crossing<'a> {
     guide: &'a Curve3D,
-    supports: [&'a ModelingSurface; 2],
+    supports: Vec<&'a ModelingSurface>,
     hints: Vec<Option<Uv>>,
+    /// where the guide passes the vertices of the edge, and the vectors from it to them
+    range: (f64, f64),
+    shifts: [Vector3; 2],
     displacement: f64,
 }
 
 impl Crossing<'_> {
+    /// The foot on a single support. Nothing but the vertices tells where a free edge runs on it,
+    /// so the guide is shifted to end there.
+    fn foot(&mut self, t: f64) -> Option<Station> {
+        let (support, (a, b), [front, back]) = (self.supports[0], self.range, self.shifts);
+        let s = (t - a) / (b - a);
+        let origin = self.guide.subs(t);
+        let target = origin + front * (1. - s) + back * s;
+        let der = self.guide.der(t) + (back - front) / (b - a);
+        let (u, v) = nearest(support, target, self.hints[0])?;
+        self.hints[0] = Some((u, v));
+        let point = support.subs(u, v);
+        self.displacement = self.displacement.max(point.distance(origin));
+        let (du, dv, offset) = (support.uder(u, v), support.vder(u, v), target - point);
+        // The offset stays normal to the surface: (T(t) - S(u, v)) . S_u = (T - S) . S_v = 0.
+        let normal = Matrix2::new(
+            du.magnitude2() - offset.dot(support.uuder(u, v)),
+            du.dot(dv) - offset.dot(support.uvder(u, v)),
+            du.dot(dv) - offset.dot(support.uvder(u, v)),
+            dv.magnitude2() - offset.dot(support.vvder(u, v)),
+        );
+        let speed = normal.invert()? * Vector2::new(du.dot(der), dv.dot(der));
+        Some(Station {
+            t,
+            point,
+            derivative: du * speed.x + dv * speed.y,
+        })
+    }
+
     fn station(&mut self, t: f64) -> Option<Station> {
+        if self.supports.len() == 1 {
+            return self.foot(t);
+        }
         let (origin, der, der2) = (self.guide.subs(t), self.guide.der(t), self.guide.der2(t));
         let point = meet(&self.supports, &mut self.hints, Some((origin, der)), origin)?;
         self.displacement = self.displacement.max(point.distance(origin));

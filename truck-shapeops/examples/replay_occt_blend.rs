@@ -11,6 +11,9 @@ use truck_shapeops::SplitClosedEdgesAndFaces;
 use truck_stepio::r#in::repair::{RepairBudget, Repaired};
 use truck_stepio::{out::*, r#in::Table};
 
+#[path = "replay_shell/mod.rs"]
+mod replay_shell;
+
 const TOL: f64 = 0.001;
 const CHAMFER_STEP_TOL: f64 = TOLERANCE / 10.;
 
@@ -53,6 +56,20 @@ fn read_step(path: &str, budget: Option<RepairBudget>) -> Result<(Solid, Vec<Rep
         .ok_or("Unsupported imported geometry")?;
     let solid = Solid::extract(modeling).map_err(|e| format!("{e:?}"))?;
     Ok((solid, repairs))
+}
+
+/// The faces that a selection is matched against.
+trait Input {
+    fn face_iter(&self) -> impl Iterator<Item = &Face>;
+    fn edge_iter(&self) -> impl Iterator<Item = Edge> { self.face_iter().flat_map(Face::edge_iter) }
+}
+
+impl Input for Solid {
+    fn face_iter(&self) -> impl Iterator<Item = &Face> { self.boundaries().iter().flatten() }
+}
+
+impl Input for Shell {
+    fn face_iter(&self) -> impl Iterator<Item = &Face> { self.iter() }
 }
 
 fn segment_distance(point: Point3, a: Point3, b: Point3) -> f64 {
@@ -107,7 +124,7 @@ fn selection_covers_chord(
     true
 }
 
-fn match_selection(solid: &Solid, selection: &Value) -> Result<Vec<Edge>, String> {
+fn match_selection(input: &impl Input, selection: &Value) -> Result<Vec<Edge>, String> {
     let points = selection["points"]
         .as_array()
         .ok_or("Missing selection points")?
@@ -120,7 +137,7 @@ fn match_selection(solid: &Solid, selection: &Value) -> Result<Vec<Edge>, String
             ))
         })
         .collect::<Result<Vec<_>, String>>()?;
-    match_edges(solid.edge_iter().collect(), &points)
+    match_edges(input.edge_iter().collect(), &points)
 }
 
 fn match_edges(edges: Vec<Edge>, points: &[Point3]) -> Result<Vec<Edge>, String> {
@@ -237,7 +254,7 @@ fn captured_vector(value: &Value) -> Option<Vector3> {
     v.is_finite().then_some(v)
 }
 
-fn longitudinal_cylinders(input: &Solid, edge: &Edge) -> Option<[Option<f64>; 2]> {
+fn longitudinal_cylinders(input: &impl Input, edge: &Edge) -> Option<[Option<f64>; 2]> {
     let Curve::Line(line) = edge.curve() else {
         return None;
     };
@@ -509,7 +526,7 @@ enum ChamferParameters {
 }
 
 fn chamfer_selection(
-    input: &Solid,
+    input: &impl Input,
     selection: &[Value],
     native_contours: bool,
 ) -> Result<Vec<(Edge, ChamferParameters)>, Value> {
@@ -911,20 +928,12 @@ fn chamfer_selection(
     Ok(selected)
 }
 
-fn chamfer_angle_wire(
-    input: &Solid,
+/// The reference face, distance and angle in radians, if they are the same along the wire.
+fn angle_request(
+    input: &impl Input,
     selected: &[(Edge, ChamferParameters)],
-) -> Result<BlendResult, truck_base::diagnostics::Diagnostic> {
-    use truck_base::diagnostics::{Code, Diagnostic};
-    let unsupported = || {
-        Diagnostic::new(
-            Code::UnsupportedTopology,
-            "chamfer_solid_along_wire_angle",
-            "validate_wire",
-        )
-    };
-    let edges: Vec<_> = selected.iter().map(|(edge, _)| edge.clone()).collect();
-    let wire = as_wire(&edges).ok_or_else(unsupported)?;
+    wire: &Wire,
+) -> Option<(FaceID, f64, f64)> {
     let mut request: Option<(f64, f64, bool, FaceID)> = None;
     for (edge, parameters) in selected {
         let ChamferParameters::Angle {
@@ -933,34 +942,91 @@ fn chamfer_angle_wire(
             reference,
         } = *parameters
         else {
-            return Err(unsupported());
+            return None;
         };
-        let face = input
-            .face_iter()
-            .find(|f| f.id() == reference)
-            .ok_or_else(unsupported)?;
-        let boundary = face
-            .edge_iter()
-            .find(|e| e.id() == edge.id())
-            .ok_or_else(unsupported)?;
-        let oriented = wire
-            .iter()
-            .find(|e| e.id() == edge.id())
-            .ok_or_else(unsupported)?;
+        let face = input.face_iter().find(|f| f.id() == reference)?;
+        let boundary = face.edge_iter().find(|e| e.id() == edge.id())?;
+        let oriented = wire.iter().find(|e| e.id() == edge.id())?;
         let side = boundary.front() != oriented.front();
         if let Some((d, angle, previous, _)) = request {
             if (distance - d).abs() > 1e-12 * d
                 || (radians - angle).abs() > 1e-12 * angle
                 || side != previous
             {
-                return Err(unsupported());
+                return None;
             }
         } else {
             request = Some((distance, radians, side, reference));
         }
     }
-    let (distance, radians, _, reference) = request.ok_or_else(unsupported)?;
+    request.map(|(distance, radians, _, reference)| (reference, distance, radians))
+}
+
+fn chamfer_angle_wire(
+    input: &Solid,
+    selected: &[(Edge, ChamferParameters)],
+) -> Result<BlendResult, truck_base::diagnostics::Diagnostic> {
+    use truck_base::diagnostics::{Code, Diagnostic};
+    let edges: Vec<_> = selected.iter().map(|(edge, _)| edge.clone()).collect();
+    let request = as_wire(&edges).and_then(|wire| {
+        let request = angle_request(input, selected, &wire)?;
+        Some((wire, request))
+    });
+    let (wire, (reference, distance, radians)) = request.ok_or_else(|| {
+        Diagnostic::new(
+            Code::UnsupportedTopology,
+            "chamfer_solid_along_wire_angle",
+            "validate_wire",
+        )
+    })?;
     try_chamfer_solid_along_wire_angle(input, &wire, reference, distance, Rad(radians), TOL)
+}
+
+/// The edges with constant distances, first the one on the first face of the input that holds them.
+fn assignments(selected: &[(Edge, ChamferParameters)]) -> Vec<(EdgeID, [f64; 2])> {
+    let distances = |(edge, parameters): &(Edge, ChamferParameters)| match parameters {
+        ChamferParameters::Distances(distances) => Some((edge.id(), *distances)),
+        ChamferParameters::Angle { .. } => None,
+    };
+    selected.iter().filter_map(distances).collect()
+}
+
+/// Whether the captured distances are chords in normal sections of curved supports.
+fn measures_normal_sections(input: &impl Input, selection: &[Value], edges: &[Edge]) -> bool {
+    selection.iter().all(|s| s["mode"] == "two-distances")
+        && edges.iter().all(|edge| {
+            longitudinal_cylinders(input, edge).is_none()
+                && input.face_iter().any(|face| {
+                    face.edge_iter().any(|e| e.id() == edge.id())
+                        && face.oriented_surface().elementary().is_none()
+                })
+        })
+}
+
+/// The distances along and against the wire, if they are the same for all its edges.
+fn wire_distances(
+    input: &impl Input,
+    wire: &Wire,
+    assignments: &[(EdgeID, [f64; 2])],
+) -> Option<[f64; 2]> {
+    let ordered: Vec<_> = wire
+        .iter()
+        .map(|edge| {
+            let mut distances = assignments.iter().find(|(id, _)| *id == edge.id())?.1;
+            let boundary = input
+                .face_iter()
+                .find_map(|face| face.edge_iter().find(|e| e.id() == edge.id()))?;
+            if boundary.front() != edge.front() {
+                distances.swap(0, 1);
+            }
+            Some(distances)
+        })
+        .collect::<Option<_>>()?;
+    let [d0, d1] = *ordered.first()?;
+    ordered
+        .iter()
+        .all(|d| (d[0] - d0).abs() <= 1e-12 * d0 && (d[1] - d1).abs() <= 1e-12 * d1)
+        .then_some([d0, d1])
 }
 
 #[cfg(test)]
@@ -982,7 +1048,7 @@ fn chamfer_distance_selection(
     })
 }
 
-fn fillet_contour_selection(input: &Solid, task: &Value) -> Result<Vec<(Edge, f64)>, Value> {
+fn fillet_contour_selection(input: &impl Input, task: &Value) -> Result<Vec<(Edge, f64)>, Value> {
     let invalid = |reason: &str| json!({"status":"harness-error","error":reason});
     let unsupported = |reason: &str| json!({"status":"unhandled-intent","reason":reason});
     let config = task["native_settings"]
@@ -1119,10 +1185,20 @@ fn replay(prefix: &str, stage: &Cell<&'static str>) -> Result<Value, String> {
     replay_with_preferences(prefix, stage, None)
 }
 
+#[cfg(test)]
 fn replay_with_preferences(
     prefix: &str,
     stage: &Cell<&'static str>,
     preference_path: Option<&str>,
+) -> Result<Value, String> {
+    replay_input(prefix, stage, preference_path, false)
+}
+
+fn replay_input(
+    prefix: &str,
+    stage: &Cell<&'static str>,
+    preference_path: Option<&str>,
+    shell: bool,
 ) -> Result<Value, String> {
     let task: Value = serde_json::from_str(
         &std::fs::read_to_string(format!("{prefix}.input.json")).map_err(|e| e.to_string())?,
@@ -1172,14 +1248,18 @@ fn replay_with_preferences(
             return Err("Preferences require chamfer".into());
         }
     }
-    let mut report = replay_task(
-        prefix,
-        stage,
-        &task,
-        schema,
-        step_tol,
-        preference_file.as_ref(),
-    )?;
+    let mut report = if shell {
+        replay_shell::replay(prefix, stage, &task, schema, step_tol)?
+    } else {
+        replay_task(
+            prefix,
+            stage,
+            &task,
+            schema,
+            step_tol,
+            preference_file.as_ref(),
+        )?
+    };
     report["explicit_corner_preferences"] = json!(preference_file.is_some());
     report["selection_scope"] = json!(scope);
     report["step_fitting_tolerance"] = json!(step_tol);
@@ -1272,45 +1352,86 @@ fn blend(
         .transpose()?
         .unwrap_or_default();
     let before = serde_json::to_string(&input.compress()).map_err(|e| e.to_string())?;
+    let Blended {
+        selected,
+        result,
+        attempt_errors,
+    } = match select_and_blend(stage, task, schema, &preferences, &input)? {
+        Ok(blended) => blended,
+        Err(report) => return Ok(report),
+    };
+    let unchanged =
+        before == serde_json::to_string(&input.compress()).map_err(|e| e.to_string())?;
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => {
+            return Ok(
+                json!({"status":"operation-failed","code":format!("{:?}",error.code),"error":error.to_string(),"input_unchanged":unchanged,"selected_edges":selected,"attempt_errors":attempt_errors}),
+            )
+        }
+    };
+    stage.set("mesh");
+    let mut mesh = result.solid.triangulation(TOL).to_polygon();
+    mesh.put_together_same_attrs(TOLERANCE)
+        .remove_degenerate_faces()
+        .remove_unused_attrs();
+    stage.set("step-export");
+    let prepared = prepare_for_step(&result.solid.compress(), step_tol);
+    if let Some(prepared) = &prepared {
+        let design = StepDesign::from_model(StepModel::from(prepared));
+        std::fs::write(
+            format!("{prefix}.truck.step"),
+            StepDisplay::new(Default::default(), design).to_string(),
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    stage.set("output-consistency");
+    Ok(
+        json!({"status":"operation-succeeded","input_unchanged":unchanged,
+        "geometry_consistent":result.solid.is_geometric_consistent(),
+        "mesh_closed":mesh.shell_condition()==ShellCondition::Closed,
+        "mesh_volume":mesh.volume(),"step_prepared":prepared.is_some(),"selected_edges":selected,"attempt_errors":attempt_errors}),
+    )
+}
+
+/// The outcome of the operation on a solid.
+struct Blended {
+    selected: usize,
+    result: Result<BlendResult, truck_base::diagnostics::Diagnostic>,
+    attempt_errors: Vec<Value>,
+}
+
+/// Blends the captured selection, or reports why it does not reach an operation.
+fn select_and_blend(
+    stage: &Cell<&'static str>,
+    task: &Value,
+    schema: u64,
+    preferences: &[ChamferCornerPreference],
+    input: &Solid,
+) -> Result<Result<Blended, Value>, String> {
     let selection = task["selection"].as_array().ok_or("Missing selection")?;
     let mut attempt_errors = Vec::new();
     let (ids, result) = if task["operation"] == "chamfer" {
         stage.set("physical-selection");
-        let selected = match chamfer_selection(&input, selection, schema == 2) {
+        let selected = match chamfer_selection(input, selection, schema == 2) {
             Ok(selected) => selected,
-            Err(report) => return Ok(report),
+            Err(report) => return Ok(Err(report)),
         };
         stage.set("blend");
         let angle_result = selected
             .iter()
             .any(|(_, parameters)| matches!(parameters, ChamferParameters::Angle { .. }))
-            .then(|| chamfer_angle_wire(&input, &selected));
-        let assignments: Vec<_> = selected
-            .iter()
-            .filter_map(|(e, parameters)| {
-                if let ChamferParameters::Distances(distances) = parameters {
-                    Some((e.id(), *distances))
-                } else {
-                    None
-                }
-            })
-            .collect();
+            .then(|| chamfer_angle_wire(input, &selected));
+        let assignments = assignments(&selected);
         let edges: Vec<_> = selected.into_iter().map(|(e, _)| e).collect();
         let ids: Vec<_> = edges.iter().map(|e| e.id()).collect();
         stage.set("blend");
-        let normal_section = selection.iter().all(|s| s["mode"] == "two-distances")
-            && edges.iter().all(|edge| {
-                longitudinal_cylinders(&input, edge).is_none()
-                    && input.face_iter().any(|face| {
-                        face.edge_iter().any(|e| e.id() == edge.id())
-                            && face.oriented_surface().elementary().is_none()
-                    })
-            });
+        let normal_section = measures_normal_sections(input, selection, &edges);
         let result = if !preferences.is_empty() {
             if assignments.len() != edges.len() {
                 return Err("Preferences require distance chamfers".into());
             }
-            try_chamfer_solid_edges_with_distances(&input, &assignments, &preferences, TOL)
+            try_chamfer_solid_edges_with_distances(input, &assignments, preferences, TOL)
         } else if let Some(result) = angle_result {
             result
         } else {
@@ -1321,35 +1442,16 @@ fn blend(
                     "validate_wire",
                 ))
             } else {
-                try_chamfer_solid_edges_with_distances(&input, &assignments, &[], TOL)
+                try_chamfer_solid_edges_with_distances(input, &assignments, &[], TOL)
             })
             .or_else(|error| {
                 if let Some(wire) = as_wire(&edges) {
-                    let ordered: Option<Vec<_>> = wire
-                        .iter()
-                        .map(|edge| {
-                            let mut distances =
-                                assignments.iter().find(|(id, _)| *id == edge.id())?.1;
-                            let boundary = input
-                                .face_iter()
-                                .find_map(|face| face.edge_iter().find(|e| e.id() == edge.id()))?;
-                            if boundary.front() != edge.front() {
-                                distances.swap(0, 1);
-                            }
-                            Some(distances)
-                        })
-                        .collect();
-                    if let Some(ordered) = ordered {
-                        let [d0, d1] = ordered[0];
-                        if ordered.iter().all(|d| {
-                            (d[0] - d0).abs() <= 1e-12 * d0 && (d[1] - d1).abs() <= 1e-12 * d1
-                        }) {
-                            return if normal_section {
-                                try_chamfer_solid_along_wire_chord(&input, &wire, d0, d1, TOL)
-                            } else {
-                                try_chamfer_solid_along_wire(&input, &wire, d0, d1, TOL)
-                            };
-                        }
+                    if let Some([d0, d1]) = wire_distances(input, &wire, &assignments) {
+                        return if normal_section {
+                            try_chamfer_solid_along_wire_chord(input, &wire, d0, d1, TOL)
+                        } else {
+                            try_chamfer_solid_along_wire(input, &wire, d0, d1, TOL)
+                        };
                     }
                 }
                 Err(error)
@@ -1359,9 +1461,9 @@ fn blend(
     } else {
         stage.set("physical-selection");
         let (edges, selected) = if schema == 3 {
-            let assignments = match fillet_contour_selection(&input, task) {
+            let assignments = match fillet_contour_selection(input, task) {
                 Ok(selected) => selected,
-                Err(report) => return Ok(report),
+                Err(report) => return Ok(Err(report)),
             };
             let selected = assignments
                 .iter()
@@ -1386,7 +1488,7 @@ fn blend(
                 if !chosen_radius.is_finite() || chosen_radius <= 0. {
                     return Err("Invalid captured radius".into());
                 }
-                match match_selection(&input, chosen) {
+                match match_selection(input, chosen) {
                     Ok(matched) => {
                         for edge in matched {
                             if let Some(previous) = radii.insert(edge.id(), chosen_radius) {
@@ -1401,7 +1503,9 @@ fn blend(
                             }
                         }
                     }
-                    Err(error) => return Ok(json!({"status":"selection-unmatched","error":error})),
+                    Err(error) => {
+                        return Ok(Err(json!({"status":"selection-unmatched","error":error})))
+                    }
                 }
             }
             (edges, selected)
@@ -1411,49 +1515,22 @@ fn blend(
         let equal = selected.iter().all(|&(_, r)| r == radius);
         stage.set("blend");
         let result = fillet_with_fallback(
-            try_fillet_solid_edges_with_radii(&input, &selected, TOL),
+            try_fillet_solid_edges_with_radii(input, &selected, TOL),
             || {
                 equal
                     .then(|| as_wire(&edges))
                     .flatten()
-                    .map(|wire| try_fillet_solid_along_wire(&input, &wire, radius, TOL))
+                    .map(|wire| try_fillet_solid_along_wire(input, &wire, radius, TOL))
             },
             &mut attempt_errors,
         );
         (ids, result)
     };
-    let unchanged =
-        before == serde_json::to_string(&input.compress()).map_err(|e| e.to_string())?;
-    let result = match result {
-        Ok(result) => result,
-        Err(error) => {
-            return Ok(
-                json!({"status":"operation-failed","code":format!("{:?}",error.code),"error":error.to_string(),"input_unchanged":unchanged,"selected_edges":ids.len(),"attempt_errors":attempt_errors}),
-            )
-        }
-    };
-    stage.set("mesh");
-    let mut mesh = result.solid.triangulation(TOL).to_polygon();
-    mesh.put_together_same_attrs(TOLERANCE)
-        .remove_degenerate_faces()
-        .remove_unused_attrs();
-    stage.set("step-export");
-    let prepared = prepare_for_step(&result.solid.compress(), step_tol);
-    if let Some(prepared) = &prepared {
-        let design = StepDesign::from_model(StepModel::from(prepared));
-        std::fs::write(
-            format!("{prefix}.truck.step"),
-            StepDisplay::new(Default::default(), design).to_string(),
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    stage.set("output-consistency");
-    Ok(
-        json!({"status":"operation-succeeded","input_unchanged":unchanged,
-        "geometry_consistent":result.solid.is_geometric_consistent(),
-        "mesh_closed":mesh.shell_condition()==ShellCondition::Closed,
-        "mesh_volume":mesh.volume(),"step_prepared":prepared.is_some(),"selected_edges":ids.len(),"attempt_errors":attempt_errors}),
-    )
+    Ok(Ok(Blended {
+        selected: ids.len(),
+        result,
+        attempt_errors,
+    }))
 }
 
 fn fillet_with_fallback<T>(
@@ -1474,13 +1551,14 @@ fn fillet_with_fallback<T>(
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let prefix = args
-        .next()
-        .expect("usage: replay_occt_blend captured-prefix [preferences.json]");
-    let preferences = args.next();
+    let usage = "usage: replay_occt_blend captured-prefix [preferences.json | --shell]";
+    let prefix = args.next().expect(usage);
+    let option = args.next();
+    let shell = option.as_deref() == Some("--shell");
+    let preferences = option.filter(|_| !shell);
     let stage = Cell::new("read-intent");
     let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        replay_with_preferences(&prefix, &stage, preferences.as_deref())
+        replay_input(&prefix, &stage, preferences.as_deref(), shell)
     })) {
         Ok(Ok(value)) => value,
         Ok(Err(error)) => json!({"status":"harness-error","error":error}),

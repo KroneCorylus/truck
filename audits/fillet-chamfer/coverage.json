@@ -810,7 +810,7 @@
         "distance-angle"
       ],
       "occt_scope": "Explicit distance and angle mode.",
-      "truck_scope": "The existing two-distance construction can express some equivalent planar chamfers after converting the intended angle and setback. That conversion, curved-support behavior and parametric edit semantics need validation; an AddDA-style method is unnecessary.",
+      "truck_scope": "A length on a reference face and an angle in the normal section are accepted along solid and shell chains, on convex and concave edges. The existing two-distance construction can express some equivalent planar chamfers after converting the intended angle and setback. That conversion, curved-support behavior and parametric edit semantics need validation; an AddDA-style method is unnecessary.",
       "evidence": [
         {
           "repo": "occt",
@@ -949,6 +949,18 @@
           "path": "truck-benchmarks/results/2026-10-22-angle-seams/REPORT.md",
           "find": "# Distance-angle contacts",
           "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/normal_section_angle.rs",
+          "find": "fn concave_edges_take_angles_too",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/shell_blends.rs",
+          "find": "fn an_angle_is_measured_on_the_side_of_its_reference",
+          "role": "test"
         }
       ],
       "required_outcome": "Produce a chamfer with the requested setback and angle, including non-right-angle supports, using any equivalent parameterization.",
@@ -972,7 +984,8 @@
         "At2ea838f2, projected conic sections unwrap periodic endpoints locally and preserve explicit bounded long arcs and reversal. Three parent failures plus long-arc guard;three scales,two solid variants,three native controls with independent material/contact/STEP/history/input checks.424shapeops/59replay/13capture tests,Clippy/smoke pass;unchanged102-test mesher evidence verified. Clean capture:438/408,no prior check regression. No parity upgrade.",
         "Ateea16d36, mixed disjoint chamfer components use the existing single-edge constructor when needed, preserving side orientation, remaining selections and earlier bevels. Three parent failures plus overlap guard;18positive/6negative variants,3native controls with independent material/contact/STEP/history/input checks.428shapeops/59replay/13capture tests,Clippy/smoke pass;unchanged102-test mesher evidence verified. Clean capture:441/411,all438prior records exact. No parity upgrade.",
         "At 354f3071, normal-section distance-angle contacts pass parent-failing geometry/replay tests:48 kernel and48 replay operations,15552 contact samples. Twelve native controls agree within6.8e-12 sampled distance.451shapeops/115stepio/65replay/13capture,Clippy/smoke pass. Clean capture:451/418;450 prior complete results unchanged. C1 still differs and E5 trimming fails;no parity upgrade.",
-        "At 9fa66393, distance-angle contacts cross tangent support seams under a shared planar cap. Two identical-source parent-failing regressions;6 kernel operations,594 contact samples,2 replay orientations.452shapeops/115stepio/66replay/13capture,Clippy/smoke pass. Clean capture:452/419;451 prior complete results unchanged. E5 passes limited comparisons;no parity upgrade."
+        "At 9fa66393, distance-angle contacts cross tangent support seams under a shared planar cap. Two identical-source parent-failing regressions;6 kernel operations,594 contact samples,2 replay orientations.452shapeops/115stepio/66replay/13capture,Clippy/smoke pass. Clean capture:452/419;451 prior complete results unchanged. E5 passes limited comparisons;no parity upgrade.",
+        "With the changes after 29007836, distance-angle chamfers build on concave edges, which used to fail at find_contact. Two regressions fail without the change. The 132 distance-angle captures of solids keep their results and STEP data exactly. No parity upgrade."
       ]
     },
     {
@@ -2182,7 +2195,7 @@
         "fillet"
       ],
       "occt_scope": "Shell input and explicit free-boundary endpoint state.",
-      "truck_scope": "Generic face and shell functions exist, while the app uses solid functions that require closed output. Two-face fillets that end on a free boundary build, but no test measures the result. The 96 shell captures are in scope and counted apart from the solids. They use 44 distinct input shapes: 94 captures start from 42 open shells and two from one closed shell each. The replay accepts only solids, so none has a result.",
+      "truck_scope": "Fillets of one radius and chamfers by two chords or by a length and an angle follow a tangent chain of an open shell that is closed or ends on the free boundary. Tests compare areas, contacts and end curves with values derived apart from the construction. The new faces are compared with the faces that share no vertex with them, and trimmed holes and the boundary of the result are checked. Seams that leave an inner vertex of the chain obliquely, some ends beside a neighboring edge, and corners of several selected edges are not supported. The app uses the functions for solids, which require closed output. The 96 shell captures are in scope and counted apart from the solids. They use 44 distinct input shapes: 94 captures start from 42 open shells and two from one closed shell each.",
       "evidence": [
         {
           "repo": "occt",
@@ -2201,9 +2214,96 @@
           "path": "truck-shapeops/src/fillet/modeling.rs",
           "find": "Solid::try_new",
           "role": "implementation"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/src/fillet/open_shell.rs",
+          "find": "pub fn try_fillet_shell_along_wire",
+          "role": "implementation"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/src/fillet/open_shell.rs",
+          "find": "pub fn try_chamfer_shell_along_wire",
+          "role": "implementation"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/shell_blends.rs",
+          "find": "fn blends_end_on_the_boundary_of_a_fold",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/shell_blends.rs",
+          "find": "fn slanted_ends_stay_in_the_plane_of_the_boundary",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/shell_blends.rs",
+          "find": "fn an_end_out_of_plane_continues_the_boundary_smoothly",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/shell_blends.rs",
+          "find": "fn a_closed_wire_leaves_the_boundary_alone",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/shell_blends.rs",
+          "find": "fn an_angle_is_measured_on_the_side_of_its_reference",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/shell_blends.rs",
+          "find": "fn only_turns_below_the_tolerance_count_as_tangent",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/shell_blends.rs",
+          "find": "fn blends_do_not_cut_into_other_faces",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-stepio/tests/import_repair.rs",
+          "find": "fn free_edges_are_projected_onto_their_support",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-stepio/tests/import_repair.rs",
+          "find": "fn shell_repairs_beyond_the_budget_are_refused",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "audits/fillet-chamfer/capture/README.md",
+          "find": "## Shells",
+          "role": "replay-report"
+        },
+        {
+          "repo": "truck",
+          "path": "audits/fillet-chamfer/capture/test_replay_shells.py",
+          "find": "class RunTests",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "audits/fillet-chamfer/capture/test_compare_shells.cpp",
+          "find": "a split wall is one support",
+          "role": "test"
         }
       ],
-      "required_outcome": "Blend open-shell edges and terminate correctly on free boundaries for surface-modeling tasks."
+      "required_outcome": "Blend open-shell edges and terminate correctly on free boundaries for surface-modeling tasks.",
+      "verification": [
+        "The shell replay of 2026-12-31, with the changes after 29007836, covers all 96 shell captures apart from the 560 solids. 32 build and 15 pass the shell comparison: valid shells with equal boundary loops, areas within 0.001 times the edge length, and sampled two-way distances of surfaces and free boundaries within 0.001. The kernel refuses 36, the replay refuses the selections of 18, and 10 inputs are not imported. Of the 17 that build and do not pass, 11 differ by 1.1e-3 to 2.1e-2 only along the curve across a free end. The other six are A7 (3), whose OCCT chords vary from 0.055 to 0.108 for a requested 0.08, blend/simple J7, whose STEP input is 180 away from the native one, and R2 and U9. There sampled points of OCCT's rounds miss the rolling ball by up to 0.084 and 4.4, and Truck's by up to 2.7e-4 and 4e-6. The distances are samples and no bounds, and chamfers have no such check. No parity upgrade."
+      ]
     },
     {
       "id": "J01",
@@ -2759,7 +2859,7 @@
         "fillet"
       ],
       "occt_scope": "Constrained patch filling after intersection of blend strips.",
-      "truck_scope": "At corners of three edges the ball also rolls between cylinder walls, cones, an ellipsoid and a closed spline wall: two selected edges beside an unselected one meet in a crease, three of one sense close with part of a sphere, and a selected edge of the opposite sense is rounded first. Corners of more than three faces with a curved support are unsupported or unverified. Chamfers on smooth spline supports may meet at convex trivalent corners with at most two selected edges.",
+      "truck_scope": "At corners of three edges the ball also rolls between cylinder walls, cones, an ellipsoid and a closed spline wall: two selected edges beside an unselected one meet in a crease, three of one sense close with part of a sphere, and a selected edge of the opposite sense is rounded first. Faces that a seam splits at a vertex of the wire are treated as one where they share a plane, cylinder, cone, sphere or torus, and are trimmed at their seams again. Other corners of more than three faces with a curved support are unsupported or unverified. Chamfers on smooth spline supports may meet at convex trivalent corners with at most two selected edges.",
       "evidence": [
         {
           "repo": "occt",
@@ -2856,6 +2956,30 @@
           "path": "truck-shapeops/tests/rolled_corners.rs",
           "find": "fn rounds_meet_on_the_seam_of_a_closed_wall",
           "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/src/fillet/split_supports.rs",
+          "find": "fn join(shell: &Shell, wire: &Wire)",
+          "role": "implementation"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/split_supports.rs",
+          "find": "fn a_boss_across_a_round_keeps_its_ball_and_its_seams",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/split_supports.rs",
+          "find": "fn a_ball_crosses_skewed_seams_of_a_flat_support",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/split_supports.rs",
+          "find": "fn a_straight_contact_meets_one_curved_seam_twice",
+          "role": "test"
         }
       ],
       "required_outcome": "Close multi-blend corners on general curved supports with valid contact and continuity, independent of patch construction method.",
@@ -2869,7 +2993,9 @@
         "At 98af2566, three-edge sphere/two-plane corners use exact spherical and toroidal surfaces with remote planar trims. Two identical-source parent-failing regressions; 36 procedural operations, nine rejections, six normalized imported selections and three original-scale replays. 465 shapeops/119 STEP/73 replay/13 capture, Clippy/smoke and native checks pass. Clean capture 473/437: D5/D9/E4 construct, only D5 gains a limited pass; all 470 prior successes exactly unchanged. D9/E4 reference and integration discrepancies remain explicit.",
         "At 67ac586b, three-edge cone/two-plane corners use an exact sphere, cap tori and fitted hyperbolic-center rounds with remote planar trims. Two identical-source parent-failing regressions; 48 procedural operations, eight rejections, eight normalized imported selections and four original-scale replays. 467 shapeops/119 STEP/74 replay/13 capture, Clippy/smoke and native checks pass. Clean capture 477/437: C2/C6/C8/D1 construct, all four remain comparison discrepancies; all 473 prior successes exactly unchanged. Native corner discrepancies remain explicit.",
         "At 066b4880, three-edge torus/two-plane convex corners use an exact sphere, cap tori and fitted minor-angle rolling contacts with remote planar trims. Two identical-source parent-failing regressions;36proceduraloperations,7rejections,6normalized imported selections and3original-scale replays.469shapeops/119STEP/75replay/13capture,Clippy/smoke andnativechecks pass. Clean capture 480/437: E6/E8/F3 construct, allremaincomparison discrepancies; all477prior successes exactlyunchanged. NonconvexF3material independentlyintegrated; F1mixedjunction remainsunsupported.",
-        "The release replay of 2026-12-31, with the changes after 641434c6, covers all 648 exact-knot captures. Of the 560 solids, 553 build and 490 pass the limited comparison, up from 541 and 482. blend/simple H3, H5 and I8, bug25657_1 and bug30940_2, 4, 5 and 6 are new passes. H9 and I4 build but do not pass, at 1.31 and 0.40 from OCCT, whose corner patches leave the rolling ball by up to 8.2 and 10.0 at sampled points. Truck's rounds follow it within 1.2e-5 there. That check covers the faces and not where they are trimmed. blend/complex/G9 capture 002 and blend/simple/X1 capture 002 still fail."
+        "The release replay of 2026-12-31, with the changes after 641434c6, covers all 648 exact-knot captures. Of the 560 solids, 553 build and 490 pass the limited comparison, up from 541 and 482. blend/simple H3, H5 and I8, bug25657_1 and bug30940_2, 4, 5 and 6 are new passes. H9 and I4 build but do not pass, at 1.31 and 0.40 from OCCT, whose corner patches leave the rolling ball by up to 8.2 and 10.0 at sampled points. Truck's rounds follow it within 1.2e-5 there. That check covers the faces and not where they are trimmed. blend/complex/G9 capture 002 and blend/simple/X1 capture 002 still fail.",
+        "Since that replay, with the changes after 29007836, blend/complex/G9 capture 002 builds a valid single solid and does not pass, at 0.030 from OCCT. At 225 sampled points of the round Truck is within 1.8e-5 of the rolling ball and OCCT within 0.080. Its regression compares the volume with a separate numerical estimate of the filled space. No parity upgrade.",
+        "A second release replay on 2026-12-31, with the changes after 29007836, covers all 648 exact-knot captures. Of the 560 solids, 555 build and 490 pass the limited comparison. The two new builds are blend/complex/G9 capture 002 and blend/simple/X1 capture 002; neither passes. The other 553 have the same results and, apart from the file header, the same STEP data as before. The five failures are the tied chamfer corners. The comparison samples both surfaces and does not bound the largest distance between them. The 88 captures without a solid are not in these counts. No parity upgrade."
       ]
     },
     {
@@ -2881,7 +3007,7 @@
         "degenerate"
       ],
       "occt_scope": "Singular corners and degenerate boundaries are explicitly represented.",
-      "truck_scope": "Equal-radius sequential rims on perpendicular planar and analytic cylindrical walls support collapsed spherical contacts, including representation-proven procedural cylinders and closed contours. Mixed collapsing/regular convex cylindrical corners retain exact spherical/torus support. Nearly equal radii leave a short arc or a single vertex on the cap where the ball reaches the whole corner within TOLERANCE. Full cap consumption is rejected with BlendConstructionFailed, and folded offsets remain unsupported. Rounds that meet at a corner may have contacts that run past the apex of a cone or through the pole of an ellipsoid.",
+      "truck_scope": "Equal-radius sequential rims on perpendicular planar and analytic cylindrical walls support collapsed spherical contacts, including representation-proven procedural cylinders and closed contours. Mixed collapsing/regular convex cylindrical corners retain exact spherical/torus support. Nearly equal radii leave a short arc or a single vertex on the cap where the ball reaches the whole corner within TOLERANCE. Full cap consumption is rejected with BlendConstructionFailed, and folded offsets are supported only at the corners described in D04. Rounds that meet at a corner may have contacts that run past the apex of a cone or through the pole of an ellipsoid.",
       "evidence": [
         {
           "repo": "occt",
@@ -3014,7 +3140,7 @@
         "self-intersection"
       ],
       "occt_scope": "Twisted-surface state and walking checks; failure remains possible.",
-      "truck_scope": "Regular-contact checks reject folded offsets. Rib patch overlap is rejected. No general recovery construction established.",
+      "truck_scope": "Regular-contact checks reject folded offsets. Rib patch overlap is rejected. A rim past an arc tighter than the ball folds into a crease and keeps a wedge of a torus, if the arc is convex, joins two planar walls and the cap is perpendicular to them. Other folds are rejected, such as those beside a curved wall, on a cone or at the open end of a chain. So is a fold whose radii differ by less than about 2e-6 of the ball's, if the chord that replaces its crease for STEP is 1e-6 or more off. That takes a ball radius above about 2e6. No general recovery construction established.",
       "evidence": [
         {
           "repo": "occt",
@@ -3030,12 +3156,51 @@
         },
         {
           "repo": "truck",
+          "path": "truck-shapeops/src/fillet/collapsed_contacts.rs",
+          "find": "fn crease(",
+          "role": "implementation"
+        },
+        {
+          "repo": "truck",
           "path": "truck-shapeops/src/fillet/additive.rs",
           "find": "if overlap(axis)",
           "role": "implementation"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/folded_corners.rs",
+          "find": "fn tight_corners_of_a_rim_fold_into_creases",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/folded_corners.rs",
+          "find": "fn folds_hold_from_nearly_equal_radii_to_nearly_sharp_corners",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/folded_corners.rs",
+          "find": "fn an_open_rim_folds_at_its_corner",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/folded_corners.rs",
+          "find": "fn folds_without_room_are_rejected",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/folded_corners.rs",
+          "find": "fn creases_are_on_both_balls_in_models_of_any_size",
+          "role": "test"
         }
       ],
-      "required_outcome": "Produce a valid result where one exists as offsets fold or blend patches meet; reliably reject invalid or self-intersecting outcomes."
+      "required_outcome": "Produce a valid result where one exists as offsets fold or blend patches meet; reliably reject invalid or self-intersecting outcomes.",
+      "verification": [
+        "With the changes after 29007836, blend/simple/X1 capture 002 builds a valid single solid and does not pass, at 0.60 from OCCT. The volume of Truck's result agrees within 1e-7 (absolute) with 1031070.52157, the input less an integral over its level sections. OCCT's is 57.7 smaller. Volume alone does not locate the surface. The regression also checks both ends of the crease. In the full replay in J07 it builds and is at the same distance. No parity upgrade."
+      ]
     },
     {
       "id": "D05",
@@ -3173,7 +3338,7 @@
         "self-intersection"
       ],
       "occt_scope": "Local walking and topology construction do not establish universal collision correctness.",
-      "truck_scope": "Every public solid fillet and chamfer compares its new faces, as meshes at the requested tolerance, with the faces that share no vertex with them, including pockets, cavities and islands. It rejects a blend that crosses one, removes all the material around a cavity, fills the space around an island, or trims a planar or curved wall past a hole. Faces that share a vertex with the new one, holes in a curved wall whose outer loop does not close in the surface parameters (such as an unsplit cylinder) and the generic shell functions are unchecked, and there is no global self-intersection check.",
+      "truck_scope": "Every public solid fillet and chamfer compares its new faces, as meshes at the requested tolerance, with the faces that share no vertex with them, including pockets, cavities and islands. It rejects a blend that crosses one, removes all the material around a cavity, fills the space around an island, or trims a planar or curved wall past a hole. Faces that share a vertex with the new one, holes in a curved wall whose outer loop does not close in the surface parameters (such as an unsplit cylinder) and the generic shell functions are unchecked. The functions for open shells in `open_shell.rs` make the same comparison with the same limits. There is no global self-intersection check.",
       "evidence": [
         {
           "repo": "occt",

@@ -3,10 +3,10 @@
 //! The cap contact of such a corner is an arc of the radius difference: a real edge, a point
 //! below the kernel tolerance, or a fold. Expected shapes come from the profile coordinates
 //! alone. The removed material follows from the inner parallel curves of a tangent convex
-//! profile, `A(d) = A - P d + π d²`, integrated over the height of the round.
+//! profile, `A(d) = A - P d + π d²`, integrated over the height of the round. Folded corners
+//! keep more, as their parallel curves end where the sides cross.
 mod common;
 use std::f64::consts::PI;
-use truck_base::diagnostics::Code;
 use truck_meshalgo::prelude::*;
 use truck_modeling::*;
 use truck_shapeops::fillet::{
@@ -62,16 +62,33 @@ impl Oracle {
         (area, perimeter)
     }
 
+    /// The turn and radius of every corner that the ball leaves before it reaches the wall.
+    fn folds(&self, radius: f64) -> impl Iterator<Item = (f64, f64)> + '_ {
+        self.corners
+            .iter()
+            .enumerate()
+            .filter_map(move |(i, &(_, r))| {
+                let [n0, n1] = self.normals(i);
+                let turn = n0.angle(n1).0;
+                let gap = (radius - r) * (1. / (turn / 2.).cos() - 1.);
+                (gap > TOLERANCE).then_some((turn, r))
+            })
+    }
+
     fn cap_area(&self, radius: f64) -> f64 {
         let (area, perimeter) = self.area_and_perimeter();
-        area - perimeter * radius + PI * radius * radius
+        let folds = self.folds(radius);
+        let kept = folds.map(|(turn, r)| ((turn / 2.).tan() - turn / 2.) * (radius - r).powi(2));
+        area - perimeter * radius + PI * radius * radius + kept.sum::<f64>()
     }
 
     fn volume(&self, height: f64, radius: f64, rims: f64) -> f64 {
         let (area, perimeter) = self.area_and_perimeter();
         let removed =
             perimeter * radius.powi(2) * (1. - PI / 4.) - PI * radius.powi(3) * (5. / 3. - PI / 2.);
-        area * height - rims * removed
+        let folds = self.folds(radius);
+        let kept = folds.map(|(turn, r)| common::blend::kept_by_fold(turn, r, radius));
+        area * height - rims * (removed - kept.sum::<f64>())
     }
 
     /// Distance in plan from `p` to the closest centre of a ball touching the profile.
@@ -101,9 +118,21 @@ impl Oracle {
                 let [n0, n1] = self.normals(i);
                 let q = p - center;
                 let turns = n0.cross(q).z >= 0. && q.cross(n1).z >= 0.;
+                let folds = self.folds(radius).any(|(_, folded)| folded == r);
+                // From a folded corner to the crossing, each side has its own ball where it is the
+                // closer one.
+                let before_crossing = {
+                    let up = Vector3::unit_z();
+                    let depths = [n0, n1].map(|n| r - q.dot(n));
+                    let near = usize::from(depths[1] < depths[0]);
+                    let along = q.dot([n0.cross(up), up.cross(n1)][near]);
+                    let reach = (radius - r) * (n0.angle(n1) / 2.).tan();
+                    (folds && 0. <= along && along <= reach).then(|| (depths[near] - radius).abs())
+                };
                 [
                     Some(p.distance(a + (b - a) * t)),
-                    (turns && r > radius).then(|| (q.magnitude() - (r - radius)).abs()),
+                    (turns && (folds || r > radius)).then(|| (q.magnitude() - (r - radius)).abs()),
+                    before_crossing,
                 ]
             })
             .flatten()
@@ -338,8 +367,9 @@ fn corners_slightly_larger_than_the_fillet_keep_their_exact_contact() {
 
 #[test]
 fn slightly_smaller_corners_collapse_until_the_ball_leaves_the_wall() {
-    // At this corner the ball ends 0.68 times the radius difference away from the wall.
-    for (difference, supported) in [
+    // At this corner the ball ends 0.68 times the radius difference away from the wall. Beyond
+    // `TOLERANCE` the sphere splits into a wedge of a torus and a crease between both sides.
+    for (difference, collapsed) in [
         (1e-9, true),
         (1e-7, true),
         (5e-7, true),
@@ -354,13 +384,19 @@ fn slightly_smaller_corners_collapse_until_the_ball_leaves_the_wall() {
         let solid = prism(&profile, 40.);
         let wire = rim(&solid, 40.);
         let before = serde_json::to_string(&solid.compress()).unwrap();
-        let result = try_fillet_solid_along_wire(&solid, &wire, 10., 5e-5);
-        assert_eq!(gap <= TOLERANCE, supported, "gap {gap:e}");
-        match result {
-            Ok(result) if supported => check(&result, &profile, 40., 10., &[40.], 5e-5),
-            Err(error) if !supported => assert_eq!(error.code, Code::BlendConstructionFailed),
-            other => panic!("{difference:e}: {:?}", other.map(|_| ())),
-        }
+        let result = try_fillet_solid_along_wire(&solid, &wire, 10., 5e-5)
+            .unwrap_or_else(|e| panic!("{difference:e}: {e}"));
+        assert_eq!(gap <= TOLERANCE, collapsed, "gap {gap:e}");
+        let corners: Vec<_> = (result.generated_faces.iter())
+            .filter(|face| face.boundaries()[0].len() == 3)
+            .map(|face| face.oriented_surface().elementary().unwrap())
+            .collect();
+        let [(corner, true)] = corners[..] else {
+            panic!("{difference:e}: {corners:?}");
+        };
+        assert_eq!(matches!(corner, Elementary::Sphere { .. }), collapsed);
+        assert_eq!(matches!(corner, Elementary::Torus { .. }), !collapsed);
+        check(&result, &profile, 40., 10., &[40.], 5e-5);
         assert_eq!(before, serde_json::to_string(&solid.compress()).unwrap());
     }
 }

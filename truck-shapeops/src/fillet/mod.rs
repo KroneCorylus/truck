@@ -526,7 +526,11 @@ pub(crate) mod planar;
 mod planar_edge;
 mod planar_fillet;
 mod projected_section;
+mod split_supports;
 pub use edges::{fillet_edges, try_fillet_edges};
+
+mod open_shell;
+pub use open_shell::{try_chamfer_shell_along_wire, try_fillet_shell_along_wire, ChamferSize};
 
 mod modeling;
 pub use modeling::{

@@ -1,8 +1,8 @@
 //! Rims whose cap contact is short beside its coordinates.
 //!
-//! Between planes and cylinders such a contact has an exact construction. A cone, or a chain
-//! ending on a curved rim, has none and is fitted, wherever the solid lies. The expected
-//! volumes and ball centres come from the dimensions alone.
+//! Between planes and cylinders such a contact has an exact construction, also where it folds. A
+//! cone, or a chain ending on a curved rim, has none and is fitted, wherever the solid lies. The
+//! expected volumes and ball centres come from the dimensions alone.
 mod common;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
 use truck_base::diagnostics::Code;
@@ -298,9 +298,43 @@ fn near_equal_corners_stay_exact_wherever_the_plate_lies() {
     }
 }
 
+/// Past the corner radius, the rounds of two sides meet in a crease before their corner.
+#[test]
+fn folded_rims_are_exact_wherever_the_plate_lies() {
+    let (solid, rim) = plate();
+    let [w, d, h] = PLATE;
+    for (i, placement) in placements().into_iter().enumerate() {
+        for gap in [-1e-5, -1e-4, -1e-2, -0.5] {
+            let radius = CORNER - gap;
+            let result = fillet(&solid, &rim, placement, radius)
+                .unwrap_or_else(|e| panic!("gap {gap:e} at placement {i}: {e:?}"));
+            assert_eq!(fitted(&result), 0, "gap {gap:e} at placement {i}");
+            let sides = 2. * (w + d - 4. * CORNER);
+            let corner =
+                corner_volume(radius) - common::blend::kept_by_fold(FRAC_PI_2, CORNER, radius);
+            let volume = plate_volume() - sides * section(radius, radius) - 4. * corner;
+            check(&result, placement, volume, radius, |p| {
+                // The plate is symmetric, so every corner stands for the one at the origin.
+                let (x, y) = (p.x.min(w - p.x), p.y.min(d - p.y));
+                let plan = match (x < CORNER, y < CORNER) {
+                    (true, true) => (x - CORNER).hypot(y - CORNER) + radius - CORNER,
+                    _ => f64::INFINITY,
+                };
+                let sides =
+                    [(x, y), (y, x)]
+                        .map(|(depth, along)| if along < CORNER { f64::INFINITY } else { depth });
+                let nearest = sides
+                    .into_iter()
+                    .fold(plan, |plan, x| plan.min((radius - x).abs()));
+                nearest.hypot(p.z - (h - radius))
+            });
+        }
+    }
+}
+
 /// A larger ball folds the contact over itself. Falling back to a fit must not accept it.
 #[test]
-fn folded_contacts_are_rejected_wherever_the_solid_lies() {
+fn folds_without_an_exact_form_are_rejected_wherever_the_solid_lies() {
     let ((cone, cap), (plate, rim)) = (cone(), plate());
     let chain = open_chain(&rim);
     for (i, placement) in placements().into_iter().enumerate() {
@@ -308,7 +342,6 @@ fn folded_contacts_are_rejected_wherever_the_solid_lies() {
             for (name, solid, wire, radius) in [
                 ("cone", &cone, &cap, cone_ball(gap)),
                 ("chain", &plate, &chain, CORNER - gap),
-                ("rim", &plate, &rim, CORNER - gap),
             ] {
                 let result = fillet(solid, wire, placement, radius);
                 assert_eq!(

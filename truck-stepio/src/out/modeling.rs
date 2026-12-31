@@ -2,7 +2,7 @@
 
 use truck_geometry::prelude::*;
 use truck_modeling::{Curve, Elementary, Surface};
-use truck_topology::compress::CompressedSolid;
+use truck_topology::compress::{CompressedShell, CompressedSolid};
 
 mod boundary;
 use boundary::BoundaryCertificate;
@@ -36,35 +36,45 @@ pub fn prepare_for_step(
     solid: &CompressedSolid<Point3, Curve, Surface>,
     tol: f64,
 ) -> Option<CompressedSolid<Point3, Curve, Surface>> {
+    let shells = solid.boundaries.iter();
+    let boundaries = shells.map(|shell| prepare_shell_for_step(shell, tol));
+    Some(CompressedSolid {
+        boundaries: boundaries.collect::<Option<_>>()?,
+    })
+}
+
+/// [`prepare_for_step`] for a shell, which may be open.
+pub fn prepare_shell_for_step(
+    shell: &CompressedShell<Point3, Curve, Surface>,
+    tol: f64,
+) -> Option<CompressedShell<Point3, Curve, Surface>> {
     if !tol.is_finite() || tol <= 0.0 {
         return None;
     }
-    let mut prepared =
-        solid.try_mapped(|p| Some(*p), |c| prepare_curve(c, tol), |s| Some(s.clone()))?;
-    for shell in &mut prepared.boundaries {
-        for face in &mut shell.faces {
-            let curves: Vec<_> = face
-                .boundaries
-                .iter()
-                .flatten()
-                .map(|edge| &shell.edges[edge.index].curve)
-                .collect();
-            face.surface = prepare_surface(&face.surface, &curves, tol)?;
-            let [boundary] = face.boundaries.as_slice() else {
-                continue;
-            };
-            let [a, b, c] = boundary.as_slice() else {
-                continue;
-            };
-            if let Some(surface) = spherical_octant(
-                &face.surface,
-                [a, b, c].map(|edge| &shell.edges[edge.index].curve),
-            ) {
-                face.surface = surface;
-            }
+    let mut shell =
+        shell.try_mapped(|p| Some(*p), |c| prepare_curve(c, tol), |s| Some(s.clone()))?;
+    for face in &mut shell.faces {
+        let curves: Vec<_> = face
+            .boundaries
+            .iter()
+            .flatten()
+            .map(|edge| &shell.edges[edge.index].curve)
+            .collect();
+        face.surface = prepare_surface(&face.surface, &curves, tol)?;
+        let [boundary] = face.boundaries.as_slice() else {
+            continue;
+        };
+        let [a, b, c] = boundary.as_slice() else {
+            continue;
+        };
+        if let Some(surface) = spherical_octant(
+            &face.surface,
+            [a, b, c].map(|edge| &shell.edges[edge.index].curve),
+        ) {
+            face.surface = surface;
         }
     }
-    Some(prepared)
+    Some(shell)
 }
 
 fn spherical_octant(surface: &Surface, curves: [&Curve; 3]) -> Option<Surface> {

@@ -1,0 +1,450 @@
+//! Blends on shells that need not be closed.
+use super::chamfer::{interpolate, ChainSections, ContactExtent, DistanceMode};
+use super::*;
+use std::ops::Bound;
+use std::result::Result;
+use truck_base::diagnostics::{validate_tolerance, Code, Diagnostic};
+use truck_modeling::{Rad, Surface};
+use truck_topology::shell::ShellCondition;
+
+type Shell = truck_modeling::Shell;
+type Wire = truck_modeling::Wire;
+
+/// Boundary edges whose directions leave their common plane by less than this sine lie in it.
+const PLANAR_END: f64 = 0.01;
+
+/// Whether a chain between the faces `sides` ends at `vertex` on the free boundary of an open
+/// shell, which leaves the chain through `edges`.
+pub(super) fn ends_on_boundary<C, S>(
+    shell: &truck_topology::Shell<Point3, C, S>,
+    sides: [usize; 2],
+    vertex: &Vertex<Point3>,
+    edges: [&Edge<Point3, C>; 2],
+) -> bool {
+    let uses = |id| shell.edge_iter().filter(|edge| edge.id() == id).count();
+    sides[0] != sides[1]
+        && edges[0].id() != edges[1].id()
+        && edges.iter().all(|edge| uses(edge.id()) == 1)
+        && shell
+            .iter()
+            .enumerate()
+            .all(|(i, face)| sides.contains(&i) || face.vertex_iter().all(|v| v != *vertex))
+}
+
+/// The vertex of a blend on a free boundary, its parameters on the blend and the boundary edge
+/// kept there.
+type FreeEnd<'a, C> = (&'a Vertex<Point3>, (f64, f64), &'a Edge<Point3, C>);
+
+/// The edge that closes `blend` on a free boundary, from side 0 to side 1.
+///
+/// As in OCCT, a boundary that lies in a plane at both vertices stays in that plane. Otherwise the
+/// new edge continues both boundary edges with their tangents, or is straight in the parameters
+/// of the blend if that would leave it.
+pub(super) fn free_end_edge<C, S>(blend: &S, ends: [FreeEnd<'_, C>; 2]) -> Option<Edge<Point3, C>>
+where
+    C: ParametricCurve3D + BoundedCurve,
+    S: ParametricSurface3D + SearchParameter<D2, Point = Point3> + Clone,
+    PCurve<BSplineCurve<Point2>, S>: ToSameGeometry<C>, {
+    let mut uvs = [Point2::origin(); 2];
+    let mut tangents = [Vector3::zero(); 2];
+    let chord = (ends[1].0.point() - ends[0].0.point()).normalize();
+    for (side, (vertex, hint, edge)) in ends.into_iter().enumerate() {
+        uvs[side] = blend
+            .search_parameter(vertex.point(), Some(hint), 100)?
+            .into();
+        let curve = edge.curve();
+        let (a, b) = curve.range_tuple();
+        let t = if edge.absolute_front() == vertex {
+            a
+        } else if edge.absolute_back() == vertex {
+            b
+        } else {
+            return None;
+        };
+        tangents[side] = curve.der(t).normalize();
+    }
+    if !chord.is_finite() || !tangents.iter().all(|t| t.is_finite()) {
+        return None;
+    }
+    let normals = tangents.map(|tangent| tangent.cross(chord));
+    let (normal, other) = if normals[0].magnitude2() >= normals[1].magnitude2() {
+        (normals[0], tangents[1])
+    } else {
+        (normals[1], tangents[0])
+    };
+    let planar = !normal.so_small() && normal.normalize().dot(other).abs() < PLANAR_END;
+    let curve = planar
+        .then(|| planar_section(blend, uvs, normal.normalize()))
+        .flatten()
+        .or_else(|| {
+            let curve = tangent_curve(blend, uvs, tangents)?;
+            let (us, vs) = blend.parameter_range();
+            let inside = |p: &Point2| contains(us, p.x) && contains(vs, p.y);
+            Some(match curve.control_points().iter().all(inside) {
+                true => curve,
+                false => BSplineCurve::new(KnotVec::bezier_knot(1), uvs.to_vec()),
+            })
+        })?;
+    let curve = PCurve::new(curve, blend.clone()).to_same_geometry();
+    Some(Edge::new(ends[0].0, ends[1].0, curve))
+}
+
+fn contains((start, end): ParameterRange, t: f64) -> bool {
+    let from_start = match start {
+        Bound::Included(a) | Bound::Excluded(a) => a - TOLERANCE <= t,
+        Bound::Unbounded => true,
+    };
+    let to_end = match end {
+        Bound::Included(b) | Bound::Excluded(b) => t <= b + TOLERANCE,
+        Bound::Unbounded => true,
+    };
+    from_start && to_end
+}
+
+/// The section of `blend` through the points at `uvs` with a plane that contains both.
+fn planar_section<S>(blend: &S, uvs: [Point2; 2], normal: Vector3) -> Option<BSplineCurve<Point2>>
+where S: ParametricSurface3D {
+    let origin = blend.subs(uvs[0].x, uvs[0].y);
+    let height = |uv: Point2| (blend.subs(uv.x, uv.y) - origin).dot(normal);
+    let station = |w: f64| {
+        let mut uv = uvs[0] + (uvs[1] - uvs[0]) * w;
+        for _ in 0..32 {
+            let distance = height(uv);
+            if !distance.is_finite() {
+                return None;
+            }
+            if distance.abs() <= TOLERANCE2 {
+                break;
+            }
+            let (du, dv) = (blend.uder(uv.x, uv.y), blend.vder(uv.x, uv.y));
+            // The shortest step on the surface, measured along its parameter lines.
+            let (a, b) = (du.dot(normal), dv.dot(normal));
+            let (u, v) = (a / du.magnitude2(), b / dv.magnitude2());
+            let slope = a * u + b * v;
+            if slope <= TOLERANCE {
+                return None;
+            }
+            uv -= Vector2::new(u, v) * (distance / slope);
+        }
+        (height(uv).abs() <= TOLERANCE * 0.01).then_some(uv)
+    };
+    let mut count = 5;
+    loop {
+        let params: Vec<_> = (0..count).map(|i| i as f64 / (count - 1) as f64).collect();
+        let points: Vec<_> = params.iter().map(|&w| station(w)).collect::<Option<_>>()?;
+        let curve = interpolate(3, &params, points.into_iter())?;
+        let planar = (0..4 * (count - 1)).all(|i| {
+            let w = (i as f64 + 0.5) / (4 * (count - 1)) as f64;
+            height(curve.subs(w)).abs() <= TOLERANCE * 0.1
+        });
+        if planar {
+            return Some(curve);
+        }
+        count = 2 * count - 1;
+        if count > 257 {
+            return None;
+        }
+    }
+}
+
+/// A cubic between the points at `uvs` on `blend`, tangent to `tangents` as far as they lie on it.
+/// Its handles are half the chord long, in parameters scaled to lengths.
+fn tangent_curve<S>(
+    blend: &S,
+    uvs: [Point2; 2],
+    tangents: [Vector3; 2],
+) -> Option<BSplineCurve<Point2>>
+where
+    S: ParametricSurface3D,
+{
+    let ders = uvs.map(|uv| [blend.uder(uv.x, uv.y), blend.vder(uv.x, uv.y)]);
+    let [su, sv] = [0, 1].map(|i| ders[0][i].magnitude().max(ders[1][i].magnitude()));
+    let chord = Vector2::new((uvs[1].x - uvs[0].x) * su, (uvs[1].y - uvs[0].y) * sv);
+    let length = chord.magnitude();
+    let mut directions = [Vector2::zero(); 2];
+    for side in 0..2 {
+        let [du, dv] = ders[side];
+        let on_blend = Matrix3::from_cols(du, dv, du.cross(dv)).invert()? * tangents[side];
+        let direction = Vector2::new(on_blend.x * su, on_blend.y * sv).normalize();
+        if !direction.is_finite() {
+            return None;
+        }
+        // Both point into the blend, away from the vertex of their side.
+        let inward = if side == 0 { chord } else { -chord };
+        directions[side] = direction * if direction.dot(inward) < 0. { -1. } else { 1. };
+    }
+    let turn = directions[0].dot(directions[1]).abs();
+    let handles = directions.map(|direction| {
+        let along = (direction.dot(chord) / length).abs();
+        let handle = direction * (0.5 * length * turn.max(along));
+        Vector2::new(handle.x / su, handle.y / sv)
+    });
+    let points = vec![uvs[0], uvs[0] + handles[0], uvs[1] + handles[1], uvs[1]];
+    points
+        .iter()
+        .all(|p| p.x.is_finite() && p.y.is_finite())
+        .then(|| BSplineCurve::new(KnotVec::bezier_knot(3), points))
+}
+
+/// How far a chamfer reaches from its edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ChamferSize {
+    /// Straight lengths from the wire to the contacts on the faces oriented along and against it,
+    /// in its normal sections, as in [`super::try_chamfer_solid_along_wire_chord`].
+    Chords(f64, f64),
+    /// A straight length on the side of the face `reference` and the angle there, as in
+    /// [`super::try_chamfer_solid_along_wire_angle`].
+    Angle {
+        /// a face next to the wire
+        reference: truck_modeling::FaceID,
+        /// from the wire to the contact on the side of `reference`
+        distance: f64,
+        /// between that side and the chamfer, strictly between 0 and π/2
+        angle: Rad<f64>,
+    },
+}
+
+/// Rounds a tangent-continuous wire of an oriented shell, open or closed.
+///
+/// The construction and radius are those of [`super::try_fillet_along_wire`]. An open wire may
+/// also end on the free boundary of the shell, where only the two faces beside it meet. The
+/// boundary then continues across the round: in its own plane if it lies in one there, and
+/// otherwise tangent to the two edges it joins. The faces keep their order and the new ones
+/// follow, one per edge of the wire.
+///
+/// Rounds that leave the faces beside them, or cut into another face, are rejected, and so are
+/// wires with an edge that is not in `shell`.
+pub fn try_fillet_shell_along_wire<R: ScalarFunctionD1>(
+    shell: &Shell,
+    wire: &Wire,
+    radius: R,
+    tol: f64,
+) -> Result<Shell, Diagnostic> {
+    let operation = "fillet_shell_along_wire";
+    validate(shell, wire, tol, operation)?;
+    try_fillet_along_wire(shell, wire, radius, tol)
+        .and_then(|blended| check(shell, blended, tol))
+        .map_err(|error| error.operation(operation))
+}
+
+/// Chamfers a tangent-continuous wire of an oriented shell, open or closed.
+///
+/// The ends and the result are those of [`try_fillet_shell_along_wire`].
+pub fn try_chamfer_shell_along_wire(
+    shell: &Shell,
+    wire: &Wire,
+    size: ChamferSize,
+    tol: f64,
+) -> Result<Shell, Diagnostic> {
+    let operation = "chamfer_shell_along_wire";
+    validate(shell, wire, tol, operation)?;
+    let (distances, mode) = match size {
+        ChamferSize::Chords(d0, d1) => ((d0, d1), DistanceMode::NormalSection),
+        ChamferSize::Angle {
+            reference,
+            distance,
+            angle: Rad(radians),
+        } => {
+            if !radians.is_finite() || radians <= 0. || radians >= std::f64::consts::FRAC_PI_2 {
+                let error = Diagnostic::new(Code::InvalidParameter, operation, "validate_input");
+                return Err(error.parameter("angle", radians));
+            }
+            let reference_side = side_of(shell, wire, reference).ok_or_else(|| {
+                Diagnostic::new(Code::UnsupportedTopology, operation, "validate_reference")
+            })?;
+            let mode = DistanceMode::NormalSectionAngle {
+                reference_side,
+                radians,
+            };
+            ((distance, distance), mode)
+        }
+    };
+    let widest = match size {
+        ChamferSize::Angle { angle, .. } => distances.0 * angle.0.tan().max(1.),
+        _ => distances.0.max(distances.1),
+    };
+    let sections = chain_sections(shell, wire, widest, tol, operation)?;
+    chamfer::try_chamfer_along_wire_with_trim(
+        shell,
+        wire,
+        distances,
+        tol,
+        along_wire::trim_contact_edge::<_, Surface>,
+        (
+            ContactExtent::Chain(&sections),
+            modeling::consumed_chamfer_exit,
+            None,
+        ),
+        mode,
+    )
+    .and_then(|blended| check(shell, blended, tol))
+    .map_err(|error| error.operation(operation))
+}
+
+/// The sections of a chamfer that reaches `distance` from `wire`, unless a turn between two edges
+/// moves its contacts by more than a tenth of `tol`.
+///
+/// The guide continues past each end as far as the edges that leave it there lean outward.
+fn chain_sections(
+    shell: &Shell,
+    wire: &Wire,
+    distance: f64,
+    tol: f64,
+    operation: &'static str,
+) -> Result<Vec<ChainSections>, Diagnostic> {
+    let n = wire.len();
+    let open = !wire.is_cyclic();
+    let mut sections = Vec::with_capacity(n);
+    for (index, edge) in wire.iter().enumerate() {
+        let curve = edge.oriented_curve();
+        let (a, b) = curve.range_tuple();
+        let normals = [a, b].map(|t| curve.der(t).normalize());
+        let ends = [
+            (index == 0, edge.front(), -normals[0]),
+            (index + 1 == n, edge.back(), normals[1]),
+        ];
+        let mut reach = [0.; 2];
+        for (reach, (is_end, vertex, outward)) in reach.iter_mut().zip(ends) {
+            if !open || !is_end {
+                continue;
+            }
+            let furthest = leaving_edges(shell, wire, vertex)
+                .map(|leaving| lean(&leaving, vertex, outward, distance))
+                .try_fold(0., |furthest, lean| Some(f64::max(furthest, lean?)))
+                .ok_or_else(|| unsampled(operation).selection(index))?;
+            *reach = 2. * furthest + distance / 2.;
+        }
+        sections.push(ChainSections { normals, reach });
+    }
+    for k in 0..if open { n - 1 } else { n } {
+        let j = (k + 1) % n;
+        let [before, after] = [sections[k].normals[1], sections[j].normals[0]];
+        if (after - before).magnitude() * distance > tol / 10. {
+            let mut error = Diagnostic::new(Code::UnsupportedGeometry, operation, "validate_wire");
+            error.message = "The selected wire is not tangent continuous.".into();
+            return Err(error);
+        }
+        let normal = (before + after).normalize();
+        sections[k].normals[1] = normal;
+        sections[j].normals[0] = normal;
+    }
+    Ok(sections)
+}
+
+/// Edges outside `wire` at `vertex` of the faces beside `wire`.
+fn leaving_edges<'a>(
+    shell: &'a Shell,
+    wire: &'a Wire,
+    vertex: &'a truck_modeling::Vertex,
+) -> impl Iterator<Item = truck_modeling::Edge> + 'a {
+    let selected = |edge: &truck_modeling::Edge| wire.iter().any(|e| e.id() == edge.id());
+    shell
+        .iter()
+        .filter(move |face| face.edge_iter().any(|edge| selected(&edge)))
+        .flat_map(|face| face.edge_iter())
+        .filter(move |edge| !selected(edge) && (edge.front() == vertex || edge.back() == vertex))
+}
+
+/// How far `edge` advances from `vertex` along `outward` before it is well past `distance` from
+/// the line in that direction, if it has a point at every sample up to there.
+fn lean(
+    edge: &truck_modeling::Edge,
+    vertex: &truck_modeling::Vertex,
+    outward: Vector3,
+    distance: f64,
+) -> Option<f64> {
+    let curve = edge.oriented_curve();
+    let (mut a, mut b) = curve.range_tuple();
+    if edge.back() == vertex {
+        (a, b) = (b, a);
+    }
+    let mut furthest = 0_f64;
+    for i in 1..=64 {
+        let delta = curve.try_subs(a + (b - a) * i as f64 / 64.)? - vertex.point();
+        let along = delta.dot(outward);
+        furthest = furthest.max(along);
+        if (delta - outward * along).magnitude() > 1.25 * distance {
+            break;
+        }
+    }
+    Some(furthest)
+}
+
+/// Whether `reference` runs against the wire, if it lies next to it on one side only.
+fn side_of(shell: &Shell, wire: &Wire, reference: truck_modeling::FaceID) -> Option<bool> {
+    let face = shell.iter().find(|face| face.id() == reference)?;
+    let mut sides = wire.iter().filter_map(|edge| {
+        let boundary = face.edge_iter().find(|e| e.id() == edge.id())?;
+        Some(boundary.front() != edge.front())
+    });
+    let side = sides.next()?;
+    sides.all(|other| other == side).then_some(side)
+}
+
+fn unsampled(operation: &'static str) -> Diagnostic {
+    Diagnostic::new(Code::ProjectionFailed, operation, "sample_boundary")
+}
+
+fn validate(
+    shell: &Shell,
+    wire: &Wire,
+    tol: f64,
+    operation: &'static str,
+) -> Result<(), Diagnostic> {
+    validate_tolerance(tol, operation)?;
+    if !is_supported(shell) {
+        let error = Diagnostic::new(Code::InvalidInputTopology, operation, "validate_input");
+        return Err(error);
+    }
+    if wire.is_empty() {
+        let error = Diagnostic::new(Code::EmptySelection, operation, "validate_input");
+        return Err(error);
+    }
+    let mut edges = shell.iter().enumerate().flat_map(|(i, face)| {
+        let edges = face.edge_iter();
+        edges.map(move |edge| (i, edge))
+    });
+    if let Some((i, _)) = edges.find(|(_, edge)| !modeling::is_sampled(edge, tol)) {
+        return Err(unsampled(operation).face(i));
+    }
+    for (i, edge) in wire.iter().enumerate() {
+        // The curves of other edges are unchecked, so nothing may evaluate them.
+        if shell.edge_iter().all(|own| own.id() != edge.id()) {
+            let error = Diagnostic::new(Code::UnknownEdge, operation, "validate_input");
+            return Err(error.selection(i));
+        }
+        // The division of an almost straight edge skips its middle, which every blend needs.
+        let curve = edge.curve();
+        let (a, b) = curve.range_tuple();
+        if curve.try_subs((a + b) / 2.).is_none() {
+            return Err(unsampled(operation).selection(i));
+        }
+    }
+    Ok(())
+}
+
+fn is_supported(shell: &Shell) -> bool {
+    matches!(
+        shell.shell_condition(),
+        ShellCondition::Oriented | ShellCondition::Closed
+    ) && shell.is_connected()
+        && shell.singular_vertices().is_empty()
+}
+
+/// Refuses a result with inconsistent or badly trimmed faces, another boundary, or collisions.
+fn check(original: &Shell, blended: Shell, tol: f64) -> Result<Shell, Diagnostic> {
+    let error = |code, stage| Diagnostic::new(code, "blend", stage);
+    if !is_supported(&blended)
+        || blended.extract_boundaries().len() != original.extract_boundaries().len()
+    {
+        return Err(error(Code::InvalidOutputTopology, "validate_output"));
+    }
+    modeling::validate_faces(original, &blended, tol)?;
+    let new: Vec<_> = blended.iter().skip(original.len()).cloned().collect();
+    match modeling::spline_clearance::faces_interfere(std::slice::from_ref(&blended), &new, tol) {
+        Ok(false) => Ok(blended),
+        Ok(true) => Err(error(Code::OutsideNeighbour, "validate_clearance")),
+        Err(code @ Code::ProjectionFailed) => Err(error(code, "sample_boundary")),
+        Err(code) => Err(error(code, "validate_clearance")),
+    }
+}

@@ -1,5 +1,6 @@
 mod common;
 use std::collections::HashSet;
+use std::f64::consts::FRAC_PI_2;
 use truck_modeling::*;
 use truck_shapeops::fillet::{
     fillet_solid_along_wire, try_fillet_solid_edges_with_radii, BlendResult,
@@ -188,7 +189,7 @@ fn mixed_corner_continuation_survives_scale_rotation_and_reversed_wire() {
     }
 }
 #[test]
-fn regular_mixed_corners_and_larger_fold_keep_their_contracts() {
+fn regular_and_folded_mixed_corners_keep_their_material() {
     let solid = input();
     let wire = rim(&solid);
     let before = serde_json::to_string(&solid.compress()).unwrap();
@@ -198,7 +199,15 @@ fn regular_mixed_corners_and_larger_fold_keep_their_contracts() {
         assert_history(&solid, &result, 8);
         common::assert_solid(&result.solid, expected(0.5), &[0], 0.001);
         common::blend::assert_step(&result.solid, expected(0.5), 0.001);
-        assert!(fillet_solid_along_wire(&solid, &selected, 1.2, 0.001).is_none());
+        // The corner of radius 1 folds between its neighbours.
+        let result =
+            fillet_solid_along_wire(&solid, &selected, 1.2, 0.001).expect("one folded corner");
+        let volume = expected(1.2) + common::blend::kept_by_fold(FRAC_PI_2, 1., 1.2);
+        assert_history(&solid, &result, 8);
+        common::assert_solid(&result.solid, volume, &[0], 0.001);
+        common::blend::assert_step(&result.solid, volume, 0.001);
+        // No cap remains between the long sides.
+        assert!(fillet_solid_along_wire(&solid, &selected, 5., 0.001).is_none());
         assert_eq!(before, serde_json::to_string(&solid.compress()).unwrap());
     }
 }

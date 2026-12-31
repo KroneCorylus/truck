@@ -1,3 +1,4 @@
+use super::open_shell::{ends_on_boundary, free_end_edge};
 use super::*;
 use std::collections::HashMap;
 use std::result::Result;
@@ -342,7 +343,7 @@ impl<C: Clone> Cuts<C> {
 /// radii fold the offset surface. These cases return `None`. A slightly smaller radius leaves a
 /// contact too short to search beside the rounding of its coordinates, so its fitted face may
 /// miss its own boundary. [`super::fillet_solid_along_wire`] rejects such faces and builds the
-/// collapsed and short contacts between planes and cylinders exactly.
+/// collapsed, short and folded contacts between planes and cylinders exactly.
 ///
 /// Returns the shell with the faces along the chain trimmed and one fillet face per chain edge
 /// appended, in chain order. The fillet faces share their cross edges, so the blend is tangent
@@ -386,7 +387,8 @@ where
 }
 
 /// [`try_fillet_along_wire`] for supports that may have an `exact` construction. It runs at most
-/// once: before fitting a contact too short to search accurately, or after a failed construction.
+/// once: before fitting a folded contact or one too short to search accurately, or after a failed
+/// construction.
 pub(super) fn try_fillet_along_wire_or<C, S, R>(
     shell: &Shell<Point3, C, S>,
     wire: &Wire<Point3, C>,
@@ -521,15 +523,19 @@ where
     [n0, n1].iter().any(|n| offset.dot(*n) * inward > 0.0)
 }
 
-/// Whether a contact over `range` is too short for its coordinates: a search along it cannot
-/// settle below the rounding of its points, and here that exceeds the search accuracy.
-fn has_short_contact(
+/// Whether a contact over `range` cannot be fitted. One runs against the `guide`, where the ball
+/// is larger than the bend of a support. Another is too short for its coordinates: a search along
+/// it cannot settle below the rounding of its points, and that exceeds the search accuracy.
+fn has_unfit_contact(
+    guide: &impl ParametricCurve3D,
     mut contact: impl FnMut(f64) -> Option<ContactCircle>,
     (v0, v1): (f64, f64),
 ) -> bool {
-    let [Some(c0), Some(c1), Some(c2)] = [v0, (v0 + v1) / 2.0, v1].map(&mut contact) else {
+    let stations = [v0, (v0 + v1) / 2.0, v1];
+    let [Some(c0), Some(c1), Some(c2)] = stations.map(&mut contact) else {
         return false;
     };
+    let guide = stations.map(|t| guide.subs(t));
     let sides: [fn(&ContactCircle) -> Point3; 2] =
         [|c| c.contact_point0().point, |c| c.contact_point1().point];
     sides.into_iter().any(|side| {
@@ -539,7 +545,9 @@ fn has_short_contact(
             .flat_map(|p| [p.x, p.y, p.z])
             .fold(0.0, |size: f64, x| size.max(x.abs()));
         let length = points[0].distance(points[1]) + points[1].distance(points[2]);
-        f64::EPSILON * size * (v1 - v0) > TOLERANCE2 * length
+        let folded =
+            |i: usize| (points[i + 1] - points[i]).dot(guide[i + 1] - guide[i]) < -TOLERANCE2;
+        folded(0) || folded(1) || f64::EPSILON * size * (v1 - v0) > TOLERANCE2 * length
     })
 }
 
@@ -806,7 +814,7 @@ where
             let rbf = &rbfs[k];
             let t = if j == 0 { ranges[k].0 } else { ranges[k].1 };
             let (curve0, hint0) = adjacent_hint(&walk.edges[0], vertex);
-            let (curve1, hint1) = adjacent_hint(&walk.edges[walk.faces.len()], vertex);
+            let (curve1, hint1) = adjacent_hint(walk.edges.last().ok_or_else(failed)?, vertex);
             let end_face = |i: usize| Some(shell[*walk.faces.get(i)?].oriented_surface());
             let v0 = rbf
                 .search_contact_curve0_cross_point_with_adjacent_edge(t, &curve0, hint0, 100)
@@ -822,7 +830,8 @@ where
                 })
                 .ok_or_else(|| failed().stage("find_contact").selection(k))?;
             let mut vs = vec![v0, v1];
-            for edge in &walk.edges[1..walk.faces.len()] {
+            let between = walk.edges.len() - 1;
+            for edge in walk.edges[..between].iter().skip(1) {
                 let curve = edge.curve();
                 let (s0, s1) = curve.range_tuple();
                 let hint = if curve.subs(s0).near(&vertex.point()) {
@@ -973,13 +982,12 @@ where
         let step = (b - a).max(ranges[k].1 - ranges[k].0) / divisions;
         trackers.push(follow_contacts(rbf, seed, step));
     }
-    // An exact construction avoids fitting solver noise along a short contact. Without one the
-    // fit still decides: its refinement is bounded, and it usually resolves the contact.
-    let short = trackers
-        .iter()
-        .zip(&ranges)
-        .any(|(tracker, &range)| has_short_contact(tracker.clone(), range));
-    if short {
+    // An exact construction avoids fitting a fold, or solver noise along a short contact. Without
+    // one the fit still decides: its refinement is bounded, and it usually resolves the latter.
+    let unfit = (trackers.iter().zip(&rbfs).zip(&ranges)).any(|((tracker, rbf), &range)| {
+        has_unfit_contact(rbf.edge_curve(), tracker.clone(), range)
+    });
+    if unfit {
         if let Some(shell) = exact() {
             return Ok(shell);
         }
@@ -1166,7 +1174,8 @@ where
                 pieces.push(Some(piece));
             }
             points.push((vertices[j][1].clone(), (u1, v_end)));
-            pieces.push(cuts.piece(&walk.edges[m]).ok_or_else(failed)?);
+            let last = walk.edges.last().ok_or_else(failed)?;
+            pieces.push(cuts.piece(last).ok_or_else(failed)?);
             for (edge, piece) in walk.edges.iter().zip(&pieces) {
                 let canonical = piece.as_ref().map(|piece| {
                     if edge.orientation() {
@@ -1183,6 +1192,12 @@ where
             }
 
             let blend = &blend_surfaces[k];
+            if let ([], [(w0, uv0), (w1, uv1)], [Some(e0), Some(e1)]) =
+                (&walk.faces[..], &points[..], &pieces[..])
+            {
+                cross[j] = vec![free_end_edge(blend, [(w0, *uv0, e0), (w1, *uv1, e1)])
+                    .ok_or_else(|| failed().stage("trim_end_faces").selection(k))?];
+            }
             for i in 0..m {
                 let idx = walk.faces[i];
                 let face_surface = shell[idx].oriented_surface();
@@ -1602,10 +1617,14 @@ where
 
         let mut piece_prev = None;
         let mut piece_next = None;
-        if !whole && len == m + 1 {
-            if cuts.vertices[start_vertex][side].is_some()
-                || cuts.vertices[end_vertex][side].is_some()
-            {
+        let ends = [start_vertex, end_vertex].map(|j| cuts.vertices[j][side].clone());
+        if let (true, [Some(start), Some(end)]) = (!whole && len == m + 1, &ends) {
+            // The face behind the only other edge has cut it at both ends.
+            trim_to_point(&mut curves[0], start.point(), true)?;
+            trim_to_point(&mut curves[m - 1], end.point(), false)?;
+            piece_prev = Some(cuts.piece(&boundary[(run.start + len - 1) % len])?);
+        } else if !whole && len == m + 1 {
+            if ends.iter().any(Option::is_some) {
                 return None;
             }
             let adjacent = &boundary[(run.start + len - 1) % len];
@@ -1822,7 +1841,7 @@ struct EndWalk<C> {
 }
 
 /// Walks the faces around `vertex` from side 0, leaving through `edge0`, until side 1 is reached,
-/// which must happen through `edge1`.
+/// which must happen through `edge1`. There are no faces to walk where both edges are free.
 fn walk_around_vertex<C: Clone, S>(
     shell: &Shell<Point3, C, S>,
     sides: [usize; 2],
@@ -1836,7 +1855,15 @@ fn walk_around_vertex<C: Clone, S>(
     for _ in 0..shell.len() {
         let edge_id = edges.last()?.id();
         let next = (0..shell.len())
-            .find(|&idx| idx != current && shell[idx].edge_iter().any(|e| e.id() == edge_id))?;
+            .find(|&idx| idx != current && shell[idx].edge_iter().any(|e| e.id() == edge_id));
+        let Some(next) = next else {
+            let free = [edges.first()?, edge1];
+            return ends_on_boundary(shell, sides, vertex, free).then(|| EndWalk {
+                edges: free.map(Edge::clone).to_vec(),
+                faces,
+                crossings: Vec::new(),
+            });
+        };
         if next == sides[1] {
             let crossings = Vec::new();
             return (edge_id == edge1.id()).then_some(EndWalk {

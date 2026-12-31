@@ -7,6 +7,22 @@ pub use truck_modeling::{shell, wire, Curve, Edge, Face, Shell, Solid, Surface, 
 /// Keeps the modeling solid and its topology IDs.
 pub fn from_modeling(solid: &truck_modeling::Solid) -> Solid { solid.clone() }
 
+/// Material that a rim keeps where a ball of radius `ball` folds over a corner of radius `corner`
+/// between two sides at the angle `turn`, compared with inner parallel curves `A - P d + π d²`.
+///
+/// Those would sweep an arc of the negative radius `corner - d` past the crossing of both sides.
+#[allow(dead_code)]
+pub fn kept_by_fold(turn: f64, corner: f64, ball: f64) -> f64 {
+    let gap = ball - corner;
+    let root = (ball * ball - gap * gap).sqrt();
+    let height = ball - root;
+    // The integral of `(gap - s)² s / √(ball² - s²)` for `s` from 0 to `gap`.
+    let integral = (gap * gap + ball * ball) * height
+        - gap * (ball * ball * (gap / ball).asin() - gap * root)
+        - (ball.powi(3) - root.powi(3)) / 3.;
+    ((turn / 2.).tan() - turn / 2.) * integral
+}
+
 /// Index of the face of `shell` whose surface passes through `point`.
 pub fn face_through(shell: &Shell, point: Point3) -> usize {
     shell

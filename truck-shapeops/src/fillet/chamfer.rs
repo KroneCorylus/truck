@@ -1,3 +1,4 @@
+use super::open_shell::{ends_on_boundary, free_end_edge};
 use super::*;
 use std::result::Result;
 use truck_base::cgmath64::control_point::ControlPoint;
@@ -13,23 +14,18 @@ pub(super) enum DistanceMode {
     NormalSectionAngle { reference_side: bool, radians: f64 },
 }
 
+/// `origin` holds the parameters of `point`.
 fn contact_parameter<S>(
     surface: &S,
-    point: Point3,
-    tangent: Vector3,
+    origin: (f64, f64),
+    (point, tangent): (Point3, Vector3),
     distance: f64,
     sign: f64,
-    hint: Option<(f64, f64)>,
     mode: DistanceMode,
 ) -> Option<(f64, f64)>
 where
-    S: ParametricSurface3D
-        + SearchParameter<D2, Point = Point3>
-        + SearchNearestParameter<D2, Point = Point3>,
+    S: ParametricSurface3D + SearchNearestParameter<D2, Point = Point3>,
 {
-    let origin = hint
-        .filter(|&(u, v)| surface.subs(u, v).near(&point))
-        .or_else(|| surface.search_parameter(point, hint, 100))?;
     let normal = surface.normal(origin.0, origin.1);
     let inward = normal.cross(tangent) * sign;
     let target = point + inward * distance;
@@ -81,26 +77,24 @@ where
     None
 }
 
+/// `origin` holds the parameters of `guide`.
 fn angle_contact_parameter<S>(
     surface: &S,
-    guide: Point3,
-    tangent: Vector3,
+    origin: (f64, f64),
+    (guide, tangent): (Point3, Vector3),
     (reference, reference_normal): (Point3, Vector3),
     reference_sign: f64,
     angle: f64,
-    hint: Option<(f64, f64)>,
 ) -> Option<(f64, f64)>
 where
-    S: ParametricSurface3D
-        + SearchParameter<D2, Point = Point3>
-        + SearchNearestParameter<D2, Point = Point3>,
+    S: ParametricSurface3D + SearchNearestParameter<D2, Point = Point3>,
 {
-    let origin = surface.search_parameter(guide, hint, 100)?;
     let normal = surface.normal(origin.0, origin.1);
     let inward = normal.cross(tangent) * -reference_sign;
     let section = reference_normal.cross(tangent).normalize() * reference_sign;
-    let direction =
-        -section * angle.cos() - tangent.cross(section) * (reference_sign * angle.sin());
+    // The bevel turns to the side of the reference on which the other support leaves the edge.
+    let side = reference_sign * inward.dot(reference_normal).signum();
+    let direction = -section * angle.cos() + tangent.cross(section) * (side * angle.sin());
     let perpendicular = tangent.cross(direction);
     let length = (guide - reference).dot(normal) / direction.dot(normal);
     if !length.is_finite() || length <= 0. {
@@ -165,12 +159,11 @@ fn unwrap_contact<S: ParametricSurface3D>(
 }
 
 fn contact_pair<S>(
-    surface0: &S,
-    surface1: &S,
-    point: Point3,
-    tangent: Vector3,
+    surfaces: [&S; 2],
+    section @ (point, _): (Point3, Vector3),
     (d0, d1): (f64, f64),
     hints: &mut [Option<(f64, f64)>; 2],
+    extent: ContactExtent<'_>,
     mode: DistanceMode,
 ) -> Option<[(Point2, Point3); 2]>
 where
@@ -178,7 +171,22 @@ where
         + SearchParameter<D2, Point = Point3>
         + SearchNearestParameter<D2, Point = Point3>,
 {
-    let surfaces = [surface0, surface1];
+    let locate = |side: usize| {
+        let (surface, hint) = (surfaces[side], hints[side]);
+        let found = surface.search_parameter(point, hint, 100);
+        match extent {
+            // The guide leaves curved supports past the ends of its edge.
+            ContactExtent::Chain(_) => {
+                found.or_else(|| surface.search_nearest_parameter(point, hint, 100))
+            }
+            _ => found,
+        }
+    };
+    let origin = |side: usize| {
+        hints[side]
+            .filter(|&(u, v)| surfaces[side].subs(u, v).near(&point))
+            .or_else(|| locate(side))
+    };
     let mut parameters = if let DistanceMode::NormalSectionAngle {
         reference_side,
         radians,
@@ -187,15 +195,14 @@ where
         let side = usize::from(reference_side);
         let sign = if reference_side { -1. } else { 1. };
         let reference = surfaces[side];
-        let uv = contact_parameter(reference, point, tangent, d0, sign, hints[side], mode)?;
+        let uv = contact_parameter(reference, origin(side)?, section, d0, sign, mode)?;
         let other = angle_contact_parameter(
             surfaces[1 - side],
-            point,
-            tangent,
+            locate(1 - side)?,
+            section,
             (reference.subs(uv.0, uv.1), reference.normal(uv.0, uv.1)),
             sign,
             radians,
-            hints[1 - side],
         )?;
         if reference_side {
             [other, uv]
@@ -204,8 +211,8 @@ where
         }
     } else {
         [
-            contact_parameter(surface0, point, tangent, d0, 1., hints[0], mode)?,
-            contact_parameter(surface1, point, tangent, d1, -1., hints[1], mode)?,
+            contact_parameter(surfaces[0], origin(0)?, section, d0, 1., mode)?,
+            contact_parameter(surfaces[1], origin(1)?, section, d1, -1., mode)?,
         ]
     };
     for side in 0..2 {
@@ -238,12 +245,41 @@ pub(super) enum ContactExtent<'a> {
         joints: Option<&'a Joints>,
         reach: [f64; 2],
     },
+    /// Sections of the edges of a chain on an open shell, one for each.
+    Chain(&'a [ChainSections]),
+}
+
+/// How the sections of a chain edge follow on from its neighbors.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct ChainSections {
+    /// Normals of the sections at both ends, shared with the next edge.
+    pub(super) normals: [Vector3; 2],
+    /// How far the guide continues past each end, with the shape it has there.
+    pub(super) reach: [f64; 2],
 }
 
 impl ContactExtent<'_> {
     pub(super) fn follows_supports(self) -> bool {
         matches!(self, Self::Supports(_) | Self::Corners { .. })
     }
+}
+
+/// The guide of a chain edge and the normal of its section, which reaches `normals` at the ends.
+/// Past them the guide is a cubic with the edge's derivatives, close to how OCCT extends it.
+fn chain_station<C>(edge: &C, normals: [Vector3; 2], t: f64) -> Option<(Point3, Vector3)>
+where C: ParametricCurve3D + BoundedCurve {
+    let (a, b) = edge.range_tuple();
+    let end = t.clamp(a, b);
+    let origin = edge.try_subs(end)?;
+    let [d1, d2, d3] = [1, 2, 3].map(|n| edge.der_n(n, end));
+    let s = t - end;
+    let point = origin + d1 * s + d2 * (s * s / 2.) + d3 * (s * s * s / 6.);
+    let tangent = (d1 + d2 * s + d3 * (s * s / 2.)).normalize();
+    let [turn0, turn1] =
+        [(a, normals[0]), (b, normals[1])].map(|(t, n)| n - edge.der(t).normalize());
+    let w = (end - a) / (b - a);
+    let normal = (tangent + turn0 * (1. - w) + turn1 * w).normalize();
+    (point.is_finite() && normal.is_finite()).then_some((point, normal))
 }
 
 /// Outside a trimmed spline, intersect both supports with a plane normal to
@@ -262,6 +298,12 @@ where
         + SearchParameter<D2, Point = Point3>
         + SearchNearestParameter<D2, Point = Point3>,
 {
+    if let ContactExtent::Chain(sections) = extent {
+        let [ChainSections { normals, .. }] = sections else {
+            return None;
+        };
+        return chain_station(edge, *normals, t);
+    }
     if !extent.follows_supports() {
         return Some((edge.subs(t), edge.der(t).normalize()));
     }
@@ -421,11 +463,18 @@ where
     S: FilletedSurface<C> + SearchNearestParameter<D2, Point = Point3>,
 {
     let contact = |t, hints: &mut [Option<(f64, f64)>; 2], seeds: &mut _| {
-        let (p, tangent) = station(edge, [surface0, surface1], t, extent, seeds)?;
+        let section = station(edge, [surface0, surface1], t, extent, seeds)?;
         if extent.follows_supports() {
             *hints = *seeds;
         }
-        contact_pair(surface0, surface1, p, tangent, distances, hints, mode)
+        contact_pair(
+            [surface0, surface1],
+            section,
+            distances,
+            hints,
+            extent,
+            mode,
+        )
     };
     let (a, b) = edge.range_tuple();
     let limit = |end: f64, sign: f64| {
@@ -444,6 +493,7 @@ where
         }
         let length = match extent {
             ContactExtent::Corners { reach, .. } => reach[usize::from(sign > 0.)],
+            ContactExtent::Chain(sections) => sections.first()?.reach[usize::from(sign > 0.)],
             _ => 2. * distance,
         };
         let delta = sign * length / speed;
@@ -476,10 +526,17 @@ where
             // An intersection curve may have no points on its extensions.
             algo::curve::try_parameter_division(edge, (t0, t1), tol)?;
         }
-        edge.parameter_division((t0, t1), tol)
+        let (a, b) = match extent {
+            ContactExtent::Chain(_) => (a, b),
+            _ => (t0, t1),
+        };
+        let spans = edge
+            .parameter_division((a, b), tol)
             .0
             .len()
             .max(MIN_SAMPLES)
+            - 1;
+        (spans as f64 * ((t1 - t0) / (b - a))).ceil() as usize + 1
     };
     let budget = count.max(257);
     let fit_tolerance2 = tol.min(TOLERANCE * 0.1).powi(2);
@@ -632,19 +689,18 @@ where
     for pair in params.windows(2) {
         for i in 0..=4 {
             let t = pair[0] + (pair[1] - pair[0]) * i as f64 / 4.0;
-            let (p, tangent) = station(edge, [surface0, surface1], t, extent, &mut seeds)?;
+            let section = station(edge, [surface0, surface1], t, extent, &mut seeds)?;
             let expected = contact_pair(
-                surface0,
-                surface1,
-                p,
-                tangent,
+                [surface0, surface1],
+                section,
                 distances,
                 &mut seeds.clone(),
+                extent,
                 mode,
             )?;
             for side in 0..2 {
                 let q = contacts[side].subs(t);
-                let advance = contacts[side].der(t).dot(tangent);
+                let advance = contacts[side].der(t).dot(section.1);
                 if !advance.is_finite()
                     || advance <= 0.0
                     || q.distance(expected[side].1) > tol
@@ -813,6 +869,41 @@ where
 {
     let bsp = BSplineCurve::new(KnotVec::bezier_knot(1), vec![uv0, uv1]);
     Edge::new(v0, v1, PCurve::new(bsp, surface).to_same_geometry())
+}
+
+/// What remains of the free boundary edges, side 0 first, if the chain ends there with `edge`.
+fn free_end<C, S>(
+    shell: &Shell<Point3, C, S>,
+    edge: &Edge<Point3, C>,
+    vertex: &Vertex<Point3>,
+    cuts: &along_wire::Cuts<C>,
+) -> Option<[Edge<Point3, C>; 2]>
+where
+    C: Clone,
+    S: Clone,
+{
+    let mut sides = [None, None];
+    for (i, face) in shell.iter().enumerate() {
+        for found in face.edge_iter().filter(|e| e.id() == edge.id()) {
+            let side = usize::from(found.front() != edge.front());
+            let (before, after) = find_adjacent_edge(face, edge.id())?;
+            let leaving = if found.front() == vertex {
+                before
+            } else {
+                after
+            };
+            if sides[side].replace((i, leaving)).is_some() {
+                return None;
+            }
+        }
+    }
+    let [Some((i0, e0)), Some((i1, e1))] = sides else {
+        return None;
+    };
+    if !ends_on_boundary(shell, [i0, i1], vertex, [&e0, &e1]) {
+        return None;
+    }
+    Some([cuts.piece(&e0)??, cuts.piece(&e1)??])
 }
 
 /// Creates a chamfer along the edge `chamfered_edge_id` shared by `face0` and `face1`.
@@ -1140,7 +1231,10 @@ where
         ));
     }
     let closed = wire.is_cyclic();
-    if !along_wire::is_tangent_continuous(wire, closed) {
+    // The sections of a chain already join its edges.
+    if !matches!(extent, ContactExtent::Chain(_))
+        && !along_wire::is_tangent_continuous(wire, closed)
+    {
         let mut error = Diagnostic::new(Code::UnsupportedGeometry, operation, "validate_wire");
         error.message = "The selected wire is not tangent continuous.".into();
         return Err(error);
@@ -1184,6 +1278,12 @@ where
             curve = prepared.guide.clone();
             [s0, s1] = prepared.supports.clone();
         }
+        let extent = match extent {
+            ContactExtent::Chain(sections) => {
+                ContactExtent::Chain(sections.get(index..=index).ok_or_else(failed)?)
+            }
+            _ => extent,
+        };
         let (a, b) = curve.range_tuple();
         let (params, pcurves, [c0, c1]) =
             fit_contact_curves(&curve, [&s0, &s1], (d0, d1), tol, extent, mode)
@@ -1379,7 +1479,18 @@ where
                     })
                     .collect();
                 let [(index, _)] = candidates.as_slice() else {
-                    return Err(failed().stage("trim_end_faces"));
+                    let k = if j == 0 { 0 } else { n - 1 };
+                    let blend = surfaces[k].to_same_geometry();
+                    let end = free_end(shell, &wire[k], vertex, &trimmed.cuts)
+                        .and_then(|[e0, e1]| {
+                            let uv = cross_parameters(k, j, j != 0)?;
+                            let [v0, v1] = &trimmed.vertices[j];
+                            let end0 = (v0, (uv[0], sides[k].0), &e0);
+                            free_end_edge(&blend, [end0, (v1, (uv[1], sides[k].1), &e1)])
+                        })
+                        .ok_or_else(|| failed().stage("trim_end_faces"))?;
+                    cross[j] = end;
+                    continue;
                 };
                 let surface = shell[*index].oriented_surface();
                 let guide = cross[j].curve();

@@ -501,3 +501,156 @@ fn seam_vertices_without_three_supports_are_refused() {
         Err(RepairError::Ambiguous { .. })
     ));
 }
+
+type ModelingShell = CompressedShell<Point3, Curve, Surface>;
+
+const SHELL_BUDGET: RepairBudget = RepairBudget {
+    vertex: 1e-4,
+    edge: 1e-4,
+};
+
+/// Two walls of a box corner: `x = 0` and `y = 0` meet along the z axis.
+fn walls() -> ModelingShell {
+    let points = [(3., 0.), (0., 0.), (0., 4.)].map(|(x, y)| Point3::new(x, y, 0.));
+    let vertices = points.map(builder::vertex);
+    let profile: truck_modeling::Wire = (0..2)
+        .map(|i| builder::line(&vertices[i], &vertices[i + 1]))
+        .collect();
+    builder::tsweep(&profile, 5. * Vector3::unit_z()).compress()
+}
+
+type Repair = Result<(ModelingShell, Vec<Repaired>), RepairError>;
+
+fn repair_shell(shell: &ModelingShell, budget: RepairBudget) -> Repair {
+    let text = StepDisplay::new(
+        Default::default(),
+        StepDesign::from_model(StepModel::from(shell)),
+    )
+    .to_string();
+    let table = Table::from_step(&text).unwrap();
+    assert!(table.manifold_solid_brep.is_empty());
+    let model = table.shell_based_surface_model.values().next().unwrap();
+    let (shells, repaired) = table.to_repaired_shells(model, budget)?;
+    let [shell] = shells.as_slice() else {
+        panic!("{} shells", shells.len())
+    };
+    let shell = shell.try_mapped(
+        |p| Some(*p),
+        |c| Curve::try_from(c).ok(),
+        |s| Surface::try_from(s).ok(),
+    );
+    Ok((shell.unwrap(), repaired))
+}
+
+/// `walls` with the vertex at `corner` moved by `offset` and nothing else changed.
+fn loose_walls(corner: Point3, offset: Vector3) -> ModelingShell {
+    let mut shell = walls();
+    let vertex = shell
+        .vertices
+        .iter_mut()
+        .find(|p| (**p).near(&corner))
+        .unwrap();
+    *vertex += offset;
+    shell
+}
+
+fn assert_open_and_consistent(shell: ModelingShell) {
+    let shell = truck_modeling::Shell::extract(shell).unwrap();
+    assert_eq!(shell.shell_condition(), ShellCondition::Oriented);
+    assert_eq!(shell.extract_boundaries().len(), 1);
+    assert!(shell.is_geometric_consistent());
+}
+
+#[test]
+fn consistent_shells_are_unchanged() {
+    let (shell, repaired) = repair_shell(&walls(), SHELL_BUDGET).unwrap();
+    assert!(repaired.is_empty(), "{repaired:?}");
+    assert_eq!(shell.vertices, walls().vertices);
+    assert_open_and_consistent(shell);
+}
+
+/// A free vertex has one support or two, so it keeps what they leave open.
+#[test]
+fn free_vertices_move_to_the_nearest_point_on_their_supports() {
+    let offset = Vector3::new(3e-5, -4e-5, 2e-5);
+    for (corner, on_supports) in [
+        (Point3::new(0., 0., 5.), Vector3::new(0., 0., 2e-5)),
+        (Point3::new(3., 0., 0.), Vector3::new(3e-5, 0., 2e-5)),
+        (Point3::new(0., 4., 5.), Vector3::new(0., -4e-5, 2e-5)),
+    ] {
+        let (shell, repaired) = repair_shell(&loose_walls(corner, offset), SHELL_BUDGET).unwrap();
+        let expected = corner + on_supports;
+        let nearest = |p: &Point3| p.distance(expected);
+        let found = shell.vertices.iter().map(nearest).fold(f64::MAX, f64::min);
+        assert!(found < 1e-9, "{corner:?}: {found}");
+        let moved = largest(&repaired, "VERTEX_POINT");
+        assert!((moved - (offset - on_supports).magnitude()).abs() < 1e-9);
+        assert_open_and_consistent(shell);
+    }
+}
+
+#[test]
+fn free_edges_are_projected_onto_their_support() {
+    let mut loose = walls();
+    let edge = loose
+        .edges
+        .iter_mut()
+        .find(|e| e.curve.front().near(&Point3::new(3., 0., 0.)) && e.curve.back().x < 1.)
+        .unwrap();
+    let (p, q) = (edge.curve.front(), edge.curve.back());
+    // Off the wall by at most 3e-5, and bent within it by more than the budget.
+    let middle = p.midpoint(q) + Vector3::new(0., 6e-5, 0.4);
+    edge.curve = Curve::BSplineCurve(BSplineCurve::new(
+        KnotVec::bezier_knot(2),
+        vec![p, middle, q],
+    ));
+    let (shell, repaired) = repair_shell(&loose, SHELL_BUDGET).unwrap();
+    assert!((largest(&repaired, "EDGE_CURVE") - 3e-5).abs() < 1e-8);
+    let bent = shell.edges.iter().map(|edge| {
+        let (a, b) = edge.curve.range_tuple();
+        edge.curve.subs((a + b) / 2.)
+    });
+    assert!(bent
+        .clone()
+        .any(|p| p.distance(Point3::new(1.5, 0., 0.2)) < 1e-7));
+    assert_open_and_consistent(shell);
+
+    let tight = RepairBudget {
+        edge: 2.9e-5,
+        ..SHELL_BUDGET
+    };
+    let error = repair_shell(&loose, tight).unwrap_err();
+    assert!(
+        matches!(error, RepairError::ExceedsBudget { .. }),
+        "{error}"
+    );
+}
+
+#[test]
+fn shell_repairs_beyond_the_budget_are_refused() {
+    for corner in [Point3::new(0., 0., 5.), Point3::new(3., 0., 0.)] {
+        let loose = loose_walls(corner, Vector3::new(0., 1.1e-4, 0.));
+        let error = repair_shell(&loose, SHELL_BUDGET).unwrap_err();
+        assert!(
+            matches!(error, RepairError::ExceedsBudget { .. }),
+            "{error}"
+        );
+    }
+}
+
+/// Two parallel sheets share an edge, but no point lies on both.
+#[test]
+fn supports_without_a_common_point_are_refused() {
+    let points = [-1., 0., 1.].map(|x| Point3::new(x, 0., 0.));
+    let vertices = points.map(builder::vertex);
+    let profile: truck_modeling::Wire = (0..2)
+        .map(|i| builder::line(&vertices[i], &vertices[i + 1]))
+        .collect();
+    let mut shell = builder::tsweep(&profile, Vector3::unit_y()).compress();
+    repair_shell(&shell, SHELL_BUDGET).unwrap();
+    shell.faces[1]
+        .surface
+        .transform_by(Matrix4::from_translation(Vector3::new(0., 0., 3e-5)));
+    let error = repair_shell(&shell, SHELL_BUDGET).unwrap_err();
+    assert!(matches!(error, RepairError::Ambiguous { .. }), "{error}");
+}

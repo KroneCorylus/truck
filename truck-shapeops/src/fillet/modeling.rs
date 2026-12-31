@@ -20,7 +20,7 @@ mod i2_runtime;
 #[path = "mixed_corner.rs"]
 mod mixed_corner;
 #[path = "spline_clearance.rs"]
-mod spline_clearance;
+pub(super) mod spline_clearance;
 #[path = "unequal_network.rs"]
 mod unequal_network;
 
@@ -200,13 +200,9 @@ fn consume_supports(
     Some(result)
 }
 
-fn finish_against(
-    solid: &Solid,
-    index: usize,
-    original: &Shell,
-    shell: Shell,
-    tol: f64,
-) -> Result<BlendResult, Diagnostic> {
+/// Refuses a blended shell with an inconsistent new face, or with one of the `original` faces
+/// trimmed across itself or its holes.
+pub(super) fn validate_faces(original: &Shell, shell: &Shell, tol: f64) -> Result<(), Diagnostic> {
     for (i, face) in shell.iter().enumerate() {
         if original.get(i).is_some_and(|old| old.id() == face.id()) {
             continue;
@@ -217,11 +213,10 @@ fn finish_against(
                 "blend",
                 "validate_geometry",
             )
-            .shell(index)
             .face(i));
         }
     }
-    for (i, (old, face)) in original.iter().zip(&shell).enumerate() {
+    for (i, (old, face)) in original.iter().zip(shell).enumerate() {
         if old.id() == face.id() {
             continue;
         }
@@ -233,14 +228,24 @@ fn finish_against(
             _ => super::continued_support::keeps_holes(old, face, tol),
         };
         if !valid {
-            let refused = Diagnostic::new(Code::OutsideNeighbour, "blend", "validate_trims")
-                .shell(index)
-                .face(i);
+            let refused =
+                Diagnostic::new(Code::OutsideNeighbour, "blend", "validate_trims").face(i);
             let wires = old.boundaries();
             let wires = wires.iter().chain(&boundaries);
             return Err(super::planar::trim_error(wires, tol, refused));
         }
     }
+    Ok(())
+}
+
+fn finish_against(
+    solid: &Solid,
+    index: usize,
+    original: &Shell,
+    shell: Shell,
+    tol: f64,
+) -> Result<BlendResult, Diagnostic> {
+    validate_faces(original, &shell, tol).map_err(|e| e.shell(index))?;
     let modified_faces = original
         .iter()
         .zip(&shell)
@@ -306,7 +311,12 @@ fn clear_of_faces(
 /// sections remain cylindrical. The cap must retain a nonzero boundary; one that collapses
 /// completely returns [`Code::BlendConstructionFailed`]. Open ends require straight transverse
 /// boundaries. Analytic recognition includes procedural cylinders with proven translated circular
-/// sections. Fillet radii that exceed the corner by more fold the offset and are rejected.
+/// sections. At a convex corner of smaller radius between two planar walls, the rounds of the
+/// walls meet in a crease, and the corner keeps the part of a torus below it. Other contacts that
+/// fold are rejected.
+/// Faces of one analytic surface may meet at seams that end on the wire. They are joined for the
+/// construction and split again where the seams meet the contacts, so each stays a face. Every
+/// such seam must keep a part outside the round.
 pub fn fillet_solid_along_wire<R: ScalarFunctionD1>(
     solid: &Solid,
     wire: &Wire,
@@ -352,21 +362,25 @@ fn fillet_wire<R: ScalarFunctionD1>(
     validate_curves(&solid.boundaries()[index], wire, operation, tol)
         .map_err(|e| e.shell(index))?;
     let boundary = &solid.boundaries()[index];
-    let shell =
-        super::along_wire::try_fillet_along_wire_or(boundary, wire, radius.clone(), tol, || {
-            super::collapsed_contacts::fillet(boundary, wire, radius.clone())
-        })
-        .map_err(|e| e.operation(operation).shell(index))?;
-    finish_rolled(solid, index, shell, tol)
-        .or_else(|error| {
-            if error.code != Code::OutsideNeighbour {
-                return Err(error);
-            }
-            let boundary = &solid.boundaries()[index];
-            let shell = super::continued_support::fillet(boundary, wire, radius, tol, error)?;
+    super::along_wire::try_fillet_along_wire_or(boundary, wire, radius.clone(), tol, || {
+        super::collapsed_contacts::fillet(boundary, wire, radius.clone())
+    })
+    .map_err(|e| e.shell(index))
+    .and_then(|shell| finish_rolled(solid, index, shell, tol))
+    .or_else(|error| match error.code {
+        Code::OutsideNeighbour => {
+            let shell =
+                super::continued_support::fillet(boundary, wire, radius.clone(), tol, error)?;
             finish(solid, index, shell, tol)
-        })
-        .map_err(|e| e.operation(operation))
+        }
+        Code::BlendConstructionFailed => {
+            super::split_supports::fillet(boundary, wire, radius.clone(), tol)
+                .and_then(|shell| finish_rolled(solid, index, shell, tol).ok())
+                .ok_or(error)
+        }
+        _ => Err(error),
+    })
+    .map_err(|e| e.operation(operation))
 }
 
 /// Equal-radius blends on selected edges of a modeling solid, including spherical corners.

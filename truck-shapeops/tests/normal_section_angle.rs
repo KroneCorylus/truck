@@ -289,3 +289,31 @@ fn changing_the_wedge_keeps_the_reference_setback_and_bevel_angle() {
         }
     }
 }
+
+/// The bevel fills the corner instead of cutting it.
+#[test]
+fn concave_edges_take_angles_too() {
+    let points = [(0., 0.), (3., 0.), (3., 1.), (1., 1.), (1., 3.), (0., 3.)];
+    let vertices = points.map(|(x, y)| builder::vertex(Point3::new(x, y, 0.)));
+    let profile: Wire = (0..6)
+        .map(|i| builder::line(&vertices[i], &vertices[(i + 1) % 6]))
+        .collect();
+    let face = builder::try_attach_plane(&[profile]).unwrap();
+    let solid: Solid = builder::tsweep(&face, 2. * Vector3::unit_z());
+    let base = Point3::new(1., 1., 0.);
+    let edge = common::blend::edge_through(&solid.boundaries()[0], base + Vector3::unit_z());
+    let sides = solid
+        .face_iter()
+        .filter(|f| f.edge_iter().any(|e| e.id() == edge.id()));
+    let sides: Vec<_> = sides.map(Face::id).collect();
+    assert_eq!(sides.len(), 2);
+    for (edge, reference) in [(edge.clone(), sides[0]), (edge.inverse(), sides[1])] {
+        let angle = 30_f64.to_radians();
+        let wire = vec![edge].into();
+        let result =
+            try_chamfer_solid_along_wire_angle(&solid, &wire, reference, 0.5, Rad(angle), 1e-3)
+                .unwrap();
+        let expected = 10. + 0.5 * 0.5 * angle.tan() / 2. * 2.;
+        common::assert_solid(&result.solid, expected, &[0], 1e-3);
+    }
+}

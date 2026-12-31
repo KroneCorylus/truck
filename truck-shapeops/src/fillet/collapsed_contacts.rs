@@ -5,11 +5,32 @@ fn wall_normal((kind, sense): (Elementary, bool), p: Point3) -> Vector3 {
     match kind {
         Elementary::Cylinder { origin, axis, .. } => {
             let q = p - origin;
-            (q - axis * q.dot(axis)).normalize()
+            (q - axis * q.dot(axis)).normalize() * if sense { 1. } else { -1. }
         }
         Elementary::Plane(plane) => plane.normal() * if sense { 1. } else { -1. },
         _ => unreachable!(),
     }
+}
+
+/// The cap contacts of a rim.
+struct Contacts {
+    /// Contact per rim vertex.
+    points: Vec<Point3>,
+    /// The rim vertex whose cap vertex each one shares.
+    groups: Vec<usize>,
+    /// The arcs without a cap contact of their own.
+    collapsed: Vec<bool>,
+    folds: Vec<Fold>,
+}
+
+/// Arcs of one wall around `center`, tighter than the ball. Their round is the part of a spindle
+/// torus below its `apex`; above it, the rounds of both plane neighbours meet in a crease.
+struct Fold {
+    /// Rim vertices from the start to the end of the arcs.
+    vertices: Vec<usize>,
+    center: Point3,
+    radius: f64,
+    apex: Point3,
 }
 
 /// A rim between a cap and perpendicular walls, ordered along the material boundary.
@@ -20,6 +41,7 @@ struct Rim<'a> {
     closed: bool,
     points: &'a [Point3],
     supports: &'a [(Elementary, bool)],
+    /// Centre and radius per cylindrical wall, negative where the wall is concave.
     cylinders: &'a [Option<(Point3, f64)>],
 }
 
@@ -29,17 +51,40 @@ impl Rim<'_> {
         self.points[j] - wall_normal(self.supports[k], self.points[j]) * self.radius
     }
 
-    /// Cap contacts per vertex, the vertex group sharing each one, and which arcs collapsed.
-    ///
+    /// The arcs `run` of a single wall between two planes, whose ball turns the corner before it
+    /// reaches them.
+    fn fold(&self, run: &[usize], neighbors: [Option<usize>; 2]) -> Option<Fold> {
+        let nv = self.points.len();
+        let (center, radius) = self.cylinders[run[0]]?;
+        let one_wall = run
+            .iter()
+            .all(|&k| self.cylinders[k].is_some_and(|(c, r)| c.near(&center) && r.near(&radius)));
+        let straight = |k: Option<usize>| k.is_some_and(|k| self.cylinders[k].is_none());
+        if !one_wall || !neighbors.into_iter().all(straight) {
+            return None;
+        }
+        let depth = self.radius - (radius * (2. * self.radius - radius)).sqrt();
+        Some(Fold {
+            vertices: (run.iter().copied())
+                .chain(run.last().map(|k| (k + 1) % nv))
+                .collect(),
+            center,
+            radius,
+            apex: center - self.normal * depth,
+        })
+    }
+
     /// Moving inward by the fillet radius shrinks a corner arc to the difference of the radii.
     /// The arc stays while it has a larger radius and distinct ends. Otherwise the ball rolling
     /// along one neighbour meets the other before turning the corner, and the contact is the
-    /// crossing of the neighbouring contacts. That ball must reach the whole corner within
-    /// `TOLERANCE`; a wider gap is a real fold and is rejected.
-    #[allow(clippy::type_complexity)]
-    fn cap_contacts(&self) -> Option<(Vec<Point3>, Vec<usize>, Vec<bool>)> {
+    /// crossing of the neighbouring contacts. The corner is a sphere if that ball reaches all of
+    /// it within `TOLERANCE`, and folds if there is a wider gap.
+    fn cap_contacts(&self) -> Option<Contacts> {
         let (n, nv) = (self.supports.len(), self.points.len());
-        let bend = |k: usize| self.cylinders[k].map_or(f64::INFINITY, |(_, r)| r);
+        let bend = |k: usize| match self.cylinders[k] {
+            Some((_, r)) if r > 0. => r,
+            _ => f64::INFINITY,
+        };
         // A tangency error moves the two contacts apart along the flatter one, which still
         // contains the contact fixed by the tighter wall.
         let mut cap_points = (0..nv)
@@ -53,6 +98,7 @@ impl Rim<'_> {
             })
             .collect::<Option<Vec<_>>>()?;
         let mut groups: Vec<usize> = (0..nv).collect();
+        let mut folds = Vec::new();
 
         let collapsed: Vec<bool> = (0..n)
             .map(|k| {
@@ -92,15 +138,19 @@ impl Rim<'_> {
                 (Some(_), None) => self.own_contact(last, end),
                 (None, None) => return None,
             };
-            for k in (0..len).map(|i| (first + i) % n) {
+            let run: Vec<_> = (0..len).map(|i| (first + i) % n).collect();
+            let reached = run.iter().all(|&k| {
                 let curve = self.wire[k].oriented_curve();
                 let (a, b) = curve.range_tuple();
-                if !(0..=16).all(|i| {
+                (0..=16).all(|i| {
                     let p = curve.subs(a + (b - a) * i as f64 / 16.);
                     (p.distance(contact) - self.radius).abs() <= TOLERANCE
-                }) {
-                    return None;
-                }
+                })
+            });
+            if !reached {
+                folds.push(self.fold(&run, [before, after])?);
+            }
+            for k in run {
                 for j in [k, (k + 1) % nv] {
                     cap_points[j] = contact;
                     groups[j] = start;
@@ -112,7 +162,7 @@ impl Rim<'_> {
             for j in [k, (k + 1) % nv] {
                 let q = cap_points[j];
                 let error = match self.cylinders[k] {
-                    Some((center, r)) => q.distance(center) - (r - self.radius),
+                    Some((center, r)) => q.distance(center) - (r - self.radius).abs(),
                     None => (q - self.own_contact(k, j)).dot(wall_normal(self.supports[k], q)),
                 };
                 if !error.is_finite() || error.abs() > 1e-8 {
@@ -120,7 +170,58 @@ impl Rim<'_> {
                 }
             }
         }
-        Some((cap_points, groups, collapsed))
+        Some(Contacts {
+            points: cap_points,
+            groups,
+            collapsed,
+            folds,
+        })
+    }
+
+    /// Where the rounds beside `fold` meet, from their common cap contact to the apex.
+    ///
+    /// Above the line from the cap contact to the axis of the arc, both walls are equally far away.
+    /// The crease is the section of either round, stretched along this line to an ellipse.
+    fn crease(&self, fold: &Fold, cap: &Vertex, apex: &Vertex) -> Option<Edge> {
+        let gap = self.radius - fold.radius;
+        let angle = gap.atan2((fold.radius * (2. * self.radius - fold.radius)).sqrt());
+        // A STEP file has no parameters for an arc, and readers take one below `TOLERANCE` for the
+        // whole ellipse. A chord replaces it if the arc rises less than the tolerance above it.
+        if angle < 2. * TOLERANCE {
+            let rise = self.radius * angle * angle / 8.;
+            return (rise < TOLERANCE).then(|| builder::line(cap, apex));
+        }
+        let up = self.normal * self.radius;
+        let along = (fold.center - cap.point()) * (self.radius / gap);
+        let ellipse = Matrix4::from_cols(
+            up.extend(0.),
+            along.extend(0.),
+            up.cross(along).normalize().extend(0.),
+            (cap.point() - up).to_homogeneous(),
+        );
+        let arc = TrimmedCurve::new(UnitCircle::new(), (0., angle));
+        let curve = Curve::Conic(Processor::with_transform(arc, ellipse));
+        Some(Edge::new(cap, apex, curve))
+    }
+}
+
+/// The shorter circular arc between two points around `center`.
+fn arc(from: &Vertex, to: &Vertex, center: Point3) -> Edge {
+    let (a, b) = (from.point() - center, to.point() - center);
+    builder::circle_arc(from, to, center + (a + b).normalize() * a.magnitude())
+}
+
+/// A section of the new round, from the cap to the wall.
+struct Section {
+    /// The part above the apex of a fold, shared by the rounds beside it.
+    crease: Option<Edge>,
+    arc: Edge,
+}
+
+impl Section {
+    fn edges(&self, folded: bool) -> Wire {
+        let crease = self.crease.iter().filter(|_| !folded).cloned();
+        crease.chain([self.arc.clone()]).collect()
     }
 }
 
@@ -199,11 +300,11 @@ pub(super) fn fillet<R: ScalarFunctionD1>(shell: &Shell, selected: &Wire, law: R
                 axis,
                 radius: r,
             } => {
-                if !sense || axis.cross(normal).magnitude() > 1e-8 {
+                if axis.cross(normal).magnitude() > 1e-8 {
                     return None;
                 }
                 let center = origin + axis * (e.front().point() - origin).dot(axis);
-                cylinders[k] = Some((center, r));
+                cylinders[k] = Some((center, if sense { r } else { -r }));
             }
             _ => return None,
         };
@@ -228,7 +329,12 @@ pub(super) fn fillet<R: ScalarFunctionD1>(shell: &Shell, selected: &Wire, law: R
         supports: &supports,
         cylinders: &cylinders,
     };
-    let (cap_points, groups, collapsed) = rim.cap_contacts()?;
+    let Contacts {
+        points: cap_points,
+        groups,
+        collapsed,
+        folds,
+    } = rim.cap_contacts()?;
     let mut cap_vertices: Vec<Vertex> = cap_points.iter().copied().map(Vertex::new).collect();
     for j in 0..nv {
         cap_vertices[j] = cap_vertices[groups[j]].clone();
@@ -237,18 +343,36 @@ pub(super) fn fillet<R: ScalarFunctionD1>(shell: &Shell, selected: &Wire, law: R
         .iter()
         .map(|p| Vertex::new(*p - normal * radius))
         .collect();
-    let section = |cap: &Vertex, wall: &Vertex| {
-        let center = cap.point() - normal * radius;
-        let mid = center + ((cap.point() - center) + (wall.point() - center)).normalize() * radius;
-        builder::circle_arc(cap, wall, mid)
-    };
-    let sections: Vec<Edge> = (0..nv)
-        .map(|j| section(&cap_vertices[j], &wall_vertices[j]))
+    let mut sections: Vec<_> = (0..nv)
+        .map(|j| Section {
+            crease: None,
+            arc: arc(
+                &cap_vertices[j],
+                &wall_vertices[j],
+                cap_points[j] - normal * radius,
+            ),
+        })
         .collect();
+    let mut folded = vec![None; n];
+    for fold in &folds {
+        let apex = Vertex::new(fold.apex);
+        let crease = rim.crease(fold, &cap_vertices[fold.vertices[0]], &apex)?;
+        for &j in &fold.vertices {
+            let inward = (fold.center - points[j]).normalize();
+            let center = points[j] + inward * radius - normal * radius;
+            sections[j] = Section {
+                crease: Some(crease.clone()),
+                arc: arc(&apex, &wall_vertices[j], center),
+            };
+        }
+        for &k in &fold.vertices[..fold.vertices.len() - 1] {
+            folded[k] = Some(fold);
+        }
+    }
     let mut cross = HashMap::default();
-    for e in &sections {
-        cross.insert((e.front().id(), e.back().id()), e.clone());
-        cross.insert((e.back().id(), e.front().id()), e.inverse());
+    for Section { arc, .. } in &sections {
+        cross.insert((arc.front().id(), arc.back().id()), arc.clone());
+        cross.insert((arc.back().id(), arc.front().id()), arc.inverse());
     }
     let mut cap_edges = Vec::new();
     let mut wall_edges = Vec::new();
@@ -289,16 +413,25 @@ pub(super) fn fillet<R: ScalarFunctionD1>(shell: &Shell, selected: &Wire, law: R
         if let Some(edge) = &cap_edge {
             boundary.push_back(edge.inverse());
         }
-        boundary.extend([sections[k].clone(), wall.clone(), sections[j].inverse()]);
+        boundary.extend(sections[k].edges(folded[k].is_some()));
+        boundary.push_back(wall.clone());
+        boundary.extend(sections[j].edges(folded[k].is_some()).inverse());
         // Below `TOLERANCE` the kernel identifies a torus with a sphere. The sphere through the
         // wall contact that touches the cap differs from it by less than half that distance.
         let ball = match cylinders[k] {
+            _ if folded[k].is_some() => None,
             _ if collapsed[k] => Some((cap_points[k] - normal * radius, radius)),
-            Some((center, r)) if r - radius <= TOLERANCE => Some((center - normal * r, r)),
+            Some((center, r)) if (0. ..=radius + TOLERANCE).contains(&r) => {
+                Some((center - normal * r, r))
+            }
             _ => None,
         };
         // Sweep the section square to this wall: a shared one may carry the tangency error.
-        let profile = section(&Vertex::new(rim.own_contact(k, k)), &wall_vertices[k]);
+        let own = rim.own_contact(k, k);
+        let profile = match folded[k] {
+            Some(_) => sections[k].arc.clone(),
+            None => arc(&Vertex::new(own), &wall_vertices[k], own - normal * radius),
+        };
         let mut surface: Surface = if let Some((center, radius)) = ball {
             let curve = e.oriented_curve();
             let (a, b) = curve.range_tuple();
@@ -327,11 +460,11 @@ pub(super) fn fillet<R: ScalarFunctionD1>(shell: &Shell, selected: &Wire, law: R
         } else {
             ExtrudedCurve::by_extrusion(profile.oriented_curve(), points[j] - points[k]).into()
         };
-        let sec = sections[k].oriented_curve();
+        let sec = sections[k].arc.oriented_curve();
         let (a, b) = sec.range_tuple();
         let p = sec.subs((a + b) * 0.5);
         let uv = surface.search_parameter(p, None, 100)?;
-        let center = cap_points[k] - normal * radius;
+        let center = own - normal * radius;
         if surface.normal(uv.0, uv.1).dot(p - center) < 0. {
             surface.invert();
         }

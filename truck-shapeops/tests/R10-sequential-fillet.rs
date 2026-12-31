@@ -1,6 +1,8 @@
 //! Original R10 input and sequential fillets around a shared cube corner.
 mod common;
 use std::collections::HashSet;
+use std::f64::consts::FRAC_PI_2;
+use truck_meshalgo::prelude::*;
 use truck_modeling::*;
 use truck_shapeops::fillet::{fillet_solid_along_wire, fillet_solid_edges, BlendResult};
 
@@ -11,14 +13,16 @@ fn input() -> Solid {
 
 fn second_wire(solid: &Solid) -> Wire { second_wire_at(solid, 70.0, false) }
 
+/// Moves the first round to the edge along z at the origin, and the second to the rim at z = `size`.
+fn canonical(p: Point3, size: f64, swapped: bool) -> Point3 {
+    match swapped {
+        true => Point3::new(size - p.z, p.y, size - p.x),
+        false => p,
+    }
+}
+
 fn second_wire_at(solid: &Solid, size: f64, swapped: bool) -> Wire {
-    let canonical = |p: Point3| {
-        if swapped {
-            Point3::new(size - p.z, p.y, size - p.x)
-        } else {
-            p
-        }
-    };
+    let canonical = |p: Point3| canonical(p, size, swapped);
     let top = solid
         .face_iter()
         .find(|face| {
@@ -162,6 +166,27 @@ fn smaller_second_radius_on_original_fixture_preserves_geometry_and_history() {
     assert_eq!(before, serde_json::to_string(&solid.compress()).unwrap());
 }
 
+/// Checks that the ball rolling inside the walls and under the cap touches all of the rounds.
+fn assert_ball(result: &BlendResult, size: f64, first: f64, radius: f64, swapped: bool) {
+    // Rounds without a collapsed contact are fitted within the tolerance, all others are exact.
+    let limit = if radius < first { 0.001 } else { 1e-6 };
+    let rounds: Shell = result.generated_faces.clone().into();
+    for face in rounds.triangulation(0.001).face_iter() {
+        let mut mesh = face.surface().unwrap();
+        mesh.remove_unused_attrs();
+        for &p in mesh.positions() {
+            let p = canonical(p, size, swapped);
+            // Distance to the walls, which a cylinder of the first radius joins.
+            let depth = match p.x < first && p.y < first {
+                true => first - (p.x - first).hypot(p.y - first),
+                false => p.x.min(p.y),
+            };
+            let error = (radius - depth).hypot(p.z - size + radius) - radius;
+            assert!(error.abs() < limit, "{p:?} is {error:e} off the ball");
+        }
+    }
+}
+
 #[test]
 fn sequential_radii_sizes_and_edge_orders() {
     for size in [10.0, 70.0] {
@@ -197,31 +222,33 @@ fn sequential_radii_sizes_and_edge_orders() {
                 let solid = first.solid;
                 let before = serde_json::to_string(&solid.compress()).unwrap();
                 let wire = second_wire_at(&solid, size, swapped);
-                for ratio in [0.5, 1.0, 1.2] {
+                for ratio in [0.5, 1.0, 1.2, 3.0] {
                     let radius = ratio * first_radius;
+                    // A ball larger than the first round folds over it.
+                    let kept = match ratio > 1.0 {
+                        true => common::blend::kept_by_fold(FRAC_PI_2, first_radius, radius),
+                        false => 0.,
+                    };
+                    let volume = expected_volume(size, first_radius, radius) + kept;
                     for wire in [wire.clone(), wire.inverse()] {
-                        let result = fillet_solid_along_wire(&solid, &wire, radius, 0.001);
-                        if ratio <= 1.0 {
-                            let result =
-                                result.expect("regular or collapsed-contact second fillet");
-                            assert_history(&solid, &result, 3);
-                            common::assert_solid(
-                                &result.solid,
-                                expected_volume(size, first_radius, radius),
-                                &[0],
-                                0.001,
-                            );
-                            if ratio == 1.0 {
-                                common::blend::assert_step(
-                                    &result.solid,
-                                    expected_volume(size, first_radius, radius),
-                                    0.001,
-                                );
-                                assert_spherical_corner(&result, radius);
-                            }
-                        } else {
-                            assert!(result.is_none(), "size={size}, first={first_radius}, second={radius}, swapped={swapped}");
+                        let result = fillet_solid_along_wire(&solid, &wire, radius, 0.001)
+                            .expect("regular, collapsed or folded second fillet");
+                        assert_history(&solid, &result, 3);
+                        common::assert_solid(&result.solid, volume, &[0], 0.001);
+                        assert_ball(&result, size, first_radius, radius, swapped);
+                        if ratio >= 1.0 {
+                            common::blend::assert_step(&result.solid, volume, 0.001);
                         }
+                        if ratio == 1.0 {
+                            assert_spherical_corner(&result, radius);
+                        }
+                        assert_eq!(before, serde_json::to_string(&solid.compress()).unwrap());
+                    }
+                }
+                // Nothing of the cap would be left.
+                for radius in [size, size + 1.] {
+                    for wire in [wire.clone(), wire.inverse()] {
+                        assert!(fillet_solid_along_wire(&solid, &wire, radius, 0.001).is_none());
                         assert_eq!(before, serde_json::to_string(&solid.compress()).unwrap());
                     }
                 }
