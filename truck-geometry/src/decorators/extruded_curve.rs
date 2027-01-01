@@ -38,6 +38,26 @@ where
     #[inline(always)]
     fn subs(&self, u: f64, v: f64) -> C::Point { self.curve.subs(u) + self.vector * v }
     #[inline(always)]
+    fn is_resolved(&self, u: f64, _: f64) -> bool { self.curve.is_resolved(u) }
+    #[inline(always)]
+    fn try_subs(&self, u: f64, v: f64) -> Option<C::Point> {
+        Some(self.curve.try_subs(u)? + self.vector * v)
+    }
+    #[inline(always)]
+    fn ders(&self, max_order: usize, u: f64, v: f64) -> SurfaceDers<C::Vector> {
+        self.try_ders(max_order, u, v)
+            .expect("unresolved curve sample")
+    }
+    fn try_ders(&self, max_order: usize, u: f64, v: f64) -> Option<SurfaceDers<C::Vector>> {
+        let mut ders = SurfaceDers::new(max_order);
+        ders[0][0] = self.try_subs(u, v)?.to_vec();
+        for m in 1..=max_order {
+            ders[0][m] = self.der_mn(0, m, u, v);
+            ders[m][0] = self.der_mn(m, 0, u, v);
+        }
+        Some(ders)
+    }
+    #[inline(always)]
     fn uder(&self, u: f64, _: f64) -> C::Vector { self.curve.der(u) }
     #[inline(always)]
     fn vder(&self, _: f64, _: f64) -> C::Vector { self.vector }
@@ -76,13 +96,20 @@ impl<C: ParameterDivision1D, V> ParameterDivision2D for ExtrudedCurve<C, V> {
     #[inline(always)]
     fn parameter_division(
         &self,
-        (urange, vrange): ((f64, f64), (f64, f64)),
+        range: ((f64, f64), (f64, f64)),
         tol: f64,
     ) -> (Vec<f64>, Vec<f64>) {
-        (
-            self.curve.parameter_division(urange, tol).0,
-            vec![vrange.0, vrange.1],
-        )
+        self.try_parameter_division(range, tol)
+            .expect("unresolved curve sample")
+    }
+    #[inline(always)]
+    fn try_parameter_division(
+        &self,
+        (urange, vrange): ((f64, f64), (f64, f64)),
+        tol: f64,
+    ) -> Option<(Vec<f64>, Vec<f64>)> {
+        let (udiv, _) = self.curve.try_parameter_division(urange, tol)?;
+        Some((udiv, vec![vrange.0, vrange.1]))
     }
 }
 
@@ -103,7 +130,8 @@ where
         let ((a, b), (c, d)) = range;
         if (hint.0 != a && hint.0 != b)
             || ![a, b, c, d].iter().all(|x| x.is_finite())
-            || !self.curve.subs(a).near2(&self.curve.subs(b))
+            || !(self.curve.try_subs(a).zip(self.curve.try_subs(b)))
+                .is_some_and(|(front, back)| front.near2(&back))
         {
             return hint;
         }
@@ -124,8 +152,11 @@ where
             let delta = point - self.curve.subs(u);
             let du = (delta.dot(tangent) * vv - delta.dot(self.vector) * uv) / det;
             let u = (u + du).clamp(u.min(next), u.max(next));
-            let v = ((point - self.curve.subs(u)).dot(self.vector) / vv).clamp(c.min(d), c.max(d));
-            let candidate_distance = self.subs(u, v).distance2(point);
+            let Some(start) = self.curve.try_subs(u) else {
+                continue;
+            };
+            let v = ((point - start).dot(self.vector) / vv).clamp(c.min(d), c.max(d));
+            let candidate_distance = (start + self.vector * v).distance2(point);
             if candidate_distance < distance {
                 distance = candidate_distance;
                 hint = (u, v);

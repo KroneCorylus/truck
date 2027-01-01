@@ -563,11 +563,18 @@ fn conic_extrusion_include(surface: &ExtrudedCurve<Curve, Vector3>, curve: &Curv
     }
 }
 
+impl TryFrom<HomotopySurface<Curve, Curve>> for Surface {
+    type Error = errors::Error;
+    fn try_from(surface: HomotopySurface<Curve, Curve>) -> Result<Self> {
+        let lift = |curve: &Curve| curve.try_lift_up().ok_or(errors::Error::NoNurbsForm);
+        let homotopy = BSplineSurface::homotopy(lift(surface.curve0())?, lift(surface.curve1())?);
+        Ok(NurbsSurface::new(homotopy).into())
+    }
+}
+
 impl ToSameGeometry<Surface> for HomotopySurface<Curve, Curve> {
     fn to_same_geometry(&self) -> Surface {
-        let curve0 = self.curve0().clone().lift_up();
-        let curve1 = self.curve1().clone().lift_up();
-        NurbsSurface::new(BSplineSurface::homotopy(curve0, curve1)).into()
+        Surface::try_from(self.clone()).expect("curve has no NURBS form for homotopy")
     }
 }
 

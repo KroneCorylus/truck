@@ -97,6 +97,7 @@ where
     fn der_n(&self, n: usize, t: f64) -> Self::Vector { self.ic.der_n(n, t) }
     #[inline(always)]
     fn subs(&self, t: f64) -> Point3 { self.ic.subs(t) }
+    fn is_resolved(&self, t: f64) -> bool { self.ic.is_resolved(t) }
     fn try_subs(&self, t: f64) -> Option<Point3> { self.ic.try_subs(t) }
     #[inline(always)]
     fn der(&self, t: f64) -> Vector3 { self.ic.der(t) }
@@ -344,8 +345,8 @@ where
             z: s,
             w: t,
         } = parameters;
-        let p0 = surface0.subs(u, v);
-        let p1 = surface1.subs(s, t);
+        let p0 = surface0.try_subs(u, v)?;
+        let p1 = surface1.try_subs(s, t)?;
         if p0.distance2(start0) > distance_budget2 || p1.distance2(start1) > distance_budget2 {
             return None;
         }
@@ -611,8 +612,7 @@ fn polar_curvature_form<S: ParametricSurface3D>(
         } else {
             (parameter, v)
         };
-        let n = surface.normal(u, v);
-        if !surface.subs(u, v).near(&point) || !n.cross(normal).so_small() {
+        if !surface.try_subs(u, v)?.near(&point) || !surface.normal(u, v).cross(normal).so_small() {
             return None;
         }
         let (direction, acceleration) = if collapse_v {

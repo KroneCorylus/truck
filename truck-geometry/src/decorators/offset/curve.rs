@@ -12,6 +12,10 @@ where
     #[inline(always)]
     fn subs(&self, t: f64) -> Self::Point { self.entity.subs(t) + self.offset.subs(t) }
     #[inline(always)]
+    fn is_resolved(&self, t: f64) -> bool {
+        self.entity.is_resolved(t) && self.offset.is_resolved(t)
+    }
+    #[inline(always)]
     fn der(&self, t: f64) -> Self::Vector { self.entity.der(t) + self.offset.der(t) }
     #[inline(always)]
     fn der2(&self, t: f64) -> Self::Vector { self.entity.der2(t) + self.offset.der2(t) }
@@ -55,6 +59,8 @@ where
     #[inline(always)]
     fn subs(&self, t: f64) -> Self::Point { self.ders(0, t)[0] }
     #[inline(always)]
+    fn is_resolved(&self, t: f64) -> bool { self.entity.is_resolved(t) }
+    #[inline(always)]
     fn der(&self, t: f64) -> Self::Vector { self.ders(1, t)[1] }
     #[inline(always)]
     fn der2(&self, t: f64) -> Self::Vector { self.ders(2, t)[2] }
@@ -87,6 +93,13 @@ where
     #[inline]
     fn parameter_division(&self, range: (f64, f64), tol: f64) -> (Vec<f64>, Vec<Self::Point>) {
         algo::curve::parameter_division(self, range, tol)
+    }
+    fn try_parameter_division(
+        &self,
+        range: (f64, f64),
+        tol: f64,
+    ) -> Option<(Vec<f64>, Vec<Self::Point>)> {
+        algo::curve::try_parameter_division(self, range, tol)
     }
 }
 

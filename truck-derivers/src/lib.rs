@@ -474,6 +474,7 @@ pub fn derive_parameter_division_2d(input: TokenStream) -> TokenStream {
             let methods = methods! {
                 variants, trait_name,
                 fn parameter_division(&self, range: ((f64, f64), (f64, f64)), tol: f64) -> (Vec<f64>, Vec<f64>),
+                fn try_parameter_division(&self, range: ((f64, f64), (f64, f64)), tol: f64) -> Option<(Vec<f64>, Vec<f64>)>,
             };
             quote! {
                 #[automatically_derived]
@@ -499,6 +500,9 @@ pub fn derive_parameter_division_2d(input: TokenStream) -> TokenStream {
                     #field_type: #trait_name {
                     fn parameter_division(&self, range: ((f64, f64), (f64, f64)), tol: f64) -> (Vec<f64>, Vec<f64>) {
                         self.0.parameter_division(range, tol)
+                    }
+                    fn try_parameter_division(&self, range: ((f64, f64), (f64, f64)), tol: f64) -> Option<(Vec<f64>, Vec<f64>)> {
+                        self.0.try_parameter_division(range, tol)
                     }
                 }
             }
@@ -526,11 +530,13 @@ pub fn derive_parametric_curve(input: TokenStream) -> TokenStream {
                 variants,
                 trait_name,
                 fn subs(&self, t: f64) -> Self::Point,
+                fn is_resolved(&self, t: f64) -> bool,
                 fn try_subs(&self, t: f64) -> Option<Self::Point>,
                 fn der(&self, t: f64) -> Self::Vector,
                 fn der2(&self, t: f64) -> Self::Vector,
                 fn der_n(&self, n: usize, t: f64) -> Self::Vector,
                 fn ders(&self, n: usize, t: f64) -> CurveDers<Self::Vector>,
+                fn try_ders(&self, n: usize, t: f64) -> Option<CurveDers<Self::Vector>>,
                 fn parameter_range(&self,) -> ParameterRange,
                 fn period(&self,) -> Option<f64>,
             );
@@ -561,11 +567,13 @@ pub fn derive_parametric_curve(input: TokenStream) -> TokenStream {
                     type Point = <#field_type as #trait_name>::Point;
                     type Vector = <#field_type as #trait_name>::Vector;
                     fn subs(&self, t: f64) -> Self::Point { self.0.subs(t) }
-                fn try_subs(&self, t: f64) -> Option<Self::Point> { self.0.try_subs(t) }
+                    fn is_resolved(&self, t: f64) -> bool { self.0.is_resolved(t) }
+                    fn try_subs(&self, t: f64) -> Option<Self::Point> { self.0.try_subs(t) }
                     fn der(&self, t: f64) -> Self::Vector { self.0.der(t) }
                     fn der2(&self, t: f64) -> Self::Vector { self.0.der2(t) }
                     fn der_n(&self, n: usize, t: f64) -> Self::Vector { self.0.der_n(n, t) }
                     fn ders(&self, n: usize, t: f64) -> CurveDers<Self::Vector> { self.0.ders(n, t) }
+                    fn try_ders(&self, n: usize, t: f64) -> Option<CurveDers<Self::Vector>> { self.0.try_ders(n, t) }
                     fn parameter_range(&self) -> ParameterRange { self.0.parameter_range() }
                     fn period(&self) -> Option<f64> { self.0.period() }
                 }
@@ -594,6 +602,8 @@ pub fn derive_parametric_surface(input: TokenStream) -> TokenStream {
                 variants,
                 trait_name,
                 fn subs(&self, s: f64, t: f64) -> Self::Point,
+                fn is_resolved(&self, s: f64, t: f64) -> bool,
+                fn try_subs(&self, s: f64, t: f64) -> Option<Self::Point>,
                 fn uder(&self, s: f64, t: f64) -> Self::Vector,
                 fn vder(&self, s: f64, t: f64) -> Self::Vector,
                 fn uuder(&self, s: f64, t: f64) -> Self::Vector,
@@ -601,6 +611,7 @@ pub fn derive_parametric_surface(input: TokenStream) -> TokenStream {
                 fn vvder(&self, s: f64, t: f64) -> Self::Vector,
                 fn der_mn(&self, m: usize, n: usize, s: f64, t: f64) -> Self::Vector,
                 fn ders(&self, max_order: usize, u: f64, v: f64) -> SurfaceDers<Self::Vector>,
+                fn try_ders(&self, max_order: usize, u: f64, v: f64) -> Option<SurfaceDers<Self::Vector>>,
                 fn parameter_range(&self,) -> (truck_geotrait::ParameterRange, truck_geotrait::ParameterRange),
                 fn u_period(&self,) -> Option<f64>,
                 fn v_period(&self,) -> Option<f64>,
@@ -634,6 +645,10 @@ pub fn derive_parametric_surface(input: TokenStream) -> TokenStream {
                     #[inline(always)]
                     fn subs(&self, s: f64, t: f64) -> Self::Point { self.0.subs(s, t) }
                     #[inline(always)]
+                    fn is_resolved(&self, s: f64, t: f64) -> bool { self.0.is_resolved(s, t) }
+                    #[inline(always)]
+                    fn try_subs(&self, s: f64, t: f64) -> Option<Self::Point> { self.0.try_subs(s, t) }
+                    #[inline(always)]
                     fn uder(&self, s: f64, t: f64) -> Self::Vector { self.0.uder(s, t) }
                     #[inline(always)]
                     fn vder(&self, s: f64, t: f64) -> Self::Vector { self.0.vder(s, t) }
@@ -648,6 +663,10 @@ pub fn derive_parametric_surface(input: TokenStream) -> TokenStream {
                     #[inline(always)]
                     fn ders(&self, max_order: usize, s: f64, t: f64) -> SurfaceDers<Self::Vector> {
                         self.0.ders(max_order, s, t)
+                    }
+                    #[inline(always)]
+                    fn try_ders(&self, max_order: usize, s: f64, t: f64) -> Option<SurfaceDers<Self::Vector>> {
+                        self.0.try_ders(max_order, s, t)
                     }
                     #[inline(always)]
                     fn parameter_range(&self,) -> ((std::ops::Bound<f64>, std::ops::Bound<f64>), (std::ops::Bound<f64>, std::ops::Bound<f64>)) {
@@ -687,6 +706,8 @@ pub fn derive_parametric_surface3d(input: TokenStream) -> TokenStream {
                 variants,
                 trait_name0,
                 fn subs(&self, s: f64, t: f64) -> Self::Point,
+                fn is_resolved(&self, s: f64, t: f64) -> bool,
+                fn try_subs(&self, s: f64, t: f64) -> Option<Self::Point>,
                 fn uder(&self, s: f64, t: f64) -> Self::Vector,
                 fn vder(&self, s: f64, t: f64) -> Self::Vector,
                 fn uuder(&self, s: f64, t: f64) -> Self::Vector,
@@ -694,6 +715,7 @@ pub fn derive_parametric_surface3d(input: TokenStream) -> TokenStream {
                 fn vvder(&self, s: f64, t: f64) -> Self::Vector,
                 fn der_mn(&self, m: usize, n: usize, s: f64, t: f64) -> Self::Vector,
                 fn ders(&self, max_order: usize, u: f64, v: f64) -> SurfaceDers<Self::Vector>,
+                fn try_ders(&self, max_order: usize, u: f64, v: f64) -> Option<SurfaceDers<Self::Vector>>,
                 fn parameter_range(&self,) -> (truck_geotrait::ParameterRange, truck_geotrait::ParameterRange),
                 fn u_period(&self,) -> Option<f64>,
                 fn v_period(&self,) -> Option<f64>,
@@ -708,7 +730,7 @@ pub fn derive_parametric_surface3d(input: TokenStream) -> TokenStream {
                 impl #gen #trait_name0 for #ty #gen
                 where
                     #(#where_predicates,)*
-                    #(#tys: #trait_name0,)* {
+                    #(#tys: #trait_name1,)* {
                     type Point = Point3;
                     type Vector = Vector3;
                     #(#methods0)*
@@ -718,7 +740,7 @@ pub fn derive_parametric_surface3d(input: TokenStream) -> TokenStream {
                 impl #gen #trait_name1 for #ty #gen
                 where
                     #(#where_predicates,)*
-                    #(#tys: #trait_name0,)* {
+                    #(#tys: #trait_name1,)* {
                     #(#methods1)*
                 }
             }
@@ -734,20 +756,25 @@ pub fn derive_parametric_surface3d(input: TokenStream) -> TokenStream {
                 impl #gen #trait_name0 for #ty #gen
                 where
                     #(#where_predicates,)*
-                    #field_type: #trait_name0, {
+                    #field_type: #trait_name1, {
                     type Point = Point3;
                     type Vector = Vector3;
                     fn subs(&self, s: f64, t: f64) -> Self::Point { self.0.subs(s, t) }
+                    fn is_resolved(&self, s: f64, t: f64) -> bool { self.0.is_resolved(s, t) }
+                    fn try_subs(&self, s: f64, t: f64) -> Option<Self::Point> { self.0.try_subs(s, t) }
                     fn uder(&self, s: f64, t: f64) -> Self::Vector { self.0.uder(s, t) }
                     fn vder(&self, s: f64, t: f64) -> Self::Vector { self.0.vder(s, t) }
                     fn uuder(&self, s: f64, t: f64) -> Self::Vector { self.0.uuder(s, t) }
                     fn uvder(&self, s: f64, t: f64) -> Self::Vector { self.0.uvder(s, t) }
                     fn vvder(&self, s: f64, t: f64) -> Self::Vector { self.0.vvder(s, t) }
-                    fn der_mn(&self, m: usize, n: usize, s: f64, t: f64) -> Self::Vector { self.0.der_mn(m, n, u, v) }
+                    fn der_mn(&self, m: usize, n: usize, s: f64, t: f64) -> Self::Vector { self.0.der_mn(m, n, s, t) }
                     fn ders(&self, max_order: usize, u: f64, v: f64) -> SurfaceDers<Self::Vector> {
                         self.0.ders(max_order, u, v)
                     }
-                    fn parameter_range(&self,) -> (truck_geotrait::ParmaterRange, truck_geotrait::ParameterRange) {
+                    fn try_ders(&self, max_order: usize, u: f64, v: f64) -> Option<SurfaceDers<Self::Vector>> {
+                        self.0.try_ders(max_order, u, v)
+                    }
+                    fn parameter_range(&self,) -> (truck_geotrait::ParameterRange, truck_geotrait::ParameterRange) {
                         self.0.parameter_range()
                     }
                     fn u_period(&self) -> Option<f64> { self.0.u_period() }
@@ -757,7 +784,7 @@ pub fn derive_parametric_surface3d(input: TokenStream) -> TokenStream {
                 impl #gen #trait_name1 for #ty #gen
                 where
                     #(#where_predicates,)*
-                    #field_type: #trait_name0, {
+                    #field_type: #trait_name1, {
                     fn normal(&self, u: f64, v: f64) -> Vector3 { self.0.normal(u, v) }
                 }
             }

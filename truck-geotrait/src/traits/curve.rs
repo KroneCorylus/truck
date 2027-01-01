@@ -15,8 +15,13 @@ pub trait ParametricCurve: Clone {
     type Vector: Zero + Copy;
     /// Substitutes the parameter `t`.
     fn subs(&self, t: f64) -> Self::Point;
+    /// Whether the implicit geometry the curve is made of, such as an intersection of surfaces, can
+    /// be evaluated at `t`. Where it cannot, the curve has neither a point nor derivatives, and
+    /// evaluating them may panic. This says nothing about regularity, such as at a cusp.
+    #[inline(always)]
+    fn is_resolved(&self, _t: f64) -> bool { true }
     /// Evaluates a point, returning None if an implicit curve cannot be resolved.
-    fn try_subs(&self, t: f64) -> Option<Self::Point> { Some(self.subs(t)) }
+    fn try_subs(&self, t: f64) -> Option<Self::Point> { self.is_resolved(t).then(|| self.subs(t)) }
     /// Returns the derivation.
     fn der(&self, t: f64) -> Self::Vector;
     /// Returns the 2nd-order derivation.
@@ -26,6 +31,11 @@ pub trait ParametricCurve: Clone {
     /// Returns derivations at the parameter `t` with order `0..=n`.
     fn ders(&self, n: usize, t: f64) -> CurveDers<Self::Vector> {
         (0..=n).map(|i| self.der_n(i, t)).collect()
+    }
+    /// Returns [`ders`](Self::ders) if the curve [is resolved](Self::is_resolved) at `t`.
+    #[inline(always)]
+    fn try_ders(&self, n: usize, t: f64) -> Option<CurveDers<Self::Vector>> {
+        self.is_resolved(t).then(|| self.ders(n, t))
     }
     /// Returns default parameter range
     #[inline(always)]
@@ -84,6 +94,7 @@ impl<C: ParametricCurve> ParametricCurve for &C {
     type Point = C::Point;
     type Vector = C::Vector;
     fn subs(&self, t: f64) -> Self::Point { (*self).subs(t) }
+    fn is_resolved(&self, t: f64) -> bool { (*self).is_resolved(t) }
     fn try_subs(&self, t: f64) -> Option<Self::Point> { (*self).try_subs(t) }
     #[inline(always)]
     fn der(&self, t: f64) -> Self::Vector { (*self).der(t) }
@@ -93,6 +104,10 @@ impl<C: ParametricCurve> ParametricCurve for &C {
     fn der_n(&self, n: usize, t: f64) -> Self::Vector { (*self).der_n(n, t) }
     #[inline(always)]
     fn ders(&self, n: usize, t: f64) -> CurveDers<Self::Vector> { (*self).ders(n, t) }
+    #[inline(always)]
+    fn try_ders(&self, n: usize, t: f64) -> Option<CurveDers<Self::Vector>> {
+        (*self).try_ders(n, t)
+    }
     #[inline(always)]
     fn parameter_range(&self) -> ParameterRange { (*self).parameter_range() }
     #[inline(always)]
@@ -110,6 +125,7 @@ impl<C: ParametricCurve> ParametricCurve for Box<C> {
     type Point = C::Point;
     type Vector = C::Vector;
     fn subs(&self, t: f64) -> Self::Point { (**self).subs(t) }
+    fn is_resolved(&self, t: f64) -> bool { (**self).is_resolved(t) }
     fn try_subs(&self, t: f64) -> Option<Self::Point> { (**self).try_subs(t) }
     #[inline(always)]
     fn der(&self, t: f64) -> Self::Vector { (**self).der(t) }
@@ -119,6 +135,10 @@ impl<C: ParametricCurve> ParametricCurve for Box<C> {
     fn der_n(&self, n: usize, t: f64) -> Self::Vector { (**self).der_n(n, t) }
     #[inline(always)]
     fn ders(&self, n: usize, t: f64) -> CurveDers<Self::Vector> { (**self).ders(n, t) }
+    #[inline(always)]
+    fn try_ders(&self, n: usize, t: f64) -> Option<CurveDers<Self::Vector>> {
+        (**self).try_ders(n, t)
+    }
     #[inline(always)]
     fn parameter_range(&self) -> ParameterRange { (**self).parameter_range() }
     #[inline(always)]

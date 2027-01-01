@@ -154,6 +154,10 @@ where
     #[inline]
     fn subs(&self, u: f64, v: f64) -> Self::Point { Point3::from_vec(self.ders(0, u, v)[0][0]) }
     #[inline]
+    fn is_resolved(&self, u: f64, _: f64) -> bool {
+        self.pcurve0.is_resolved(u) && self.pcurve1.is_resolved(u)
+    }
+    #[inline]
     fn uder(&self, u: f64, v: f64) -> Self::Vector { self.der_mn(1, 0, u, v) }
     #[inline]
     fn vder(&self, u: f64, v: f64) -> Self::Vector { self.der_mn(0, 1, u, v) }
@@ -209,6 +213,13 @@ where
         tol: f64,
     ) -> (Vec<f64>, Vec<f64>) {
         algo::surface::parameter_division(self, range, tol)
+    }
+    fn try_parameter_division(
+        &self,
+        range: ((f64, f64), (f64, f64)),
+        tol: f64,
+    ) -> Option<(Vec<f64>, Vec<f64>)> {
+        algo::surface::try_parameter_division(self, range, tol)
     }
 }
 

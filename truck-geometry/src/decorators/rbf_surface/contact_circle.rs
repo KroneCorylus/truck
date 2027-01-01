@@ -80,7 +80,7 @@ impl ContactCircle {
         }
         let (mut u0, mut v0) = parameters[0].into();
         let (mut u1, mut v1) = parameters[1].into();
-        let (mut p0, mut p1) = (surface0.subs(u0, v0), surface1.subs(u1, v1));
+        let (mut p0, mut p1) = (surface0.try_subs(u0, v0)?, surface1.try_subs(u1, v1)?);
         let mut center = None;
         for _ in 0..100 {
             let (n0, n1) = (surface0.normal(u0, v0), surface1.normal(u1, v1));
@@ -201,7 +201,7 @@ fn next_point(
     if !u.is_finite() || !v.is_finite() {
         return None;
     }
-    let point = surface.subs(u, v);
+    let point = surface.try_subs(u, v)?;
     (0..3)
         .all(|i| point[i].is_finite())
         .then_some((point, (u, v)))

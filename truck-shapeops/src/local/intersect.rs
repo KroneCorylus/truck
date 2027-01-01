@@ -1,5 +1,6 @@
 //! The curves where two surfaces meet, on their own.
 
+use super::boundary_samples;
 use crate::transversal::intersection_curve::intersection_curves;
 use std::f64::consts::PI;
 use truck_geometry::prelude::*;
@@ -39,7 +40,7 @@ pub(crate) fn extend_conic(curve: &Curve, points: impl Iterator<Item = Point3>) 
 /// rectangle's diagonal: planes use their trimmed loops, a bounded curved side uses its bound,
 /// and a side left open
 /// is the range of the projected loops. An angular side is never extended past a turn. `None`
-/// when a boundary point cannot be projected.
+/// when a boundary point cannot be found or projected.
 pub fn parameter_domain(face: &Face, margin: f64) -> Option<Domain> {
     domain_on(&face.surface(), face, margin)
 }
@@ -56,17 +57,26 @@ pub(super) fn domain_on(surface: &Surface, face: &Face, margin: f64) -> Option<D
         Surface::Plane(_) => (None, None),
         _ => surface.try_range_tuple(),
     };
+    let around_axis = angular.is_some()
+        && matches!(
+            surface.elementary(),
+            Some((Elementary::Cylinder { .. } | Elementary::Cone { .. }, _))
+        );
+    let samples = match own {
+        (Some(_), Some(_)) if !around_axis => Vec::new(),
+        _ => boundary_samples(face.edge_iter())?,
+    };
     let mut range: [Option<(f64, f64)>; 2] = [None, None];
     for (side, own) in [own.0, own.1].into_iter().enumerate() {
         range[side] = match angular == Some(side) {
-            true => angular_range(surface, face).or(own),
+            true => angular_range(surface, &samples).or(own),
             false => own,
         };
     }
     if range.iter().any(Option::is_none) {
         let mut projected = [(f64::MAX, f64::MIN); 2];
         let mut hint = None;
-        for p in loop_samples(face) {
+        for &p in &samples {
             let (u, v) = surface.search_nearest_parameter(p, hint, 100)?;
             hint = Some((u, v));
             for (side, value) in [u, v].into_iter().enumerate() {
@@ -89,18 +99,9 @@ pub(super) fn domain_on(surface: &Surface, face: &Face, margin: f64) -> Option<D
     Some((enlarge(0, u), enlarge(1, v)))
 }
 
-/// Sixteen points on every edge of `face`, in loop order and direction.
-fn loop_samples(face: &Face) -> impl Iterator<Item = Point3> + '_ {
-    face.edge_iter().flat_map(|edge| {
-        let curve = edge.oriented_curve();
-        let (t0, t1) = curve.range_tuple();
-        (0..16).map(move |i| curve.subs(t0 + (t1 - t0) * i as f64 / 16.0))
-    })
-}
-
-/// The range of the angle about the axis of `surface`, a cylinder or cone, covered by the loops
-/// of `face`, measured from the surface's angular origin and unwrapped along the loops.
-fn angular_range(surface: &Surface, face: &Face) -> Option<(f64, f64)> {
+/// The range of the angle about the axis of `surface`, a cylinder or cone, covered by loops
+/// through `samples`, measured from the surface's angular origin and unwrapped along the loops.
+fn angular_range(surface: &Surface, samples: &[Point3]) -> Option<(f64, f64)> {
     let (origin, axis) = match surface.elementary()? {
         (Elementary::Cylinder { origin, axis, .. }, _) => (origin, axis),
         (Elementary::Cone { apex, axis, .. }, _) => (apex, axis),
@@ -117,7 +118,7 @@ fn angular_range(surface: &Surface, face: &Face) -> Option<(f64, f64)> {
     let y = y * y.dot(tangent).signum();
     let mut range = (f64::MAX, f64::MIN);
     let mut last = 0.0;
-    for p in loop_samples(face) {
+    for &p in samples {
         let r = radial(p, origin, axis);
         if r.so_small() {
             continue;

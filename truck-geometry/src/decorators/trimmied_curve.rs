@@ -20,6 +20,8 @@ impl<C: ParametricCurve> ParametricCurve for TrimmedCurve<C> {
     #[inline(always)]
     fn subs(&self, t: f64) -> Self::Point { self.curve.subs(t) }
     #[inline(always)]
+    fn is_resolved(&self, t: f64) -> bool { self.curve.is_resolved(t) }
+    #[inline(always)]
     fn try_subs(&self, t: f64) -> Option<Self::Point> { self.curve.try_subs(t) }
     #[inline(always)]
     fn der(&self, t: f64) -> Self::Vector { self.curve.der(t) }

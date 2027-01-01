@@ -4,8 +4,9 @@ use common::{blend::*, *};
 use itertools::Itertools;
 use std::collections::HashMap;
 use std::f64::consts::PI;
+use truck_base::diagnostics::Code;
 use truck_geometry::prelude::*;
-use truck_shapeops::fillet::fillet_along_wire;
+use truck_shapeops::fillet::try_fillet_shell_along_wire;
 
 const TOL: f64 = 0.001;
 
@@ -88,7 +89,7 @@ fn fillet_cylinder_rim() {
     let wire = chain(&shell, &[Point3::new(r, 0.0, h), Point3::new(-r, 0.0, h)]);
     assert!(wire.is_closed());
     let faces = shell.len();
-    let shell = fillet_along_wire(&shell, &wire, radius, TOL).unwrap();
+    let shell = try_fillet_shell_along_wire(&shell, &wire, radius, TOL).unwrap();
     assert_eq!(shell.len(), faces + 2);
     assert_tangent_along_blends(&shell, faces..faces + 2);
 
@@ -147,7 +148,7 @@ fn fillet_open_chain_around_rounded_corners() {
     );
     assert!(!wire.is_closed());
     let faces = shell.len();
-    let shell = fillet_along_wire(&shell, &wire, radius, TOL).unwrap();
+    let shell = try_fillet_shell_along_wire(&shell, &wire, radius, TOL).unwrap();
     assert_eq!(shell.len(), faces + 5);
     assert_tangent_along_blends(&shell, faces..faces + 5);
 
@@ -216,7 +217,7 @@ fn fillet_edge_ending_at_four_valent_vertex() {
     let shell = solid.into_boundaries().pop().unwrap();
     let wire = chain(&shell, &[Point3::new(1.0, 0.0, 0.5)]);
     let faces = shell.len();
-    let shell = fillet_along_wire(&shell, &wire, radius, TOL).unwrap();
+    let shell = try_fillet_shell_along_wire(&shell, &wire, radius, TOL).unwrap();
     assert_eq!(shell.len(), faces + 1);
     assert_tangent_along_blends(&shell, faces..faces + 1);
 
@@ -228,9 +229,8 @@ fn fillet_edge_ending_at_four_valent_vertex() {
     assert_solid(&Solid::new(vec![shell]), expected, &[0], TOL);
 }
 
-/// A chain with a corner is rejected.
 #[test]
-fn fillet_along_wire_rejects_corner() {
+fn a_chain_with_a_corner_is_refused() {
     let solid = from_modeling(&modeling::cuboid(
         Point3::origin(),
         Point3::new(1.0, 1.0, 1.0),
@@ -240,7 +240,10 @@ fn fillet_along_wire_rejects_corner() {
         &shell,
         &[Point3::new(0.5, 0.0, 1.0), Point3::new(1.0, 0.5, 1.0)],
     );
-    assert!(fillet_along_wire(&shell, &wire, 0.2, TOL).is_none());
+    let error = try_fillet_shell_along_wire(&shell, &wire, 0.2, TOL).unwrap_err();
+    assert_eq!(error.code, Code::UnsupportedGeometry);
+    assert_eq!(error.stage, "validate_wire");
+    assert_eq!(error.operation, "fillet_shell_along_wire");
 }
 
 /// Prism of height `h` over the rectangle `[0, w] × [0, d]` with the side at `y = 0` split in two
@@ -298,7 +301,7 @@ fn fillet_chain_with_varying_radius() {
         false => wire.inverse(),
     };
     let faces = shell.len();
-    let shell = fillet_along_wire(&shell, &wire, radius, TOL).unwrap();
+    let shell = try_fillet_shell_along_wire(&shell, &wire, radius, TOL).unwrap();
     assert_eq!(shell.len(), faces + 2);
     assert_tangent_along_blends(&shell, faces..faces + 2);
 

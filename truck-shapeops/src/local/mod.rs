@@ -306,12 +306,18 @@ where
             if !wire.iter().all(|edge| moving_edges.contains(&edge.id())) {
                 return Err(unsupported());
             }
-            let moved = parameter_polyline(&surface, wire, Some(matrix)).ok_or_else(unsupported)?;
+            let moved = boundary_samples(wire.iter().cloned())
+                .and_then(|points| parameter_polyline(&surface, &points, Some(matrix)))
+                .ok_or_else(unsupported)?;
             let fixed: Vec<PolylineCurve<Point2>> = loops
                 .iter()
                 .zip(&touched)
                 .filter(|(_, &t)| !t)
-                .map(|(wire, _)| parameter_polyline(&surface, wire, None).ok_or_else(unsupported))
+                .map(|(wire, _)| {
+                    boundary_samples(wire.iter().cloned())
+                        .and_then(|points| parameter_polyline(&surface, &points, None))
+                        .ok_or_else(unsupported)
+                })
                 .collect::<Result<_, _>>()?;
             let outside = LocalOpError::OutsideNeighbour {
                 face,
@@ -347,34 +353,39 @@ where
     Ok(copy)
 }
 
-/// The loop `wire`, moved by `matrix` if given, sampled in the parameter space of `surface`;
-/// `None` when a sample is not on the surface.
-fn parameter_polyline<C, S>(
+/// Points on every edge of a loop, in its order and direction; `None` when a curve has no point
+/// at one of the parameters.
+fn boundary_samples<C>(edges: impl Iterator<Item = Edge<Point3, C>>) -> Option<Vec<Point3>>
+where C: ParametricCurve3D + BoundedCurve + Invertible + Clone {
+    edges
+        .flat_map(|edge| {
+            let curve = edge.oriented_curve();
+            let (t0, t1) = curve.range_tuple();
+            (0..SAMPLES).map(move |i| curve.try_subs(t0 + (t1 - t0) * i as f64 / SAMPLES as f64))
+        })
+        .collect()
+}
+
+/// The loop through `points`, moved by `matrix` if given, in the parameter space of `surface`;
+/// `None` when a point is not on the surface.
+fn parameter_polyline<S>(
     surface: &S,
-    wire: &Wire<Point3, C>,
+    points: &[Point3],
     matrix: Option<Matrix4>,
 ) -> Option<PolylineCurve<Point2>>
 where
-    C: ParametricCurve3D + BoundedCurve + Invertible + Clone,
     S: ParametricSurface3D + SearchParameter<D2, Point = Point3>,
 {
     let mut polyline = Vec::new();
     let mut hint = None;
-    for edge in wire.iter() {
-        let curve = edge.oriented_curve();
-        let (t0, t1) = curve.range_tuple();
-        for i in 0..SAMPLES {
-            let mut p = curve.subs(t0 + (t1 - t0) * i as f64 / SAMPLES as f64);
-            if let Some(matrix) = matrix {
-                p = matrix.transform_point(p);
-            }
-            let (u, v) = surface.search_parameter(p, hint, 100)?;
-            if !surface.subs(u, v).near(&p) {
-                return None;
-            }
-            hint = Some((u, v));
-            polyline.push(Point2::new(u, v));
+    for &p in points {
+        let p = matrix.map_or(p, |matrix| matrix.transform_point(p));
+        let (u, v) = surface.search_parameter(p, hint, 100)?;
+        if !surface.subs(u, v).near(&p) {
+            return None;
         }
+        hint = Some((u, v));
+        polyline.push(Point2::new(u, v));
     }
     Some(PolylineCurve(polyline))
 }
@@ -432,6 +443,14 @@ impl Failure {
             legacy,
             diagnostic: Diagnostic::new(code, "local", stage),
         }
+    }
+    /// A boundary curve at `face` has no point at a parameter the operation needs.
+    fn unsampled(face: truck_modeling::FaceID) -> Self {
+        Self::new(
+            LocalOpError::Unsupported { face },
+            Code::ProjectionFailed,
+            "sample_boundary",
+        )
     }
     fn source(mut self, error: impl truck_base::diagnostics::CodedError + 'static) -> Self {
         self.diagnostic = self.diagnostic.with_coded_source(error);

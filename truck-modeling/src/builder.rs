@@ -275,6 +275,7 @@ where
 /// ```
 /// # Failures
 /// If the wires have different numbers of edges, then return `Error::NotSameNumberOfEdges`.
+/// If a curve has no NURBS form, as an intersection curve, then return `Error::NoNurbsForm`.
 /// ```
 /// use truck_modeling::{*, errors::Error};
 ///
@@ -303,7 +304,7 @@ pub fn try_wire_homotopy<C, S>(wire0: &Wire<C>, wire1: &Wire<C>) -> Result<Shell
 where
     C: Invertible,
     Line<Point3>: ToSameGeometry<C>,
-    HomotopySurface<C, C>: ToSameGeometry<S>, {
+    S: TryFrom<HomotopySurface<C, C>, Error = Error>, {
     if wire0.len() != wire1.len() {
         return Err(Error::NotSameNumberOfEdges);
     }
@@ -311,7 +312,7 @@ where
         |(v0, v1): (&Vertex, &Vertex)| (v0.id(), v1.id()),
         |(v0, v1)| line(v0, v1),
     );
-    let shell = wire0
+    wire0
         .edge_iter()
         .zip(wire1.edge_iter())
         .map(|(edge0, edge1)| {
@@ -323,10 +324,9 @@ where
             let curve0 = edge0.oriented_curve();
             let curve1 = edge1.oriented_curve();
             let homotopy = HomotopySurface::new(curve0, curve1);
-            Face::new(vec![wire], homotopy.to_same_geometry())
+            Ok(Face::new(vec![wire], S::try_from(homotopy)?))
         })
-        .collect();
-    Ok(shell)
+        .collect()
 }
 
 /// Try attatiching a plane whose boundary is `wire`.
@@ -344,6 +344,7 @@ where
 /// ```
 /// # Failures
 /// If `wires`` are not in one plane, then return `Error::WireNotInOnePlane`.
+/// If a curve has no point at its middle parameter, then return `Error::UnresolvedCurve`.
 /// ```
 /// use truck_modeling::{*, errors::Error};
 /// let v0 = builder::vertex(Point3::new(0.0, 0.0, 0.0));
@@ -385,17 +386,16 @@ where
     let pts = wires
         .iter()
         .map(|wire| {
-            wire.edge_iter()
-                .flat_map(|edge| {
-                    let p0 = edge.front().point();
-                    let curve = edge.curve();
-                    let (t0, t1) = curve.range_tuple();
-                    let p1 = curve.subs((t0 + t1) / 2.0);
-                    [p0, p1]
-                })
-                .collect()
+            let mut points = Vec::new();
+            for edge in wire.edge_iter() {
+                let curve = edge.curve();
+                let (t0, t1) = curve.range_tuple();
+                let middle = curve.try_subs((t0 + t1) / 2.0);
+                points.extend([edge.front().point(), middle.ok_or(Error::UnresolvedCurve)?]);
+            }
+            Ok(points)
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>>>()?;
 
     let plane = match geom_impls::attach_plane(pts) {
         Some(got) => got,
@@ -1093,9 +1093,13 @@ enum Segment {
 }
 
 impl Segment {
-    /// The motion of `curve`, with its unit tangents at the start and the end.
-    fn of(curve: &Curve) -> (Self, Vector3, Vector3) {
+    /// The motion of `curve`, with its unit tangents at the start and the end, unless it has no
+    /// point there.
+    fn of(curve: &Curve) -> Option<(Self, Vector3, Vector3)> {
         let (t0, t1) = curve.range_tuple();
+        if !curve.is_resolved(t0) || !curve.is_resolved(t1) {
+            return None;
+        }
         let (der0, der1) = (curve.der(t0), curve.der(t1));
         let round = match curve {
             Curve::Conic(conic) => geometry::round_circle(conic),
@@ -1114,15 +1118,16 @@ impl Segment {
             }
             _ => Self::Spline(curve.clone()),
         };
-        (segment, der0.normalize(), der1.normalize())
+        Some((segment, der0.normalize(), der1.normalize()))
     }
 }
 
 /// The rigid motions from the frame at the start of `curve` to its rotation-minimising frames at
 /// the parameters of its division at `tol`, the start excluded, by double reflection; and those
-/// parameters. The motions do not depend on the choice of the first frame.
-fn rotation_minimising_motions(curve: &Curve, tol: f64) -> (Vec<f64>, Vec<Matrix4>) {
-    let (params, points) = curve.parameter_division(curve.range_tuple(), tol);
+/// parameters. The motions do not depend on the choice of the first frame. Returns `None` if the
+/// division needs a point that the curve lacks.
+fn rotation_minimising_motions(curve: &Curve, tol: f64) -> Option<(Vec<f64>, Vec<Matrix4>)> {
+    let (params, points) = curve.try_parameter_division(curve.range_tuple(), tol)?;
     let tangents: Vec<Vector3> = params.iter().map(|&t| curve.der(t).normalize()).collect();
     let frame = |x: Point3, t: Vector3, r: Vector3| {
         Matrix4::from_cols(
@@ -1154,7 +1159,7 @@ fn rotation_minimising_motions(curve: &Curve, tol: f64) -> (Vec<f64>, Vec<Matrix
         r = (r - t * t.dot(r)).normalize();
         motions.push(frame(points[i + 1], t, r) * start_inverse);
     }
-    (params, motions)
+    Some((params, motions))
 }
 
 /// The segments of `path` and whether it is closed.
@@ -1167,7 +1172,8 @@ fn path_segments(path: &Wire<Curve>) -> Result<(Vec<Segment>, bool)> {
     let mut segments = Vec::with_capacity(n);
     let mut tangents = Vec::with_capacity(n);
     for edge in path.iter() {
-        let (segment, start, end) = Segment::of(&edge.oriented_curve());
+        let (segment, start, end) =
+            Segment::of(&edge.oriented_curve()).ok_or(Error::UnresolvedCurve)?;
         segments.push(segment);
         tangents.push((start, end));
     }
@@ -1198,12 +1204,13 @@ struct SweptWire {
 }
 
 /// Four points on every edge of `wire`, for checks against the path.
-fn samples(wire: &Wire<Curve>) -> impl Iterator<Item = Point3> + '_ {
-    wire.iter().flat_map(|edge| {
+fn samples(wire: &Wire<Curve>) -> Result<Vec<Point3>> {
+    let points = wire.iter().flat_map(|edge| {
         let curve = edge.curve();
         let (t0, t1) = curve.range_tuple();
-        (0..4).map(move |i| curve.subs(t0 + (t1 - t0) * i as f64 / 4.0))
-    })
+        (0..4).map(move |i| curve.try_subs(t0 + (t1 - t0) * i as f64 / 4.0))
+    });
+    points.map(|p| p.ok_or(Error::UnresolvedCurve)).collect()
 }
 
 fn moved(wire: &Wire<Curve>, matrix: Matrix4) -> Wire<Curve> {
@@ -1244,7 +1251,8 @@ fn sweep_wire(
                 angle,
                 outward,
             } => {
-                let reaches_axis = samples(&wire)
+                let reaches_axis = samples(&wire)?
+                    .into_iter()
                     .any(|p| geometry::radial(p, *origin, *axis).dot(*outward) <= TOLERANCE);
                 if reaches_axis {
                     return Err(Error::PathTooTight(k));
@@ -1255,9 +1263,11 @@ fn sweep_wire(
                 (matrix, Vec::new())
             }
             Segment::Spline(curve) => {
-                let (params, motions) = rotation_minimising_motions(curve, tol);
+                let (params, motions) =
+                    rotation_minimising_motions(curve, tol).ok_or(Error::UnresolvedCurve)?;
                 let start = curve.subs(params[0]);
-                let reach = samples(&wire)
+                let reach = samples(&wire)?
+                    .into_iter()
                     .map(|p| p.distance(start))
                     .fold(0.0, f64::max);
                 let too_tight = params.iter().any(|&t| {
@@ -1481,6 +1491,7 @@ fn sweep_polyline(
 /// bring back to where it started: planar closed paths do. A closed path of a single spline edge
 /// is a closed loft and rejected as such.
 /// # Failures
+/// - [`Error::UnresolvedCurve`] when the path or the profile has no point where the sweep needs one
 /// - [`Error::PathNotSmooth`] naming a gap, reversal, or unsupported curved-path corner
 /// - [`Error::PathTooTight`] naming a collapsed polyline miter, an arc whose axis the profile reaches, or a spline whose
 ///   radius of curvature at a division point is less than the profile's reach from the path
@@ -1562,7 +1573,8 @@ pub fn sweep_along_wire(
 ///
 /// # Errors
 /// Returns an error for invalid tolerance, nonplanar profiles, discontinuous paths, local
-/// folds or curves without an exact NURBS form. This is not a global collision test.
+/// folds, curves without an exact NURBS form or without a point where the sweep needs one. This is
+/// not a global collision test.
 pub fn sweep_along_wire_fixed(
     profile: &Face<Curve, Surface>,
     path: &Wire<Curve>,
@@ -1590,8 +1602,12 @@ pub fn sweep_along_wire_fixed(
         for (index, edge) in path.iter().enumerate() {
             let curve = edge.oriented_curve();
             let (a, b) = curve.range_tuple();
-            let mut parameters = curve.parameter_division((a, b), tol).0;
+            let division = curve.try_parameter_division((a, b), tol);
+            let mut parameters = division.ok_or(Error::UnresolvedCurve)?.0;
             parameters.extend((0..=64).map(|i| a + (b - a) * i as f64 / 64.0));
+            if !parameters.iter().all(|&t| curve.is_resolved(t)) {
+                return Err(Error::UnresolvedCurve);
+            }
             if parameters
                 .iter()
                 .any(|&t| curve.der(t).dot(normal) <= TOLERANCE)

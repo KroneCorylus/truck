@@ -26,7 +26,7 @@ mod projection;
 mod silhouette;
 
 use itertools::Itertools;
-use std::collections::HashMap;
+use std::{collections::HashMap, error::Error, fmt, result::Result};
 use truck_drafting::Curve as Curve2;
 use truck_meshalgo::prelude::*;
 use truck_modeling::*;
@@ -46,6 +46,35 @@ pub struct ProjectedView {
     /// 2D curves in the coordinates of the projection plane, each visible or hidden.
     pub curves: Vec<(Curve2, Visibility)>,
 }
+
+/// Why [`project`] has no view to return.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectionError {
+    /// The axes of the projection plane are zero, parallel or not finite.
+    InvalidPlane,
+    /// The view direction is zero, not finite or in the projection plane.
+    InvalidDirection,
+    /// The tolerance is not finite or is less than `TOLERANCE`.
+    InvalidTolerance,
+    /// The curve of an edge has no point at a parameter the projection needs.
+    UnresolvedEdge,
+    /// A face has no tessellation, so its silhouettes and what it hides are unknown.
+    UnmeshedFace,
+}
+
+impl fmt::Display for ProjectionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InvalidPlane => "the projection plane needs two independent axes",
+            Self::InvalidDirection => "the view direction must cross the projection plane",
+            Self::InvalidTolerance => "the projection tolerance must be finite and at least 1e-6",
+            Self::UnresolvedEdge => "could not sample every edge to project",
+            Self::UnmeshedFace => "could not mesh every face to project",
+        })
+    }
+}
+
+impl Error for ProjectionError {}
 
 /// Projects the edges and silhouettes of `solid` onto `plane` in parallel along `direction`
 /// and classifies them as visible or hidden.
@@ -92,11 +121,23 @@ pub struct ProjectedView {
 /// seen along its axis is hidden behind the near one, and both end circles of a cylinder seen
 /// across its axis, edge-on, are visible. Two calls with the same inputs give the same output.
 ///
-/// # Panics
+/// # Failures
 ///
-/// `tol` must be at least `TOLERANCE`, and `direction` must not lie in the plane.
-pub fn project(solid: &Solid, plane: &Plane, direction: Vector3, tol: f64) -> ProjectedView {
-    let projection = projection::Projection::new(plane, direction);
+/// The view is complete or refused. An edge that cannot be sampled is
+/// [`ProjectionError::UnresolvedEdge`], and a face that cannot be tessellated, which would show
+/// what it hides, is [`ProjectionError::UnmeshedFace`]. The other errors are for a plane, a
+/// direction or a tolerance that defines no projection.
+pub fn project(
+    solid: &Solid,
+    plane: &Plane,
+    direction: Vector3,
+    tol: f64,
+) -> Result<ProjectedView, ProjectionError> {
+    if !tol.is_finite() || tol < TOLERANCE {
+        return Err(ProjectionError::InvalidTolerance);
+    }
+    let direction = direction.normalize();
+    let projection = projection::Projection::new(plane, direction)?;
     let faces: Vec<&Face> = solid.face_iter().collect();
     let supports: Vec<(Surface, bool)> = faces
         .iter()
@@ -114,7 +155,7 @@ pub fn project(solid: &Solid, plane: &Plane, direction: Vector3, tol: f64) -> Pr
                 Some(None) => {}
                 None => {
                     let curve = edge.curve();
-                    let projected = projection.curve(&curve, tol);
+                    let projected = projection.curve(&curve, tol)?;
                     seen.insert(edge.id(), projected.as_ref().map(|_| items.len()));
                     if let Some(projected) = projected {
                         items.push(Item::new(curve, projected, i, false));
@@ -124,11 +165,9 @@ pub fn project(solid: &Solid, plane: &Plane, direction: Vector3, tol: f64) -> Pr
         }
     }
     for (i, meshed_face) in meshed.face_iter().enumerate() {
-        let Some(face_mesh) = meshed_face.surface() else {
-            continue;
-        };
+        let face_mesh = meshed_face.surface().ok_or(ProjectionError::UnmeshedFace)?;
         for curve in silhouette::silhouettes(&supports[i].0, &face_mesh, direction, tol) {
-            if let Some(projected) = projection.curve(&curve, tol) {
+            if let Some(projected) = projection.curve(&curve, tol)? {
                 items.push(Item::new(curve, projected, i, true));
             }
         }
@@ -136,7 +175,7 @@ pub fn project(solid: &Solid, plane: &Plane, direction: Vector3, tol: f64) -> Pr
 
     let projected: Vec<&Curve2> = items.iter().map(|item| &item.projected).collect();
     let splits = crossing::split_parameters(&projected, tol);
-    let toward_viewer = -direction.normalize();
+    let toward_viewer = -direction;
     let occluders = occlusion::Occluders::new(&mesh, toward_viewer);
 
     let mut curves = Vec::new();
@@ -152,7 +191,10 @@ pub fn project(solid: &Solid, plane: &Plane, direction: Vector3, tol: f64) -> Pr
         let (t0, t1) = item.projected.range_tuple();
         let bounds = std::iter::once(t0).chain(splits).chain(std::iter::once(t1));
         for (a, b) in bounds.tuple_windows() {
-            let point = item.curve.subs((a + b) / 2.0);
+            let point = item
+                .curve
+                .try_subs((a + b) / 2.0)
+                .ok_or(ProjectionError::UnresolvedEdge)?;
             let hidden = occlusion::hidden(
                 &occluders,
                 point,
@@ -168,7 +210,7 @@ pub fn project(solid: &Solid, plane: &Plane, direction: Vector3, tol: f64) -> Pr
             curves.push((crossing::piece(&item.projected, a, b), visibility));
         }
     }
-    ProjectedView { curves }
+    Ok(ProjectedView { curves })
 }
 
 /// A curve to draw: an edge or a silhouette, with the faces it lies on.

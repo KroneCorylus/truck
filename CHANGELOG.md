@@ -6,6 +6,55 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Breaking: the closure of `algo::surface::presearch_rulings` returns
+  `Option<[P; 2]>`. Wrap the two ends in `Some`, or return `None` to leave a
+  ruling out.
+- Mesh, search, cut, sweep and blend faces that are extruded, revolved or blended
+  from an intersection curve without a point at some parameter. Where the point is
+  needed, operations return a diagnostic and a mesh leaves the face out. These
+  could panic. `builder::sweep_along_wire` and `sweep_along_wire_fixed` return
+  `Error::UnresolvedCurve`, `sew_shell` returns `None`, and searches find nothing
+  when they step onto such a point.
+- Add `is_resolved` and `try_ders` to `ParametricCurve` and `ParametricSurface`,
+  `try_subs` to `ParametricSurface`, `ParameterDivision2D::try_parameter_division`
+  and `algo::surface::try_parameter_division`. They tell where a shape made of an
+  intersection curve has no point; `subs`, `ders` and `parameter_division` still
+  panic there. All have default implementations, for which every point exists. A
+  curve or surface type that wraps another one has to forward `is_resolved` and
+  `try_parameter_division`. Forward `try_subs` and `try_ders` as well, because an
+  intersection curve is otherwise solved twice. The derive macros do.
+- `RbfSurface`, its contact curves and `ContactCircle::try_from_contacts` return
+  `None` from these methods where the guide or a support has no such point. They
+  used to panic, and so did a search that stepped onto one.
+- `algo::surface::presearch` returns the start of the range, where it returned
+  `(0, 0)`, if it finds no point in it. A search over a range without points could
+  return that place outside the range.
+- Searches on a `RevolutedCurve` read `SPHint2D::Range` as a range of `u` and a
+  range of `v`, like other surfaces. They took it for two corner points.
+- Fix `derive(ParametricSurface3D)` for tuple structs, which did not compile. The
+  wrapped type now has to implement `ParametricSurface3D`, also in an enum.
+- Breaking: `truck_hlr::project` returns `Result<ProjectedView, ProjectionError>`;
+  add `?` or `unwrap`. It refuses an edge without a point at some parameter, a
+  face without a mesh, and a plane, direction or tolerance that defines no
+  projection. Most of these used to panic. Edges behind a face without a mesh
+  used to be drawn as visible. The view direction can now have any length.
+- Breaking: `builder::try_wire_homotopy` returns `Error::NoNurbsForm` for an
+  intersection curve or a curve on a surface, such as an edge that a Boolean
+  made. It used to panic. The surface type now has to implement
+  `TryFrom<HomotopySurface<C, C>, Error = errors::Error>` where
+  `HomotopySurface<C, C>: ToSameGeometry<S>` was enough. `truck_modeling::Surface`
+  does, so only other surface types need an implementation. `builder::homotopy`
+  keeps its signature and still panics for such curves.
+- `builder::try_attach_plane` returns the new `Error::UnresolvedCurve`, with the
+  code `TRUCK_MODELING_UNRESOLVED_CURVE`, when a curve has no point at its middle
+  parameter. It used to panic.
+- Draft, shell, and moving, offsetting, replacing or deleting faces return
+  `ProjectionFailed` at `sample_boundary` or `parameterize_boundary` when they
+  need such a point. They used to panic.
+- Move, offset and replace faces past the end of an intersection curve between
+  two faces that stay, by intersecting those faces again. Offsetting the side of a
+  block outwards beside a groove used to be refused. An edit that shrinks an edge
+  to a point now returns an error at `trim_edges`. It could panic.
 - Build the `a6_matched`, `g4_a5_matched` and `nov3_matched` benchmarks again.
   Their scripts copied parts of `replay_occt_blend.rs` that only compile there.
   `truck-benchmarks/scripts/replay_helpers.py` prints the copy for
@@ -20,7 +69,7 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
   to panic. A cut that meets such a point between the samples fails at
   `intersect_faces` or `divide_faces`. `try_sweep_along_wire` returns
   `IntersectionFailed` at `refine_profile` for such a profile at a curved
-  corner. Faces that are extruded or revolved from such a curve can still panic.
+  corner.
 - `triangulation` gives such an edge an empty polyline and the faces beside it no
   mesh, instead of panicking. `to_polygon` leaves those faces out without an
   error, so check for missing faces or use `try_triangulation`.
@@ -29,11 +78,22 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
   implementations. `search_intersection_parameter` returns `None` there too.
 - Add `try_fillet_shell_along_wire` and `try_chamfer_shell_along_wire` for shells
   that may be open. The wire may be closed or end on the free boundary, which
-  then continues across the blend. `ChamferSize` gives two chords or a length and
-  an angle. Both check clearance, trimmed holes and the boundary of the result.
-  An edge of another shell gives `UnknownEdge`. Chamfers follow seams that leave
-  the wire at an angle: two bevels meet in the section where a contact crosses
-  the seam, also past short edges.
+  then continues across the blend. `ChamferSize` gives two chords, two lengths
+  along the tangent planes, or a length and an angle. Both check clearance,
+  trimmed holes and the boundary of the result. An edge of another shell gives
+  `UnknownEdge`. Chamfers follow seams that leave the wire at an angle: two
+  bevels meet in the section where a contact crosses the seam, also past short
+  edges. At an end inside the shell a chamfer continues behind an edge that it
+  consumes, also where the other end is on the free boundary.
+- Breaking: remove the generic `fillet_along_wire`, `try_fillet_along_wire`,
+  `chamfer_along_wire` and `try_chamfer_along_wire`. They returned blends that
+  cut into a hole or another face, and could panic beside an edge without a point
+  at some parameter. For shells of `truck_modeling` types call
+  `try_fillet_shell_along_wire`, or `try_chamfer_shell_along_wire` with
+  `ChamferSize::Projected` for the same distances. `ChamferSize::Chords` measures
+  differently on curved faces. Solids have `try_fillet_solid_along_wire` and
+  `try_chamfer_solid_along_wire`. All refuse such blends with a `Diagnostic`.
+  There is no replacement for other curve and surface types.
 - Build distance-angle chamfers on concave edges. They used to return
   `BlendConstructionFailed` at `find_contact`, also on solids.
 - Add `Table::to_repaired_shells`, which imports the shells of a surface model
@@ -96,8 +156,7 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
   selected edge, one that ends on it, or a boundary that a contact runs onto or
   that tells the sides of a spline seam apart. These used to panic. So did every
   edge fillet and chamfer of a block with such an edge anywhere; blends that do
-  not need it now build or return a diagnostic. The generic shell functions do
-  not check their edges and can still panic.
+  not need it now build or return a diagnostic.
 - Return `BlendConstructionFailed` at `find_contact` when a chamfer or fillet
   along a rim cut by a Boolean needs points beyond the end of an arc. This used
   to panic, for example for a chamfer of 2 around a pocket of radius 1.2.

@@ -68,6 +68,20 @@ fn leader([front, middle, back]: [Point3; 3], gap: (f64, f64), pause: f64) -> BS
     BSplineCurve::new(knots, vec![front, before, middle, after, back])
 }
 
+/// An edge from the origin to (1, 0, 0) that bulges in the plane z = 0.
+fn bent(bend: f64, gap: (f64, f64), pause: f64) -> Edge {
+    let ends = [0., 1.].map(|x| Point3::new(x, 0., 0.));
+    let knots = KnotVec::from(vec![0., 0., 0., gap.0, gap.1, 1., 1., 1.]);
+    let middle = Point3::new((gap.0 + gap.1) / 2., bend, 0.);
+    let [before, after] = ends.map(|p| p + (middle - p) * pause);
+    let leader = BSplineCurve::new(knots, vec![ends[0], before, middle, after, ends[1]]);
+    let wall = ExtrudedCurve::by_extrusion(Curve::from(leader.clone()), Vector3::unit_z());
+    let plane = Plane::xy();
+    let curve = IntersectionCurve::new(plane.into(), wall.into(), leader);
+    let [front, back] = ends.map(builder::vertex);
+    Edge::new(&front, &back, curve.into())
+}
+
 /// Replaces the curve of the edge by one without a point in its middle third.
 fn break_edge(shell: &Shell, edge: &Edge) -> Faces {
     let has_edge = |i: &usize| shell[*i].edge_iter().any(|e| e.id() == edge.id());
@@ -179,6 +193,47 @@ fn a_missing_point_that_only_a_repair_needs_is_reported() {
     assert!(arc.try_parameter_division((0., 1.), 0.05).is_some());
     assert!(arc.try_subs(0.5).is_none());
     assert_eq!(missing_by_every_route(&broken, 0.05, UNSAMPLED), [(0, 0)]);
+}
+
+fn area(mesh: &PolygonMesh) -> f64 {
+    let triangles = mesh.faces().triangle_iter();
+    let corners = triangles.map(|triangle| triangle.map(|v| mesh.positions()[v.pos]));
+    corners.fold(0., |sum, [a, b, c]| {
+        sum + (b - a).cross(c - a).magnitude() / 2.
+    })
+}
+
+#[test]
+fn faces_swept_from_an_unresolved_edge_are_whole_or_missing() {
+    let extrude = |edge: &Edge| vec![builder::tsweep(edge, Vector3::new(0., -2., 1.))].into();
+    let center = Point3::new(0., 3., 0.);
+    let revolve = |edge: &Edge| builder::rsweep(edge, center, Vector3::unit_x(), Rad(1.), 1);
+    let narrow = (0.503, 0.512);
+    for gap in [(0.1, 0.2), (0.2, 0.3), (0.4, 0.6), narrow, (0.7, 0.8)] {
+        for pause in [0.5, 1.] {
+            let edge = bent(0., gap, pause);
+            let shells: [(Shell, f64); 2] = [(extrude(&edge), f64::sqrt(5.)), (revolve(&edge), 3.)];
+            for (shell, expected) in shells {
+                for tol in [0.05, 0.005] {
+                    // At 0.05 the division of the straight edge does not notice the first gap.
+                    let needed = pause == 1. && gap != narrow && (gap.0, tol) != (0.1, 0.05);
+                    let missing = missing_by_every_route(&shell, tol, UNSAMPLED);
+                    assert_eq!(missing, [(0, 0)][usize::from(!needed)..]);
+                    if !needed {
+                        let area = area(&shell.triangulation(tol).to_polygon());
+                        assert!((area - expected).abs() < 0.5 * tol, "{gap:?} {tol} {area}");
+                    }
+                }
+            }
+        }
+    }
+
+    // The divisions of the edges miss this gap, but the one of the face does not.
+    let failed = (Code::TessellationFailed, "tessellate");
+    for (pause, faces) in [(0.5, &[][..]), (1., &[(0, 0)])] {
+        let shell = revolve(&bent(0.5, narrow, pause));
+        assert_eq!(missing_by_every_route(&shell, 0.005, failed), faces);
+    }
 }
 
 /// A curve without some of the points that a division finer than `.1` needs.

@@ -1,4 +1,5 @@
-use crate::Curve2;
+use crate::{Curve2, ProjectionError};
+use std::result::Result;
 use truck_modeling::*;
 
 /// The affine map of a parallel projection onto a plane, in the plane's coordinates.
@@ -8,27 +9,30 @@ pub(crate) struct Projection {
 }
 
 impl Projection {
-    /// # Panics
-    ///
-    /// `direction` must not lie in `plane`.
-    pub fn new(plane: &Plane, direction: Vector3) -> Self {
-        let normal = plane.normal();
-        let to_plane_coords = Matrix3::from_cols(plane.u_axis(), plane.v_axis(), normal)
+    /// The projection along the unit vector `direction`.
+    pub fn new(plane: &Plane, direction: Vector3) -> Result<Self, ProjectionError> {
+        let (u, v) = (plane.u_axis(), plane.v_axis());
+        if !plane.origin().is_finite()
+            || !plane.normal().is_finite()
+            || u.normalize().cross(v.normalize()).so_small()
+        {
+            return Err(ProjectionError::InvalidPlane);
+        }
+        let to_plane_coords = Matrix3::from_cols(u, v, plane.normal())
             .invert()
-            .expect("degenerate plane");
+            .ok_or(ProjectionError::InvalidPlane)?;
         let slope = to_plane_coords * direction;
-        assert!(
-            !slope.z.so_small(),
-            "the view direction lies in the projection plane"
-        );
+        if !slope.is_finite() || slope.z.so_small() {
+            return Err(ProjectionError::InvalidDirection);
+        }
         let rows = [
             to_plane_coords.row(0) - to_plane_coords.row(2) * (slope.x / slope.z),
             to_plane_coords.row(1) - to_plane_coords.row(2) * (slope.y / slope.z),
         ];
-        Self {
+        Ok(Self {
             origin: plane.origin(),
             rows,
-        }
+        })
     }
 
     pub fn point(&self, point: Point3) -> Point2 {
@@ -40,11 +44,13 @@ impl Projection {
     }
 
     /// The projection of `curve`, `None` when it fits in a circle of radius `tol`.
-    pub fn curve(&self, curve: &Curve, tol: f64) -> Option<Curve2> {
-        let (params, points) = curve.parameter_division(curve.range_tuple(), tol);
+    pub fn curve(&self, curve: &Curve, tol: f64) -> Result<Option<Curve2>, ProjectionError> {
+        let (params, points) = curve
+            .try_parameter_division(curve.range_tuple(), tol)
+            .ok_or(ProjectionError::UnresolvedEdge)?;
         let points: Vec<Point2> = points.into_iter().map(|p| self.point(p)).collect();
         if points.iter().all(|p| p.distance(points[0]) < tol) {
-            return None;
+            return Ok(None);
         }
         let projected = match curve {
             Curve::Line(Line(p, q)) => Line(self.point(*p), self.point(*q)).into(),
@@ -74,7 +80,7 @@ impl Projection {
             }
             Curve::IntersectionCurve(_) | Curve::PCurve(_) => interpolate(params, points).into(),
         };
-        Some(projected)
+        Ok(Some(projected))
     }
 }
 

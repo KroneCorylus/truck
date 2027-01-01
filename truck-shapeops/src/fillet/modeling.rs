@@ -13,7 +13,7 @@ use truck_modeling::{
 ))]
 compile_error!("i2-reviewed-glibc requires the audited x86_64 GNU/Linux deployment");
 #[path = "chamfer_exit.rs"]
-mod chamfer_exit;
+pub(super) mod chamfer_exit;
 #[cfg(feature = "i2-reviewed-glibc")]
 #[path = "i2_runtime.rs"]
 mod i2_runtime;
@@ -291,7 +291,7 @@ fn clear_of_faces(
 
 /// Fillets a tangent-continuous wire belonging to one boundary of a modeling solid.
 ///
-/// The base construction and radius parameterization are those of [`super::fillet_along_wire`]. In
+/// The wire, its ends and the radius are described by [`super::try_fillet_shell_along_wire`]. In
 /// particular, the radius covers `[0, wire.len()]`, with one unit per edge, and must supply
 /// derivatives up to second order and extend beyond the endpoints. Radius positivity and finite
 /// derivatives are checked at sampled stations. Closed-wire contacts can continue across a
@@ -1637,9 +1637,13 @@ fn chamfer_disjoint_wires(
 
 /// Chamfers an open or closed tangent-continuous wire of a modeling solid.
 ///
-/// Distances and supported geometry are described by [`super::chamfer_along_wire`]. Reversing
-/// the wire exchanges the sides associated with `d0` and `d1`. Returns `None` on invalid input
-/// or failed construction without modifying the input solid.
+/// The distances are on the faces oriented along (`d0`) and against (`d1`) the wire, as in
+/// [`super::ChamferSize::Projected`]. Reversing the wire exchanges them. Returns `None` on invalid
+/// input or failed construction without modifying the input solid.
+/// Each junction must have matching contact points; seams between consecutive supporting faces
+/// must meet those points without extending the contact curves. This includes the rim of a prism
+/// with filleted vertical edges. Open ends may share a terminal face. Branching selections and
+/// non-tangent corners are unsupported.
 /// A planar rim bounded by perpendicular planes and coaxial convex cylinders gets an exact
 /// chamfer: planar strips, conical corners and circular contacts. An inset may consume
 /// circular contacts. These corners end in exact conical tips; adjacent planar chamfers

@@ -142,7 +142,10 @@ fn delete_inner_loops(solid: &Solid, selected: &[FaceID]) -> Option<Result<Solid
                 if !wire.iter().all(|e| edges.contains(&e.id())) {
                     return None;
                 }
-                let polygon = super::parameter_polyline(&surface, wire, None)?;
+                let Some(points) = super::boundary_samples(wire.iter().cloned()) else {
+                    return Some(Err(Failure::unsampled(face.id())));
+                };
+                let polygon = super::parameter_polyline(&surface, &points, None)?;
                 // Only fill holes: removing an outer boundary would erase a retained face.
                 if super::signed_area(&polygon) >= 0.0 {
                     return None;
@@ -306,7 +309,11 @@ fn delete_chamfer(solid: &Solid, face: FaceID) -> Result<Solid, Failure> {
             }
             _ => None,
         };
-        let Some((t, _)) = met.filter(|&(t, s)| line.subs(t).near(&spoke.curve().subs(s))) else {
+        let meeting = met.and_then(|(t, s)| {
+            let (p, q) = (line.subs(t), spoke.curve().try_subs(s)?);
+            p.near(&q).then_some(p)
+        });
+        let Some(point) = meeting else {
             return Err(Failure::new(
                 LocalOpError::NoIntersection {
                     face,
@@ -316,7 +323,7 @@ fn delete_chamfer(solid: &Solid, face: FaceID) -> Result<Solid, Failure> {
                 "find_vertex",
             ));
         };
-        let vertex = Vertex::new(line.subs(t));
+        let vertex = Vertex::new(point);
         new_vertices.insert(v0.id(), vertex.clone());
         new_vertices.insert(v1.id(), vertex);
     }
@@ -362,17 +369,11 @@ fn delete_chamfer(solid: &Solid, face: FaceID) -> Result<Solid, Failure> {
     let rebuilt: HashMap<usize, Face> = neighbours
         .iter()
         .map(|&n| {
-            rebuild_face(&faces[n], &new_edges, faces[n].oriented_surface()).map(|face| (n, face))
+            let surface = faces[n].oriented_surface();
+            let rebuilt = rebuild_face(&faces[n], &new_edges, surface, face, "validate_output")?;
+            Ok((n, rebuilt))
         })
-        .collect::<Result<_, _>>()
-        .map_err(|e| {
-            Failure::new(
-                unsupported(),
-                Code::InvalidOutputTopology,
-                "validate_output",
-            )
-            .source(e)
-        })?;
+        .collect::<Result<_, Failure>>()?;
     let dropped = HashSet::from_iter([removed]);
     rebuild_solid(solid, &rebuilt, &dropped).map_err(|e| {
         Failure::new(

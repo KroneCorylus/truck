@@ -1,5 +1,6 @@
 mod common;
 use std::f64::consts::PI;
+use truck_base::diagnostics::Code;
 use truck_modeling::*;
 use truck_shapeops::{fillet::*, SplitClosedEdgesAndFaces};
 use truck_stepio::r#in::Table;
@@ -100,6 +101,27 @@ fn post_fillet_that_fits_the_roof_remains_supported() {
             - PI / 2. * (1. + radius) * radius.powi(2));
     common::assert_solid(&result.solid, input_volume() + added, &[0], TOL);
     common::blend::assert_step(&result.solid, input_volume() + added, TOL);
+
+    let shell = &solid.boundaries()[0];
+    let root = root(&solid, Matrix4::identity());
+    let result = try_fillet_shell_along_wire(shell, &root, radius, TOL).unwrap();
+    common::assert_solid(&Solid::new(vec![result]), input_volume() + added, &[0], TOL);
+}
+
+/// The contact at `x = 4.5` would cross the edge of the flat roof at `x = 4`.
+#[test]
+fn a_shell_fillet_does_not_run_off_the_roof() {
+    let solid = input();
+    let root = root(&solid, Matrix4::identity());
+    for wire in [root.clone(), root.inverse()] {
+        let shell = &solid.boundaries()[0];
+        let error = try_fillet_shell_along_wire(shell, &wire, 1., TOL).unwrap_err();
+        assert_eq!(error.code, Code::OutsideNeighbour);
+        assert_eq!(error.stage, "validate_trims");
+        let roof = &shell[error.context.face_index.unwrap()];
+        assert!(roof.edge_iter().any(|edge| edge.id() == root[0].id()));
+        assert!(roof.vertex_iter().all(|v| (v.point().z - 5.).abs() < 1e-6));
+    }
 }
 
 fn assert_contacts(result: &BlendResult, inverse: Matrix4) {

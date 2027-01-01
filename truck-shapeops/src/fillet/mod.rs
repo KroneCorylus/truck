@@ -14,9 +14,15 @@
 //! [`crate::fillet::chamfer_solid_edges`] for equal-distance corner and channel-rim chamfers, and
 //! [`crate::fillet::fillet_solid_edges`] for equal radii on planar neighborhoods and straight
 //! cylinder lips, including orthogonal miters, spherical corners, and mixed toroidal corners.
-//! Use [`try_fillet_solid_edges_with_radii`] for edges with different radii, including corners.
-//! The generic shell and face functions below also accept the modeling types directly;
-//! no representation conversion is necessary. Each operation documents its supported junctions.
+//! Use [`crate::fillet::try_fillet_solid_edges_with_radii`] for edges with different radii, including corners.
+//! [`crate::fillet::try_fillet_shell_along_wire`] and [`crate::fillet::try_chamfer_shell_along_wire`]
+//! blend a tangent-continuous chain of a modeling shell that may be open.
+//!
+//! [`crate::fillet::fillet_edges`] for closed convex planar shells, and the functions for the faces
+//! around one edge, [`crate::fillet::simple_fillet`], [`crate::fillet::fillet_with_side`],
+//! [`crate::fillet::simple_chamfer`] and [`crate::fillet::chamfer_with_side`], are generic. They also
+//! accept the modeling types directly; no representation conversion is necessary. Each operation
+//! documents its supported junctions.
 //!
 //! ```
 //! use truck_modeling::*;
@@ -43,10 +49,14 @@
 //! Results retain the modeling geometry needed by `truck_meshalgo::tessellation::MeshableShape`
 //! and [`crate::and`] / [`crate::or`]. [`crate::fillet::BlendResult`] exposes modified and generated faces for
 //! application topology naming; its IDs are process-local, not persistent names. Use each face's
-//! edge and vertex iterators to name its boundaries. Failures return `None` without editing the
-//! input. The local blend must fit its neighbouring faces and avoid distant faces and cavities,
-//! which the operations on solids check. Faces that share a vertex with the blend are not checked
-//! for collisions, and the generic shell and face functions check neither.
+//! edge and vertex iterators to name its boundaries. Failures return `None`, or a diagnostic from the
+//! `try_` functions, without editing the input.
+//!
+//! The local blend must fit its neighbouring faces and avoid distant faces and cavities. The
+//! operations on solids check this, and so do the two along a wire of a shell, within that shell.
+//! Faces that share a vertex with the blend are not checked for collisions. `fillet_edges` only
+//! checks the fit, and the generic functions for the faces around one edge check neither. Every
+//! hole must run against the outer loop of its face. One that does not may go unnoticed.
 //!
 //! STEP has no native rolling-ball surface entity. Call `truck_stepio::out::prepare_for_step`
 //! with an explicit tolerance before formatting: it preserves compressed topology while fitting
@@ -506,11 +516,10 @@ where
 mod along_wire;
 mod collapsed_contacts;
 mod continued_support;
-pub use along_wire::{fillet_along_wire, try_fillet_along_wire};
 mod chain_guide;
 mod chamfer;
 mod chamfer_rim;
-pub use chamfer::{chamfer_along_wire, chamfer_with_side, simple_chamfer, try_chamfer_along_wire};
+pub use chamfer::{chamfer_with_side, simple_chamfer};
 
 mod additive;
 mod chamfer_edges;

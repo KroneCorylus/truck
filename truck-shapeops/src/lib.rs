@@ -49,9 +49,12 @@
 //! ## Fillet and Chamfer
 //!
 //! Fillets and chamfers can be applied to a single edge whose end vertices are each adjacent to exactly three faces.
-//! Fillets with a constant or varying radius can also be applied to a tangent-continuous chain of edges with `fillet_along_wire`,
-//! whose ends may be at vertices with any number of faces. `fillet_edges` blends equal-radius straight-edge
-//! chains on closed convex planar shells, with exact spherical patches at three-edge corners.
+//! Fillets with a constant or varying radius and chamfers can also follow a tangent-continuous chain of edges, of a solid with
+//! `try_fillet_solid_along_wire` and `try_chamfer_solid_along_wire`, and of a shell that may be open with
+//! `try_fillet_shell_along_wire` and `try_chamfer_shell_along_wire`. The chain may end at vertices with any number of faces,
+//! and on the free boundary of a shell. Results that cut into a hole or another face are refused, within the limits that
+//! the `fillet` module names.
+//! `fillet_edges` blends equal-radius straight-edge chains on closed convex planar shells, with exact spherical patches at three-edge corners.
 //! Two selected edges at an orthogonal corner meet along an elliptical miter seam.
 //! `fillet::chamfer_solid_edges` constructs equal-distance corner chamfers with intersecting
 //! bevel planes, including two- and three-edge selections, and returns modeling face history.
@@ -105,8 +108,9 @@ pub mod local;
 ///
 /// # Current Status
 /// Fillets and chamfers can be applied to a single edge whose end vertices are each adjacent to exactly three faces.
-/// Fillets with a constant or varying radius can also be applied to a tangent-continuous chain of edges with `fillet_along_wire`,
-/// whose ends may be at vertices with any number of faces. `fillet_edges` adds equal-radius spherical
+/// Fillets with a constant or varying radius and chamfers can also follow a tangent-continuous chain of edges, of a solid with
+/// [`fillet::try_fillet_solid_along_wire`] and [`fillet::try_chamfer_solid_along_wire`], and of a shell that may be open with
+/// [`fillet::try_fillet_shell_along_wire`] and [`fillet::try_chamfer_shell_along_wire`]. `fillet_edges` adds equal-radius spherical
 /// corners where three selected edges of a closed convex planar shell meet.
 /// Two-edge orthogonal corners use elliptical miters. `chamfer_solid_edges` adds equal-distance
 /// planar corner chamfers to modeling solids, preserving unselected edges along their remaining length.

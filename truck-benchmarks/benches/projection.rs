@@ -9,7 +9,7 @@ fn hidden_lines(bencher: Bencher, holes: usize) {
     let u = Vector3::unit_x().cross(direction).normalize();
     let v = u.cross(direction);
     let plane = Plane::new(Point3::origin(), Point3::from_vec(u), Point3::from_vec(v));
-    let run = || truck_hlr::project(black_box(&solid), &plane, direction, TOL);
+    let run = || truck_hlr::project(black_box(&solid), &plane, direction, TOL).unwrap();
     let view = run();
     assert!(view
         .curves

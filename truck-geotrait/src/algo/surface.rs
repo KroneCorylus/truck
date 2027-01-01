@@ -4,6 +4,8 @@ use super::*;
 
 /// Divides the domain into equal parts, examines all the values, and returns `(u, v)` such that `surface.subs(u, v)` is closest to `point`.
 /// This method is useful to get an efficient hint of `search_nearest_parameter`.
+/// Values that the surface cannot resolve are left out. If that leaves none, returns the start of both
+/// ranges, where the searches find nothing.
 pub fn presearch<S>(
     surface: &S,
     point: S::Point,
@@ -14,16 +16,19 @@ where
     S: ParametricSurface,
     S::Point: MetricSpace<Metric = f64> + Copy,
 {
-    let mut res = (0.0, 0.0);
-    let mut min = f64::INFINITY;
     let ((u0, u1), (v0, v1)) = (urange, vrange);
+    let mut res = (u0, v0);
+    let mut min = f64::INFINITY;
     for i in 0..=division {
         for j in 0..=division {
             let p = i as f64 / division as f64;
             let q = j as f64 / division as f64;
             let u = u0 * (1.0 - p) + u1 * p;
             let v = v0 * (1.0 - q) + v1 * q;
-            let dist = surface.subs(u, v).distance2(point);
+            let Some(sample) = surface.try_subs(u, v) else {
+                continue;
+            };
+            let dist = sample.distance2(point);
             if dist < min {
                 min = dist;
                 res = (u, v);
@@ -68,11 +73,11 @@ pub fn boundary_search_hint<S: ParametricSurface3D>(
                 return false;
             };
             let opposite = if axis == 0 {
-                surface.subs(other, v)
+                surface.try_subs(other, v)
             } else {
-                surface.subs(u, other)
+                surface.try_subs(u, other)
             };
-            point.near(&opposite)
+            opposite.is_some_and(|opposite| point.near(&opposite))
         })
     };
     if !ambiguous(first) {
@@ -118,9 +123,17 @@ where
     S::Point: EuclideanSpace<Scalar = f64, Diff = S::Vector> + MetricSpace<Metric = f64>,
     S::Vector: InnerSpace<Scalar = f64>,
 {
-    let ruling = |t| match axis {
-        LinearAxis::U => [surface.subs(range.0 .0, t), surface.subs(range.0 .1, t)],
-        LinearAxis::V => [surface.subs(t, range.1 .0), surface.subs(t, range.1 .1)],
+    let ruling = |t| {
+        Some(match axis {
+            LinearAxis::U => [
+                surface.try_subs(range.0 .0, t)?,
+                surface.try_subs(range.0 .1, t)?,
+            ],
+            LinearAxis::V => [
+                surface.try_subs(t, range.1 .0)?,
+                surface.try_subs(t, range.1 .1)?,
+            ],
+        })
     };
     presearch_rulings(point, range, division, axis, ruling)
         .unwrap_or_else(|| presearch(surface, point, range, division))
@@ -128,13 +141,14 @@ where
 
 /// Seeds a ruled-surface search using a specialized ruling evaluator.
 /// `ruling(t)` returns the two endpoints over the linear parameter range at the
-/// nonlinear parameter `t`. Returns `None` for invalid ranges or degenerate rulings.
+/// nonlinear parameter `t`, or `None` to leave the ruling out. Returns `None` for invalid ranges
+/// or degenerate rulings.
 pub fn presearch_rulings<P>(
     point: P,
     range: ((f64, f64), (f64, f64)),
     division: usize,
     axis: LinearAxis,
-    mut ruling: impl FnMut(f64) -> [P; 2],
+    mut ruling: impl FnMut(f64) -> Option<[P; 2]>,
 ) -> Option<(f64, f64)>
 where
     P: EuclideanSpace<Scalar = f64> + MetricSpace<Metric = f64>,
@@ -149,7 +163,9 @@ where
         for i in 0..=division {
             let t = i as f64 / division as f64;
             let u = a * (1.0 - t) + b * t;
-            let [start, end] = ruling(u);
+            let Some([start, end]) = ruling(u) else {
+                continue;
+            };
             let direction = end - start;
             let norm = direction.magnitude2();
             if !norm.is_finite() || norm <= TOLERANCE * TOLERANCE {
@@ -192,14 +208,17 @@ impl SsnpVector for Vector2 {
     where
         S: ParametricSurface<Point = Point2, Vector = Vector2>,
     {
-        if !u.is_finite() || !v.is_finite() {
+        let sample = (u.is_finite() && v.is_finite())
+            .then(|| surface.try_subs(u, v))
+            .flatten();
+        let Some(sample) = sample else {
             return CalcOutput {
                 value: Vector2::zero(),
                 derivation: Matrix2::zero(),
             };
-        }
+        };
         CalcOutput {
-            value: surface.subs(u, v) - point,
+            value: sample - point,
             derivation: Matrix2::from_cols(surface.uder(u, v), surface.vder(u, v)),
         }
     }
@@ -218,13 +237,15 @@ impl SsnpVector for Vector3 {
     where
         S: ParametricSurface<Point = Self::Point, Vector = Self>,
     {
-        if !u.is_finite() || !v.is_finite() || !w.is_finite() {
+        let ders = (u.is_finite() && v.is_finite() && w.is_finite())
+            .then(|| surface.try_ders(2, u, v))
+            .flatten();
+        let Some(ders) = ders else {
             return CalcOutput {
                 value: Vector3::zero(),
                 derivation: Matrix3::zero(),
             };
-        }
-        let ders = surface.ders(2, u, v);
+        };
         let diff = Point3::from_vec(ders[0][0]) - point;
         let (uder, vder) = (ders[1][0], ders[0][1]);
         let (uuder, uvder, vvder) = (ders[2][0], ders[1][1], ders[0][2]);
@@ -242,7 +263,8 @@ impl SsnpVector for Vector3 {
     fn from_param((u, v): (f64, f64)) -> Self { Self::new(u, v, 0.0) }
 }
 
-/// Searches the parameter by Newton's method.
+/// Searches the parameter by Newton's method. Finds nothing if the search needs a point that the
+/// surface cannot resolve.
 #[inline(always)]
 pub fn search_nearest_parameter<P, S>(
     surface: &S,
@@ -259,7 +281,7 @@ where
         return None;
     }
     // A polar seed can already be converged even though its Jacobian is singular.
-    if surface.subs(hint.0, hint.1).distance2(point) < TOLERANCE2 * TOLERANCE2 {
+    if surface.try_subs(hint.0, hint.1)?.distance2(point) < TOLERANCE2 * TOLERANCE2 {
         return Some(hint);
     }
     let function = move |param: P::Diff| SsnpVector::subs(surface, point, param);
@@ -313,7 +335,8 @@ impl SspVector for Vector3 {
     }
 }
 
-/// Searches the parameter by Newton's method.
+/// Searches the parameter by Newton's method. Finds nothing if the search needs a point that the
+/// surface cannot resolve.
 #[inline(always)]
 pub fn search_parameter<P, S>(
     surface: &S,
@@ -326,32 +349,19 @@ where
     P::Diff: SspVector<Point = P>,
     S: ParametricSurface<Point = P, Vector = P::Diff>,
 {
-    search_resolved_parameter(surface, point, hint, trials, |_, _| true)
-}
-
-/// [`search_parameter`] that gives up where the surface is not resolved.
-pub(super) fn search_resolved_parameter<P, S>(
-    surface: &S,
-    point: P,
-    hint: (f64, f64),
-    trials: usize,
-    is_resolved: impl Fn(f64, f64) -> bool,
-) -> Option<(f64, f64)>
-where
-    P: EuclideanSpace<Scalar = f64> + MetricSpace<Metric = f64> + Tolerance,
-    P::Diff: SspVector<Point = P>,
-    S: ParametricSurface<Point = P, Vector = P::Diff>,
-{
     let function = move |param: Vector2| {
-        if !param.x.is_finite() || !param.y.is_finite() || !is_resolved(param.x, param.y) {
+        let sample = (param.x.is_finite() && param.y.is_finite())
+            .then(|| surface.try_subs(param.x, param.y))
+            .flatten();
+        let Some(sample) = sample else {
             return CalcOutput {
                 value: Vector2::zero(),
                 derivation: Matrix2::zero(),
             };
-        }
+        };
         // Thin patches amplify roundoff into parameter changes. An already exact
         // geometric residual must not fail because those changes keep oscillating.
-        if surface.subs(param.x, param.y).near2(&point) {
+        if sample.near2(&point) {
             CalcOutput {
                 value: Vector2::zero(),
                 derivation: Matrix2::identity(),
@@ -369,7 +379,8 @@ where
     )
 }
 
-/// Searches the parameters of the intersection point of `surface` and `curve`.
+/// Searches the parameters of the intersection point of `surface` and `curve`. Finds nothing if
+/// the search needs a point that either cannot resolve.
 pub fn search_intersection_parameter<C, S>(
     surface: &S,
     hint0: (f64, f64),
@@ -382,14 +393,17 @@ where
     S: ParametricSurface3D,
 {
     let function = move |Vector3 { x, y, z }: Vector3| {
-        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+        let samples = (x.is_finite() && y.is_finite() && z.is_finite())
+            .then(|| surface.try_subs(x, y).zip(curve.try_subs(z)))
+            .flatten();
+        let Some((on_surface, on_curve)) = samples else {
             return CalcOutput {
                 value: Vector3::zero(),
                 derivation: Matrix3::zero(),
             };
-        }
+        };
         CalcOutput {
-            value: surface.subs(x, y) - curve.subs(z),
+            value: on_surface - on_curve,
             derivation: Matrix3::from_cols(surface.uder(x, y), surface.vder(x, y), -curve.der(z)),
         }
     };
@@ -405,21 +419,37 @@ where
 ///
 /// # Panics
 ///
-/// `tol` must be more than `TOLERANCE`.
+/// `tol` must be more than `TOLERANCE`. For surfaces made of implicit geometry that can lack a
+/// point, use [`try_parameter_division`].
 #[inline(always)]
 pub fn parameter_division<S>(
     surface: &S,
-    (urange, vrange): ((f64, f64), (f64, f64)),
+    range: ((f64, f64), (f64, f64)),
     tol: f64,
 ) -> (Vec<f64>, Vec<f64>)
 where
     S: ParametricSurface,
     S::Point: EuclideanSpace<Scalar = f64> + MetricSpace<Metric = f64> + HashGen<f64>,
 {
+    try_parameter_division(surface, range, tol).expect("unresolved surface sample")
+}
+
+/// Creates the surface division as [`parameter_division`] does, unless it needs a point that the
+/// surface cannot resolve.
+#[inline(always)]
+pub fn try_parameter_division<S>(
+    surface: &S,
+    (urange, vrange): ((f64, f64), (f64, f64)),
+    tol: f64,
+) -> Option<(Vec<f64>, Vec<f64>)>
+where
+    S: ParametricSurface,
+    S::Point: EuclideanSpace<Scalar = f64> + MetricSpace<Metric = f64> + HashGen<f64>,
+{
     nonpositive_tolerance!(tol);
     let (mut udiv, mut vdiv) = (vec![urange.0, urange.1], vec![vrange.0, vrange.1]);
-    sub_parameter_division(surface, (&mut udiv, &mut vdiv), tol, 100);
-    (udiv, vdiv)
+    sub_parameter_division(surface, (&mut udiv, &mut vdiv), tol, 100)?;
+    Some((udiv, vdiv))
 }
 
 fn sub_parameter_division<S>(
@@ -427,12 +457,13 @@ fn sub_parameter_division<S>(
     (udiv, vdiv): (&mut Vec<f64>, &mut Vec<f64>),
     tol: f64,
     trials: usize,
-) where
+) -> Option<()>
+where
     S: ParametricSurface,
     S::Point: EuclideanSpace<Scalar = f64> + MetricSpace<Metric = f64> + HashGen<f64>,
 {
     if trials == 0 {
-        return;
+        return Some(());
     }
     let mut divide_flag0 = vec![false; udiv.len() - 1];
     let mut divide_flag1 = vec![false; vdiv.len() - 1];
@@ -443,16 +474,16 @@ fn sub_parameter_division<S>(
                 continue;
             }
             let (u_gen, v_gen) = ((u[0] + u[1]) / 2.0, (v[0] + v[1]) / 2.0);
-            let hash = HashGen::hash2(surface.subs(u_gen, v_gen));
+            let hash = HashGen::hash2(surface.try_subs(u_gen, v_gen)?);
             let p = 0.5 + (0.2 * hash[0] - 0.1);
             let q = 0.5 + (0.2 * hash[1] - 0.1);
             let u0 = u[0] * (1.0 - p) + u[1] * p;
             let v0 = v[0] * (1.0 - q) + v[1] * q;
-            let p0 = surface.subs(u0, v0);
-            let pt00 = surface.subs(u[0], v[0]);
-            let pt01 = surface.subs(u[0], v[1]);
-            let pt10 = surface.subs(u[1], v[0]);
-            let pt11 = surface.subs(u[1], v[1]);
+            let p0 = surface.try_subs(u0, v0)?;
+            let pt00 = surface.try_subs(u[0], v[0])?;
+            let pt01 = surface.try_subs(u[0], v[1])?;
+            let pt10 = surface.try_subs(u[1], v[0])?;
+            let pt11 = surface.try_subs(u[1], v[1])?;
             let pt = S::Point::from_vec(
                 pt00.to_vec() * (1.0 - p) * (1.0 - q)
                     + pt01.to_vec() * (1.0 - p) * q
@@ -492,8 +523,9 @@ fn sub_parameter_division<S>(
     if udiv.len() != new_udiv.len() || vdiv.len() != new_vdiv.len() {
         *udiv = new_udiv;
         *vdiv = new_vdiv;
-        sub_parameter_division(surface, (udiv, vdiv), tol, trials - 1);
+        sub_parameter_division(surface, (udiv, vdiv), tol, trials - 1)?;
     }
+    Some(())
 }
 
 #[cfg(test)]

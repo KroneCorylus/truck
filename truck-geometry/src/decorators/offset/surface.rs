@@ -14,6 +14,10 @@ where
         self.entity.subs(u, v) + self.offset.subs(u, v)
     }
     #[inline(always)]
+    fn is_resolved(&self, u: f64, v: f64) -> bool {
+        self.entity.is_resolved(u, v) && self.offset.is_resolved(u, v)
+    }
+    #[inline(always)]
     fn uder(&self, u: f64, v: f64) -> Self::Vector {
         self.entity.uder(u, v) + self.offset.uder(u, v)
     }
@@ -90,6 +94,8 @@ where
         self.entity.normal(u, v) * self.scalar.subs(u, v)
     }
     #[inline(always)]
+    fn is_resolved(&self, u: f64, v: f64) -> bool { self.entity.is_resolved(u, v) }
+    #[inline(always)]
     fn uder(&self, u: f64, v: f64) -> Self::Vector {
         self.entity.normal_uder(u, v) * self.scalar.subs(u, v)
             + self.entity.normal(u, v) * self.scalar.uder(u, v)
@@ -140,6 +146,13 @@ where
         tol: f64,
     ) -> (Vec<f64>, Vec<f64>) {
         algo::surface::parameter_division(self, range, tol)
+    }
+    fn try_parameter_division(
+        &self,
+        range: ((f64, f64), (f64, f64)),
+        tol: f64,
+    ) -> Option<(Vec<f64>, Vec<f64>)> {
+        algo::surface::try_parameter_division(self, range, tol)
     }
 }
 

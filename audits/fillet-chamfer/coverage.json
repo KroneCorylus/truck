@@ -2195,7 +2195,7 @@
         "fillet"
       ],
       "occt_scope": "Shell input and explicit free-boundary endpoint state.",
-      "truck_scope": "Fillets of one radius and chamfers by two chords or by a length and an angle follow a tangent chain of an open shell that is closed or ends on the free boundary. Tests compare areas, contacts and end curves with values derived apart from the construction. The new faces are compared with the faces that share no vertex with them, and trimmed holes and the boundary of the result are checked. Two bevels meet in the section where a contact crosses a seam that leaves the chain obliquely. Seams on both sides of a vertex that cross the contacts in different sections, contacts that cross themselves, some ends beside a neighboring edge, and corners of several selected edges are not supported. The app uses the functions for solids, which require closed output. The 96 shell captures are in scope and counted apart from the solids. They use 44 distinct input shapes: 94 captures start from 42 open shells and two from one closed shell each.",
+      "truck_scope": "Fillets of one radius and chamfers by two chords, by two lengths along the tangent planes or by a length and an angle follow a tangent chain of an open shell that is closed or ends on the free boundary. Tests compare areas, contacts and end curves with values derived apart from the construction. The new faces are compared with the faces that share no vertex with them, and trimmed holes and the boundary of the result are checked. A hole that runs the same way round as the outer loop of its face is not detected. Two bevels meet in the section where a contact crosses a seam that leaves the chain obliquely. Seams on both sides of a vertex that cross the contacts in different sections, contacts that cross themselves, and corners of several selected edges are not supported. At an end inside the shell a chamfer continues behind the edges it consumes, but not out of the shell across a second free boundary there. Ends whose contact misses the edge that leaves the chain are not supported. The app uses the functions for solids, which require closed output. The 96 shell captures are in scope and counted apart from the solids. They use 44 distinct input shapes: 94 captures start from 42 open shells and two from one closed shell each.",
       "evidence": [
         {
           "repo": "occt",
@@ -2331,6 +2331,36 @@
         },
         {
           "repo": "truck",
+          "path": "truck-shapeops/tests/consumed_ends.rs",
+          "find": "fn a_bevel_continues_behind_a_consumed_edge",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/consumed_ends.rs",
+          "find": "fn a_bevel_keeps_clear_of_holes_behind_a_consumed_edge",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/consumed_ends.rs",
+          "find": "fn a_bevel_past_a_second_boundary_is_refused",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/shell_blends.rs",
+          "find": "fn projected_lengths_are_no_chords_on_a_curved_face",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/rounded_roof_post.rs",
+          "find": "fn a_shell_fillet_does_not_run_off_the_roof",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
           "path": "truck-stepio/tests/import_repair.rs",
           "find": "fn free_edges_are_projected_onto_their_support",
           "role": "test"
@@ -2363,7 +2393,8 @@
       "required_outcome": "Blend open-shell edges and terminate correctly on free boundaries for surface-modeling tasks.",
       "verification": [
         "The shell replay of 2026-12-31, with the changes after 29007836, covers all 96 shell captures apart from the 560 solids. 32 build and 15 pass the shell comparison: valid shells with equal boundary loops, areas within 0.001 times the edge length, and sampled two-way distances of surfaces and free boundaries within 0.001. The kernel refuses 36, the replay refuses the selections of 18, and 10 inputs are not imported. Of the 17 that build and do not pass, 11 differ by 1.1e-3 to 2.1e-2 only along the curve across a free end. The other six are A7 (3), whose OCCT chords vary from 0.055 to 0.108 for a requested 0.08, blend/simple J7, whose STEP input is 180 away from the native one, and R2 and U9. There sampled points of OCCT's rounds miss the rolling ball by up to 0.084 and 4.4, and Truck's by up to 2.7e-4 and 4e-6. The distances are samples and no bounds, and chamfers have no such check. No parity upgrade.",
-        "A second shell replay on 2026-12-31, with the changes after 4052e4a7, builds 39 of the 96 and 19 pass. The seven new builds are chamfer/{dist_angle,dist_dist,equal_dist}/E7 and {dist_dist,equal_dist}/{A1,F1}; the three E7 and dist_dist/A1 pass. The other 89 have the same results, and the 32 that built before have the same STEP data apart from the file header. Both F1 differ, by 0.011 and 0.024, only along the curve across a free end, which makes 13 such captures. equal_dist/A1 fails by 0.0103 at one sample that lies 0.0138 outside the trim of its face; separate samples inside the trim differ by at most 2.4e-4. The kernel refuses 29, among them dist_angle/F1, whose contact crosses itself at a bend. At nine sampled sections there OCCT's bevel leans by up to 33.2 degrees where 30 is requested. No parity upgrade."
+        "A second shell replay on 2026-12-31, with the changes after 4052e4a7, builds 39 of the 96 and 19 pass. The seven new builds are chamfer/{dist_angle,dist_dist,equal_dist}/E7 and {dist_dist,equal_dist}/{A1,F1}; the three E7 and dist_dist/A1 pass. The other 89 have the same results, and the 32 that built before have the same STEP data apart from the file header. Both F1 differ, by 0.011 and 0.024, only along the curve across a free end, which makes 13 such captures. equal_dist/A1 fails by 0.0103 at one sample that lies 0.0138 outside the trim of its face; separate samples inside the trim differ by at most 2.4e-4. The kernel refuses 29, among them dist_angle/F1, whose contact crosses itself at a bend. At nine sampled sections there OCCT's bevel leans by up to 33.2 degrees where 30 is requested. No parity upgrade.",
+        "A third shell replay on 2027-01-01, with the changes after 9fa84638, builds 50 of the 96 and 23 pass. The kernel refuses 18, the replay refuses the selections of 18, and 10 inputs are not imported. The 11 new builds are the sequence steps in which a bevel consumes an edge at one end and reaches the free boundary at the other. The other 85 have the same results, and the 39 that built before have the same STEP data apart from the file header. dist_dist_sequence/{B3/002,B4/002} and equal_dist_sequence/{B1/002,B3/003} pass. Six differ by 1.03e-3 to 1.87e-2 only along the curve across a free end, which makes 19 such captures: dist_angle_sequence/{B2/002,B3/003,B4/003}, dist_dist_sequence/{B2/002,B3/003} and equal_dist_sequence/B2/002. dist_dist_sequence/B4/003 differs by 1.08e-3 at the consumed end. OCCT's sampled setbacks are off there by 7.9e-4 and 8.9e-4 from the requested 0.1 and 0.08, Truck's by at most 1.1e-9. 14 sequence steps are still refused at trim_faces because a contact misses the edge that leaves the chain. No parity upgrade."
       ]
     },
     {
@@ -2842,7 +2873,7 @@
         },
         {
           "repo": "truck",
-          "path": "truck-shapeops/src/fillet/along_wire.rs",
+          "path": "truck-shapeops/src/fillet/open_shell.rs",
           "find": "tangent junction patches between meeting rounds",
           "role": "implementation"
         },
@@ -2930,7 +2961,7 @@
         },
         {
           "repo": "truck",
-          "path": "truck-shapeops/src/fillet/along_wire.rs",
+          "path": "truck-shapeops/src/fillet/open_shell.rs",
           "find": "tangent junction patches between meeting rounds",
           "role": "implementation"
         },
@@ -3057,7 +3088,8 @@
         "The release replay of 2026-12-31, with the changes after 641434c6, covers all 648 exact-knot captures. Of the 560 solids, 553 build and 490 pass the limited comparison, up from 541 and 482. blend/simple H3, H5 and I8, bug25657_1 and bug30940_2, 4, 5 and 6 are new passes. H9 and I4 build but do not pass, at 1.31 and 0.40 from OCCT, whose corner patches leave the rolling ball by up to 8.2 and 10.0 at sampled points. Truck's rounds follow it within 1.2e-5 there. That check covers the faces and not where they are trimmed. blend/complex/G9 capture 002 and blend/simple/X1 capture 002 still fail.",
         "Since that replay, with the changes after 29007836, blend/complex/G9 capture 002 builds a valid single solid and does not pass, at 0.030 from OCCT. At 225 sampled points of the round Truck is within 1.8e-5 of the rolling ball and OCCT within 0.080. Its regression compares the volume with a separate numerical estimate of the filled space. No parity upgrade.",
         "A second release replay on 2026-12-31, with the changes after 29007836, covers all 648 exact-knot captures. Of the 560 solids, 555 build and 490 pass the limited comparison. The two new builds are blend/complex/G9 capture 002 and blend/simple/X1 capture 002; neither passes. The other 553 have the same results and, apart from the file header, the same STEP data as before. The five failures are the tied chamfer corners. The comparison samples both surfaces and does not bound the largest distance between them. The 88 captures without a solid are not in these counts. No parity upgrade.",
-        "A third release replay on 2026-12-31, with the changes after 4052e4a7, covers all 648 exact-knot captures. All have the same result as in the second replay: 555 of the 560 solids build and 490 pass the limited comparison, with the same distances. Apart from the file header, the STEP data of all 555 is the same. No parity upgrade."
+        "A third release replay on 2026-12-31, with the changes after 4052e4a7, covers all 648 exact-knot captures. All have the same result as in the second replay: 555 of the 560 solids build and 490 pass the limited comparison, with the same distances. Apart from the file header, the STEP data of all 555 is the same. No parity upgrade.",
+        "A fourth release replay on 2027-01-01, with the changes after 9fa84638, covers all 648 exact-knot captures. All have the same result as in the third replay: 555 of the 560 solids build and 490 pass the limited comparison, and no compared distance changes by more than 1e-16. Apart from the file header, the STEP data of 544 is the same. In the other 11, steps of chamfer/*_sequence/C1 and dist_dist_sequence/C2 that continue a bevel behind a consumed edge, the edges lie within 2.6e-8 of the earlier ones at sampled points. No parity upgrade."
       ]
     },
     {
@@ -3400,7 +3432,7 @@
         "self-intersection"
       ],
       "occt_scope": "Local walking and topology construction do not establish universal collision correctness.",
-      "truck_scope": "Every public solid fillet and chamfer compares its new faces, as meshes at the requested tolerance, with the faces that share no vertex with them, including pockets, cavities and islands. It rejects a blend that crosses one, removes all the material around a cavity, fills the space around an island, or trims a planar or curved wall past a hole. Faces that share a vertex with the new one, holes in a curved wall whose outer loop does not close in the surface parameters (such as an unsplit cylinder) and the generic shell functions are unchecked. The functions for open shells in `open_shell.rs` make the same comparison with the same limits. There is no global self-intersection check.",
+      "truck_scope": "Every public solid fillet and chamfer compares its new faces, as meshes at the requested tolerance, with the faces that share no vertex with them, including pockets, cavities and islands. It rejects a blend that crosses one, removes all the material around a cavity, fills the space around an island, or trims a planar or curved wall past a hole. Faces that share a vertex with the new one, holes in a curved wall whose outer loop does not close in the surface parameters (such as an unsplit cylinder) and `try_fillet_edges`, which only accepts closed convex planar shells, are unchecked. The functions for open shells in `open_shell.rs` make the same comparison with the same limits, and the generic functions without it were removed. There is no global self-intersection check.",
       "evidence": [
         {
           "repo": "occt",

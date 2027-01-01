@@ -193,6 +193,9 @@ pub enum ChamferSize {
     /// Straight lengths from the wire to the contacts on the faces oriented along and against it,
     /// in its normal sections, as in [`super::try_chamfer_solid_along_wire_chord`].
     Chords(f64, f64),
+    /// Lengths on the same sides along the tangent planes at the wire. Each contact is the point
+    /// of its face nearest to there, as in [`super::try_chamfer_solid_along_wire`].
+    Projected(f64, f64),
     /// A straight length on the side of the face `reference` and the angle there, as in
     /// [`super::try_chamfer_solid_along_wire_angle`].
     Angle {
@@ -207,14 +210,30 @@ pub enum ChamferSize {
 
 /// Rounds a tangent-continuous wire of an oriented shell, open or closed.
 ///
-/// The construction and radius are those of [`super::try_fillet_along_wire`]. An open wire may
-/// also end on the free boundary of the shell, where only the two faces beside it meet. The
-/// boundary then continues across the round: in its own plane if it lies in one there, and
-/// otherwise tangent to the two edges it joins. The faces keep their order and the new ones
-/// follow, one per edge of the wire.
+/// `radius` is a function of the wire parameter, where edge `k` covers `[k, k + 1]` in its own
+/// parameter scaled to unit length. A constant `f64` is such a function. It must supply
+/// derivatives up to second order, and is evaluated a little beyond the ends of an open wire.
 ///
-/// Rounds that leave the faces beside them, or cut into another face, are rejected, and so are
-/// wires with an edge that is not in `shell`.
+/// Every edge of the wire must lie between two faces. At an inner vertex, the faces on each side
+/// must be one face or be separated by exactly one edge. An open wire may end at a vertex with any
+/// number of faces: the round is trimmed against every face between the two beside the wire, and
+/// the edges between those are cut where they meet it. A line or conic that leaves an open end
+/// may extend past it to meet a contact, and so may a seam between two faces of one surface that
+/// leads to the round. An open wire may also end on the free boundary of the shell, where only the
+/// two faces beside it meet. The boundary then continues across the round: in its own plane if it
+/// lies in one there, and otherwise tangent to the two edges it joins. The faces keep their order
+/// and the new ones follow, one per edge of the wire.
+///
+/// An existing round can be the end face of another one, which gives a miter. No
+/// tangent junction patches between meeting rounds are constructed.
+///
+/// Rounds that leave the faces beside them, are trimmed across a hole, or cut into another face
+/// are rejected, and so are wires with an edge that is not in `shell`. Faces that share a vertex
+/// with the round are not compared with it, and holes in a curved face only count if its outer loop
+/// closes in the parameters of the surface. Every hole must run against the outer loop of its
+/// face, which is not checked. A convex cylindrical corner
+/// of a rim must be larger than the radius. [`super::try_fillet_solid_along_wire`] also builds
+/// equal and smaller ones between planes and cylinders.
 pub fn try_fillet_shell_along_wire<R: ScalarFunctionD1>(
     shell: &Shell,
     wire: &Wire,
@@ -223,17 +242,18 @@ pub fn try_fillet_shell_along_wire<R: ScalarFunctionD1>(
 ) -> Result<Shell, Diagnostic> {
     let operation = "fillet_shell_along_wire";
     validate(shell, wire, tol, operation)?;
-    try_fillet_along_wire(shell, wire, radius, tol)
+    along_wire::try_fillet_along_wire_or(shell, wire, radius, tol, || None)
         .and_then(|blended| check(shell, blended, tol))
         .map_err(|error| error.operation(operation))
 }
 
 /// Chamfers a tangent-continuous wire of an oriented shell, open or closed.
 ///
-/// The ends and the result are those of [`try_fillet_shell_along_wire`]. Two chamfers meet in the
-/// normal section where a contact crosses the seam between their faces, so the sections of a face
-/// can lie on the next edge of the wire. Seams on both sides of a vertex are only supported if
-/// they cross the contacts in one section.
+/// The ends and the result are those of [`try_fillet_shell_along_wire`], but a contact may also
+/// pass the edge next to an end inside the shell. The chamfer then continues across the faces
+/// behind that edge. Two chamfers meet in the normal section where a contact crosses the seam
+/// between their faces, so the sections of a face can lie on the next edge of the wire. Seams on
+/// both sides of a vertex are only supported if they cross the contacts in one section.
 pub fn try_chamfer_shell_along_wire(
     shell: &Shell,
     wire: &Wire,
@@ -244,6 +264,7 @@ pub fn try_chamfer_shell_along_wire(
     validate(shell, wire, tol, operation)?;
     let (distances, mode) = match size {
         ChamferSize::Chords(d0, d1) => ((d0, d1), DistanceMode::NormalSection),
+        ChamferSize::Projected(d0, d1) => ((d0, d1), DistanceMode::TangentProjection),
         ChamferSize::Angle {
             reference,
             distance,
@@ -280,7 +301,10 @@ pub fn try_chamfer_shell_along_wire(
         along_wire::trim_contact_edge::<_, Surface>,
         (
             ContactExtent::Chain(&guide, 0),
-            modeling::consumed_chamfer_exit,
+            |curve, bevel| {
+                modeling::consumed_chamfer_exit(curve, bevel)
+                    .or_else(|| modeling::chamfer_exit::crossing(curve, bevel))
+            },
             None,
         ),
         mode,

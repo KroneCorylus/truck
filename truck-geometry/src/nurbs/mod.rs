@@ -216,7 +216,7 @@ impl<V: Copy> RuledSearch<V> {
     {
         let mut samples = self.samples.iter();
         algo::surface::presearch_rulings(point, range, self.samples.len() - 1, self.axis, |_| {
-            samples.next().unwrap().map(&project)
+            Some(samples.next().unwrap().map(&project))
         })
     }
 }

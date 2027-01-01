@@ -6,7 +6,8 @@ use truck_topology::compress::*;
 /// Vertices move at most `tolerance` to an existing representative. Curves are compared
 /// bidirectionally as polylines at one quarter of that tolerance. Only boundary edges
 /// with opposite face uses are joined. Missing faces remain open. Invalid indices,
-/// non-finite input, collapsed edges and non-manifold input return `None`.
+/// non-finite input, collapsed edges, non-manifold input and curves without a point that the
+/// comparison needs return `None`.
 pub fn sew_shell<C, S>(
     input: &CompressedShell<Point3, C, S>,
     tolerance: f64,
@@ -62,7 +63,7 @@ where
         if !range.0.is_finite() || !range.1.is_finite() || range.0 >= range.1 {
             return None;
         }
-        let (_, polyline) = edge.curve.parameter_division(range, tolerance * 0.25);
+        let (_, polyline) = edge.curve.try_parameter_division(range, tolerance * 0.25)?;
         if polyline.len() < 2 || polyline.iter().any(|p| !finite(*p)) {
             return None;
         }

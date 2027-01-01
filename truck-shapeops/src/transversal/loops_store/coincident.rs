@@ -412,7 +412,7 @@ where
                             ) else {
                                 continue;
                             };
-                            let p = surface.subs(uv.x, uv.y);
+                            let p = surface.try_subs(uv.x, uv.y)?;
                             if ends.iter().any(|v| v.point().near(&p))
                                 || points.iter().any(|(q, _, _)| q.near(&p))
                             {

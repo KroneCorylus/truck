@@ -52,6 +52,10 @@ where
         p0 + (p1 - p0) * v
     }
     #[inline(always)]
+    fn is_resolved(&self, u: f64, _: f64) -> bool {
+        self.curve0.is_resolved(u) && self.curve1.is_resolved(u)
+    }
+    #[inline(always)]
     fn uder(&self, u: f64, v: f64) -> Self::Vector {
         let v0 = self.curve0.der(u);
         let v1 = self.curve1.der(u);
@@ -100,15 +104,23 @@ where
 {
     fn parameter_division(
         &self,
-        (urange, vrange): ((f64, f64), (f64, f64)),
+        range: ((f64, f64), (f64, f64)),
         tol: f64,
     ) -> (Vec<f64>, Vec<f64>) {
-        let (mut div, _) = self.curve0.parameter_division(urange, tol);
-        let (div0, _) = self.curve1.parameter_division(urange, tol);
+        self.try_parameter_division(range, tol)
+            .expect("unresolved curve sample")
+    }
+    fn try_parameter_division(
+        &self,
+        (urange, vrange): ((f64, f64), (f64, f64)),
+        tol: f64,
+    ) -> Option<(Vec<f64>, Vec<f64>)> {
+        let (mut div, _) = self.curve0.try_parameter_division(urange, tol)?;
+        let (div0, _) = self.curve1.try_parameter_division(urange, tol)?;
         div.extend(div0);
         div.sort_by(|x, y| x.partial_cmp(y).unwrap());
         div.dedup();
-        (div, vec![vrange.0, vrange.1])
+        Some((div, vec![vrange.0, vrange.1]))
     }
 }
 

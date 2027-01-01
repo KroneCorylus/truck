@@ -146,19 +146,24 @@ where
     type Point = Point3;
     type Vector = Vector3;
     fn ders(&self, max_order: usize, u: f64, v: f64) -> SurfaceDers<Vector3> {
-        let cc = self.contact_circle(v).unwrap();
+        self.try_ders(max_order, u, v).expect("unresolved contact")
+    }
+    fn try_ders(&self, max_order: usize, u: f64, v: f64) -> Option<SurfaceDers<Vector3>> {
+        let cc = self.contact_circle(v)?;
         let mut out = SurfaceDers::new(max_order);
         (0..=max_order).for_each(|i| {
             (0..=max_order - i).for_each(|j| {
                 out[i][j] = self.sub_der_mn(i, j, u, cc);
             });
         });
-        out
+        Some(out)
     }
     fn der_mn(&self, m: usize, n: usize, u: f64, v: f64) -> Vector3 {
         self.sub_der_mn(m, n, u, self.contact_circle(v).unwrap())
     }
-    fn subs(&self, u: f64, v: f64) -> Point3 { self.contact_circle(v).unwrap().subs(u) }
+    fn subs(&self, u: f64, v: f64) -> Point3 { self.try_subs(u, v).expect("unresolved contact") }
+    fn is_resolved(&self, _: f64, v: f64) -> bool { self.contact_circle(v).is_some() }
+    fn try_subs(&self, u: f64, v: f64) -> Option<Point3> { Some(self.contact_circle(v)?.subs(u)) }
     fn uder(&self, u: f64, v: f64) -> Vector3 { self.contact_circle(v).unwrap().der(u) }
     fn vder(&self, u: f64, v: f64) -> Vector3 {
         self.vder_info(self.contact_circle(v).unwrap(), 1).vder(u)
@@ -210,11 +215,19 @@ where
         range: ((f64, f64), (f64, f64)),
         tol: f64,
     ) -> (Vec<f64>, Vec<f64>) {
+        self.try_parameter_division(range, tol)
+            .expect("unresolved contact")
+    }
+    fn try_parameter_division(
+        &self,
+        range: ((f64, f64), (f64, f64)),
+        tol: f64,
+    ) -> Option<(Vec<f64>, Vec<f64>)> {
         nonpositive_tolerance!(tol);
-        let udiv = self.u_parameter_division(range, tol).unwrap();
+        let udiv = self.u_parameter_division(range, tol)?;
         let mut vdiv = vec![range.1 .0, range.1 .1];
-        algo::v_parameter_division_for_fillet(self, &udiv, &mut vdiv, tol);
-        (udiv, vdiv)
+        algo::v_parameter_division_for_fillet(self, &udiv, &mut vdiv, tol)?;
+        Some((udiv, vdiv))
     }
 }
 
@@ -249,24 +262,29 @@ where
     type Point = Point3;
     type Vector = Vector3;
     fn ders(&self, n: usize, t: f64) -> CurveDers<Vector3> {
+        self.try_ders(n, t).expect("unresolved contact")
+    }
+    fn try_ders(&self, n: usize, t: f64) -> Option<CurveDers<Vector3>> {
         if n == 0 {
-            return CurveDers::try_from([self.subs(t).to_vec()]).unwrap();
+            return Some([self.try_subs(t)?.to_vec()].into_iter().collect());
         }
-        let cc = self.surface.contact_circle(t).unwrap();
+        let cc = self.surface.contact_circle(t)?;
         let rders = self.surface.radius.ders(n, t);
         let cc_ders = self.surface.sub_center_contacts_ders(cc, &rders, n);
-        match self.index {
+        Some(match self.index {
             0 => cc_ders.contact0_ders,
             _ => cc_ders.contact1_ders,
-        }
+        })
     }
     fn der_n(&self, n: usize, t: f64) -> Self::Vector { self.ders(n, t)[n] }
-    fn subs(&self, t: f64) -> Self::Point {
-        let cc = self.surface.contact_circle(t).unwrap();
-        match self.index {
+    fn subs(&self, t: f64) -> Self::Point { self.try_subs(t).expect("unresolved contact") }
+    fn is_resolved(&self, t: f64) -> bool { self.surface.contact_circle(t).is_some() }
+    fn try_subs(&self, t: f64) -> Option<Self::Point> {
+        let cc = self.surface.contact_circle(t)?;
+        Some(match self.index {
             0 => cc.contact_point0.point,
             _ => cc.contact_point1.point,
-        }
+        })
     }
 
     fn der(&self, t: f64) -> Self::Vector { self.der_n(1, t) }
@@ -345,6 +363,13 @@ where
     type Point = Point3;
     fn parameter_division(&self, range: (f64, f64), tol: f64) -> (Vec<f64>, Vec<Self::Point>) {
         truck_geotrait::algo::curve::parameter_division(self, range, tol)
+    }
+    fn try_parameter_division(
+        &self,
+        range: (f64, f64),
+        tol: f64,
+    ) -> Option<(Vec<f64>, Vec<Self::Point>)> {
+        truck_geotrait::algo::curve::try_parameter_division(self, range, tol)
     }
 }
 

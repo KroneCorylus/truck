@@ -15,8 +15,13 @@ where
     S1: ParametricSurface3D + SearchNearestParameter<D2, Point = Point3>,
 {
     let function = move |Vector4 { x, y, z, w }| {
-        let ders0 = surface0.ders(1, x, y);
-        let ders1 = surface1.ders(1, z, w);
+        let ders = (surface0.try_ders(1, x, y)).zip(surface1.try_ders(1, z, w));
+        let Some((ders0, ders1)) = ders else {
+            return CalcOutput {
+                value: Vector4::zero(),
+                derivation: Matrix4::zero(),
+            };
+        };
         let (pt0, uder0, vder0) = (ders0[0][0], ders0[1][0], ders0[0][1]);
         let (pt1, uder1, vder1) = (ders1[0][0], ders1[1][0], ders1[0][1]);
         CalcOutput {
@@ -31,8 +36,8 @@ where
     };
     let (x, y) = hint0.or_else(|| surface0.search_nearest_parameter(plane_point, hint0, trials))?;
     let (z, w) = hint1.or_else(|| surface1.search_nearest_parameter(plane_point, hint1, trials))?;
-    let p0 = surface0.subs(x, y);
-    let p1 = surface1.subs(z, w);
+    let p0 = surface0.try_subs(x, y)?;
+    let p1 = surface1.try_subs(z, w)?;
     if p0.near(&plane_point)
         && p1.near(&plane_point)
         && surface0
@@ -139,12 +144,12 @@ where
         hint1: Option<(f64, f64)>,
         trials: usize,
     ) -> Option<(Point3, Point2, Point2)> {
-        let point = self.leader.subs(t);
+        let point = self.leader.try_subs(t)?;
         let hint1 = hint1.or_else(|| {
             let uv = self.surface1_hint.as_ref()?.subs(t);
             (uv.x.is_finite()
                 && uv.y.is_finite()
-                && self.surface1.subs(uv.x, uv.y).distance2(point) < TOLERANCE2 * TOLERANCE2)
+                && self.surface1.try_subs(uv.x, uv.y)?.distance2(point) < TOLERANCE2 * TOLERANCE2)
                 .then_some((uv.x, uv.y))
         });
         double_projection(
@@ -170,7 +175,13 @@ where
     ) -> Option<(Point3, Point2, Point2)> {
         let (surface0, surface1) = (self.surface0(), self.surface1());
         let function = |Vector4 { x, y, z, w }| {
-            let ders0 = surface0.ders(2, x, y);
+            let ders = (surface0.try_ders(2, x, y)).zip(surface1.try_ders(2, z, w));
+            let Some((ders0, ders1)) = ders else {
+                return CalcOutput {
+                    value: Vector4::zero(),
+                    derivation: Matrix4::zero(),
+                };
+            };
             let (pt0, uder0, vder0, uuder0, uvder0, vvder0) = (
                 ders0[0][0],
                 ders0[1][0],
@@ -179,7 +190,6 @@ where
                 ders0[1][1],
                 ders0[0][2],
             );
-            let ders1 = surface1.ders(2, z, w);
             let (pt1, uder1, vder1, uuder1, uvder1, vvder1) = (
                 ders1[0][0],
                 ders1[1][0],
@@ -290,6 +300,7 @@ where
     type Point = Point3;
     type Vector = Vector3;
     fn subs(&self, t: f64) -> Point3 { self.try_subs(t).expect("unresolved intersection") }
+    fn is_resolved(&self, t: f64) -> bool { self.search_triple(t, 100).is_some() }
     fn try_subs(&self, t: f64) -> Option<Point3> { self.search_triple(t, 100).map(|x| x.0) }
     fn der(&self, t: f64) -> Vector3 {
         let IntersectionCurve {
@@ -320,7 +331,10 @@ where
         self.ders(n, t)[n]
     }
     fn ders(&self, n: usize, t: f64) -> CurveDers<Vector3> {
-        let (c, uv0, uv1) = self.search_triple(t, 100).unwrap();
+        self.try_ders(n, t).expect("unresolved intersection")
+    }
+    fn try_ders(&self, n: usize, t: f64) -> Option<CurveDers<Vector3>> {
+        let (c, uv0, uv1) = self.search_triple(t, 100)?;
         if self
             .surface0
             .normal(uv0.x, uv0.y)
@@ -334,7 +348,7 @@ where
             if n > 0 {
                 derivatives[1] = self.der(t);
             }
-            return derivatives;
+            return Some(derivatives);
         }
         let mut uv0ders = CurveDers::new(n);
         uv0ders[0] = uv0.to_vec();
@@ -357,7 +371,7 @@ where
             leaders: leader.ders(n + 1, t),
         };
         (1..=n).for_each(|i| der_routine(&info, &mut uv0ders, &mut uv1ders, &mut cders, i));
-        cders
+        Some(cders)
     }
     #[inline(always)]
     fn parameter_range(&self) -> ParameterRange { self.leader.parameter_range() }

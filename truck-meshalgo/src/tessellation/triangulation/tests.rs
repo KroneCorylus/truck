@@ -216,7 +216,7 @@ fn polar_cap_meshes_close_the_periodic_seam_at_the_boundary_start() {
                 )
                 .unwrap();
                 let boundary = PolyBoundary::new(vec![piece], &surface, 0.005).unwrap();
-                let mut mesh = trimming_tessellation(&surface, &boundary, 0.005);
+                let mut mesh = trimming_tessellation(&surface, &boundary, 0.005).unwrap();
                 assert!(consistent_winding(&mesh));
                 mesh.put_together_same_attrs(TOLERANCE)
                     .remove_degenerate_faces()
@@ -297,7 +297,7 @@ fn polar_cap_meridians_keep_the_shared_boundary_samples() {
             let piece = PolyBoundaryPiece::try_new(&surface, wire.into_iter(), by_search_parameter)
                 .unwrap();
             let boundary = PolyBoundary::new(vec![piece], &surface, 0.005).unwrap();
-            let mut mesh = trimming_tessellation(&surface, &boundary, 0.005);
+            let mut mesh = trimming_tessellation(&surface, &boundary, 0.005).unwrap();
             assert!(consistent_winding(&mesh));
             mesh.put_together_same_attrs(TOLERANCE)
                 .remove_degenerate_faces()
@@ -353,7 +353,7 @@ fn polar_cap_seams_preserve_fitted_trim_positions() {
                 )
                 .unwrap();
                 let boundary = PolyBoundary::new(vec![piece], &surface, 0.005).unwrap();
-                let mut mesh = trimming_tessellation(&surface, &boundary, 0.005);
+                let mut mesh = trimming_tessellation(&surface, &boundary, 0.005).unwrap();
                 assert!(consistent_winding(&mesh));
                 mesh.put_together_same_attrs(TOLERANCE)
                     .remove_degenerate_faces()
@@ -388,7 +388,7 @@ fn thin_planar_faces_keep_all_nonzero_triangles() {
     );
     for (width, height) in [(2e-7, 1.0), (2e-7, 2e-7)] {
         let boundary = PolyBoundary::from_loops(vec![rectangle(0.0, 0.0, width, height)]);
-        let mesh = trimming_tessellation(&plane, &boundary, 0.001);
+        let mesh = trimming_tessellation(&plane, &boundary, 0.001).unwrap();
         let area: f64 = mesh
             .faces()
             .triangle_iter()
@@ -663,7 +663,7 @@ fn check_pole_refinement(pole_roundoff: f64) {
             .map(|angle| SurfacePoint::from((Point2::new(*angle, top), surface.subs(*angle, top)))),
     );
     let boundary = PolyBoundary::from_loops(vec![points]);
-    let mesh = trimming_tessellation(&surface, &boundary, tol);
+    let mesh = trimming_tessellation(&surface, &boundary, tol).unwrap();
     assert!(
         mesh.positions().len() <= 2 * divisions.len(),
         "{} vertices for {} angular divisions",
@@ -708,7 +708,7 @@ fn twisted_bilinear_patch_is_refined_within_tolerance() {
     let points = [(0., 0.), (1., 0.), (1., 1.), (0., 1.)]
         .map(|(u, v)| SurfacePoint::from((Point2::new(u, v), surface.subs(u, v))));
     let boundary = PolyBoundary::from_loops(vec![points.to_vec()]);
-    let mesh = trimming_tessellation(&surface, &boundary, tol);
+    let mesh = trimming_tessellation(&surface, &boundary, tol).unwrap();
     let samples: Vec<_> = (0..=16)
         .flat_map(|i| (0..=16).map(move |j| (i as f64 / 16., j as f64 / 16.)))
         .map(|(u, v)| surface.subs(u, v))
@@ -785,7 +785,7 @@ fn division_metric_preserves_anisotropic_parabolic_geometry() {
                     points.reverse();
                 }
                 let boundary = PolyBoundary::from_loops(vec![points]);
-                let mesh = trimming_tessellation(&surface, &boundary, tol);
+                let mesh = trimming_tessellation(&surface, &boundary, tol).unwrap();
                 eprintln!(
                     "vertices length={length} shift={shift} reversed={reversed}: {}",
                     mesh.positions().len()

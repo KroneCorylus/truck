@@ -302,6 +302,43 @@ fn an_angle_is_measured_on_the_side_of_its_reference() {
     }
 }
 
+/// A cylinder of radius 2 on a plane, along one of its rulings.
+#[test]
+fn projected_lengths_are_no_chords_on_a_curved_face() {
+    const RADIUS: f64 = 2.;
+    let (o, up) = (Point3::origin(), 5. * Vector3::unit_z());
+    let at = |turn: f64| Point3::new(RADIUS * turn.sin(), RADIUS * (1. - turn.cos()), 0.);
+    let ends = [at(0.), at(FRAC_PI_2), Point3::new(-3., 1., 0.)].map(builder::vertex);
+    let profile: Wire = vec![
+        builder::line(&ends[2], &ends[0]),
+        builder::circle_arc(&ends[0], &ends[1], at(PI / 4.)),
+    ]
+    .into();
+    let shell = builder::tsweep(&profile, up);
+    let wire: Wire = vec![edge_between(&shell, o, o + up)].into();
+    let plane = (ends[2].point() - o).normalize();
+    let (d0, d1) = (0.4, 0.9);
+    let (arc, chord) = ((d1 / RADIUS).atan(), 2. * (d1 / (2. * RADIUS)).asin());
+    for (turn, size) in [
+        (arc, ChamferSize::Projected as fn(f64, f64) -> _),
+        (chord, ChamferSize::Chords),
+    ] {
+        let contact = at(turn);
+        let width = contact.distance(o + plane * d0);
+        for (wire, size) in [(wire.clone(), size(d0, d1)), (wire.inverse(), size(d1, d0))] {
+            let chamfer = try_chamfer_shell_along_wire(&shell, &wire, size, TOL).unwrap();
+            let new = check(&shell, &chamfer, &wire);
+            assert_eq!(new.len(), 1);
+            for end in free_ends(&chamfer, &new[0]) {
+                assert_near(length(&end), width, 1e-6);
+                let met = [end.front(), end.back()].map(|v| v.point());
+                let met = met.map(|p| Point3::new(p.x, p.y, 0.).distance(contact));
+                assert_near(met[0].min(met[1]), 0., 1e-6);
+            }
+        }
+    }
+}
+
 /// A floor with a wall on its edge, which turns by `turn` halfway.
 fn turning_wall(turn: f64) -> (Shell, Wire) {
     let corner = Point3::new(2., 0., 0.);
@@ -365,7 +402,7 @@ fn blends_stay_on_their_faces() {
             shell[0] = folded(legs, Vector3::new(0., 0., 5.)).0[0].clone();
             shell[0].try_add_boundary(hole.inverse()).unwrap();
         }
-        refuses(&shell, &wire, 0.5);
+        assert_eq!(refuses(&shell, &wire, 0.5), [Code::OutsideNeighbour; 2]);
     }
 }
 

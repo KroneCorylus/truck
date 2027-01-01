@@ -137,7 +137,10 @@ fn shell_direction(
             let curve = edge.oriented_curve();
             let (t0, t1) = curve.range_tuple();
             let t = (t0 + t1) / 2.0;
-            let (p, tangent) = (curve.subs(t), curve.der(t));
+            let p = curve
+                .try_subs(t)
+                .ok_or_else(|| Failure::unsampled(face.id()))?;
+            let tangent = curve.der(t);
             let normal_of = |s: &Surface| {
                 let (u, v) = s.search_nearest_parameter(p, None, 100)?;
                 Some(s.normal(u, v))
@@ -341,17 +344,13 @@ fn shell_direction(
             }
         }
         for (face, (output, _)) in inner.iter_mut().zip(&mut inner_faces) {
-            *face = super::replace::rebuild_face(face, &joined_edges, face.oriented_surface())
-                .map_err(|e| {
-                    Failure::new(
-                        LocalOpError::Unsupported {
-                            face: faces[0].id(),
-                        },
-                        Code::InvalidOutputTopology,
-                        "join_opening",
-                    )
-                    .source(e)
-                })?;
+            *face = super::replace::rebuild_face(
+                face,
+                &joined_edges,
+                face.oriented_surface(),
+                faces[0].id(),
+                "join_opening",
+            )?;
             *output = face.id();
         }
     }
@@ -565,15 +564,13 @@ fn collapse_fillet_topology(
             };
             edges.insert(edge.id(), Some(new));
         }
-        let new =
-            super::replace::rebuild_face(face, &edges, face.oriented_surface()).map_err(|e| {
-                Failure::new(
-                    LocalOpError::Unsupported { face: face.id() },
-                    Code::InvalidOutputTopology,
-                    "collapse_fillet",
-                )
-                .source(e)
-            })?;
+        let new = super::replace::rebuild_face(
+            face,
+            &edges,
+            face.oriented_surface(),
+            face.id(),
+            "collapse_fillet",
+        )?;
         rebuilt.insert(i, new);
     }
     super::replace::rebuild_solid(solid, &rebuilt, &dropped).map_err(|e| {
@@ -1026,9 +1023,6 @@ fn thicken_between_impl(shell: &Shell, lower: f64, upper: f64) -> Result<Solid, 
     let bottom_loops = bottom.extract_boundaries();
     let top_loops = top.extract_boundaries();
     for (a, b) in bottom_loops.iter().zip(&top_loops) {
-        if a.iter().any(|edge| edge.curve().try_lift_up().is_none()) {
-            return Err(unsupported.into());
-        }
         let walls: Shell = builder::try_wire_homotopy(a, b).map_err(|e| {
             Failure::new(
                 unsupported.clone(),

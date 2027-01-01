@@ -9,10 +9,11 @@ use common::{
 };
 use std::f64::consts::PI;
 use truck_drafting::Curve as Curve2;
-use truck_hlr::{project, ProjectedView, Visibility};
+use truck_hlr::{project, ProjectedView, ProjectionError, Visibility};
 use truck_modeling::{
-    builder, BoundedCurve, EuclideanSpace, InnerSpace, MetricSpace, ParametricCurve, Plane, Point2,
-    Point3, Rad, Solid, Vector2, Vector3, Wire,
+    builder, BSplineCurve, BoundedCurve, Curve, EuclideanSpace, Face, InnerSpace,
+    IntersectionCurve, KnotVec, MetricSpace, ParametricCurve, Plane, Point2, Point3, Rad, Solid,
+    Surface, Vector2, Vector3, Wire,
 };
 
 const TOL: f64 = 0.01;
@@ -67,7 +68,7 @@ fn cube_isometric() {
     let cube = cuboid(Point3::origin(), Point3::new(1.0, 1.0, 1.0));
     assert_solid(&cube, 1.0, &[0], TOL);
     let direction = -Vector3::new(1.0, 1.0, 1.0).normalize();
-    let view = project(&cube, &view_plane(direction), direction, TOL);
+    let view = project(&cube, &view_plane(direction), direction, TOL).unwrap();
     assert_eq!(view.curves.len(), 12);
     assert_eq!(count(&view, Visibility::Visible), 9);
     assert_eq!(count(&view, Visibility::Hidden), 3);
@@ -86,7 +87,7 @@ fn cube_along_face_normal() {
         Point3::new(1.0, 0.0, 0.0),
         Point3::new(0.0, 1.0, 0.0),
     );
-    let view = project(&cube, &plane, -Vector3::unit_z(), TOL);
+    let view = project(&cube, &plane, -Vector3::unit_z(), TOL).unwrap();
     assert_eq!(
         view.curves.len(),
         8,
@@ -118,7 +119,7 @@ fn l_plate_edge_split_at_occlusion() {
     assert_counts(&plate, 12, 18, 8);
     let direction = -Vector3::new(1.0, -1.0, -1.0).normalize();
     let plane = view_plane(direction);
-    let view = project(&plate, &plane, direction, TOL);
+    let view = project(&plate, &plane, direction, TOL).unwrap();
 
     let projected = |x, y, z| {
         let param = plane.get_parameter(Point3::new(x, y, z));
@@ -158,12 +159,12 @@ fn cylinder_along_axis_projects_exact_arcs() {
         Point3::new(1.0, 0.0, 0.0),
         Point3::new(0.0, 1.0, 0.0),
     );
-    let view = project(&cylinder, &plane, -Vector3::unit_z(), TOL);
+    let view = project(&cylinder, &plane, -Vector3::unit_z(), TOL).unwrap();
     assert_eq!(view.curves.len(), 4, "four half circles, two seams dropped");
     assert_eq!(count(&view, Visibility::Visible), 2, "the near circle");
     assert_eq!(count(&view, Visibility::Hidden), 2, "the far circle");
     for tol in [0.001, 0.03] {
-        let view = project(&cylinder, &plane, -Vector3::unit_z(), tol);
+        let view = project(&cylinder, &plane, -Vector3::unit_z(), tol).unwrap();
         assert_eq!(view.curves.len(), 4);
         assert_eq!(count(&view, Visibility::Visible), 2, "near circle at {tol}");
         assert_eq!(count(&view, Visibility::Hidden), 2, "far circle at {tol}");
@@ -190,7 +191,7 @@ fn intersection_curves_fitted_within_tol() {
     let union = truck_shapeops::or(&a, &b, TOL).unwrap();
     assert_solid(&union, 1.875, &[0], TOL);
     let direction = -Vector3::new(1.0, 1.0, 1.0).normalize();
-    let view = project(&union, &view_plane(direction), direction, TOL);
+    let view = project(&union, &view_plane(direction), direction, TOL).unwrap();
     let mut fitted = 0;
     for (curve, _) in &view.curves {
         let Curve2::BSplineCurve(spline) = curve else {
@@ -221,7 +222,7 @@ fn cylinder_across_axis_silhouette_lines() {
     assert_solid(&cylinder, cylinder_volume(1.0, 2.0), &[0], TOL);
     let direction = -Vector3::unit_y();
     let plane = view_plane(direction);
-    let view = project(&cylinder, &plane, direction, TOL);
+    let view = project(&cylinder, &plane, direction, TOL).unwrap();
     let projected = |p: Point3| {
         let param = plane.get_parameter(p);
         Point2::new(param.x, param.y)
@@ -281,7 +282,7 @@ fn cone_silhouette_rulings() {
     assert_solid(&cone, PI * 2.0 * (1.75 / 3.0 - 0.25 * 0.25), &[1], TOL);
     let direction = -Vector3::unit_y();
     let plane = view_plane(direction);
-    let view = project(&cone, &plane, direction, TOL);
+    let view = project(&cone, &plane, direction, TOL).unwrap();
     for sign in [-1.0, 1.0] {
         let from = Point2::from_vec(plane.get_parameter(Point3::new(sign, 0.0, 0.0)).truncate());
         let to = Point2::from_vec(
@@ -327,8 +328,8 @@ fn torus_along_axis_contour_closed() {
         Point3::new(1.0, 0.0, 0.0),
         Point3::new(0.0, 1.0, 0.0),
     );
-    let view = project(&torus, &plane, -Vector3::unit_z(), TOL);
-    let repeated = project(&torus, &plane, -Vector3::unit_z(), TOL);
+    let view = project(&torus, &plane, -Vector3::unit_z(), TOL).unwrap();
+    let repeated = project(&torus, &plane, -Vector3::unit_z(), TOL).unwrap();
     assert_eq!(format!("{view:?}"), format!("{repeated:?}"));
     let contours: Vec<_> = view
         .curves
@@ -374,7 +375,7 @@ fn sphere_silhouette_exact_arcs() {
     let sphere = sphere(Point3::origin(), 1.0);
     assert_solid(&sphere, sphere_volume(1.0), &[0], TOL);
     let direction = -Vector3::new(1.0, 0.0, 1.0).normalize();
-    let view = project(&sphere, &view_plane(direction), direction, TOL);
+    let view = project(&sphere, &view_plane(direction), direction, TOL).unwrap();
     let (mut arcs, mut angle) = (0, 0.0);
     for (curve, visibility) in &view.curves {
         let Curve2::CircleArc(arc) = curve else {
@@ -396,7 +397,7 @@ fn sphere_silhouette_exact_arcs() {
         (angle - 2.0 * PI).abs() < 1e-5,
         "outline covered once, got {angle}"
     );
-    let scaled = project(&sphere, &view_plane(direction), direction / 4096.0, TOL);
+    let scaled = project(&sphere, &view_plane(direction), direction / 4096.0, TOL).unwrap();
     assert_eq!(
         view.curves.iter().map(|(_, v)| v).collect::<Vec<_>>(),
         scaled.curves.iter().map(|(_, v)| v).collect::<Vec<_>>(),
@@ -409,8 +410,8 @@ fn deterministic() {
     let plate = l_plate();
     let direction = -Vector3::new(1.0, -1.0, -1.0).normalize();
     let plane = view_plane(direction);
-    let first = project(&plate, &plane, direction, TOL);
-    let second = project(&plate, &plane, direction, TOL);
+    let first = project(&plate, &plane, direction, TOL).unwrap();
+    let second = project(&plate, &plane, direction, TOL).unwrap();
     assert_eq!(format!("{first:?}"), format!("{second:?}"));
 }
 
@@ -428,7 +429,7 @@ fn translated_sphere_silhouette() {
         center.to_vec().dot(plane.u_axis()),
         center.to_vec().dot(plane.v_axis()),
     );
-    let view = project(&part, &plane, direction, TOL);
+    let view = project(&part, &plane, direction, TOL).unwrap();
     let mut angle = 0.;
     for (curve, visibility) in view.curves {
         let Curve2::CircleArc(arc) = curve else {
@@ -451,4 +452,110 @@ fn translated_sphere_silhouette() {
         (angle - 4. * PI).abs() < 1e-5,
         "outline and seam cover {angle} radians"
     );
+}
+
+/// A prism of height 10 over an arc of `angle` around the `x` axis and its chord.
+fn segment(angle: f64) -> Solid {
+    let at = |t: f64| Point3::new(12.0 * t.cos(), 12.0 * t.sin(), 0.0);
+    let [a, b] = [-angle / 2.0, angle / 2.0].map(|t| builder::vertex(at(t)));
+    let wire: Wire = vec![builder::circle_arc(&a, &b, at(0.0)), builder::line(&b, &a)].into();
+    let base: Face = builder::try_attach_plane(&[wire]).unwrap();
+    builder::tsweep(&base, Vector3::unit_z() * 10.0)
+}
+
+/// `solid` with its arc on top replaced by the intersection curve of its faces. With a gap, its
+/// leader stands still there, which leaves no normal plane to find a point in.
+fn implicit(solid: Solid, gap: Option<f64>) -> Solid {
+    let on_top = |p: Point3| p.z == 10.0;
+    let arc = solid
+        .edge_iter()
+        .find(|e| {
+            on_top(e.front().point())
+                && on_top(e.back().point())
+                && !matches!(e.curve(), Curve::Line(_))
+        })
+        .unwrap();
+    let beside: Vec<Surface> = solid
+        .face_iter()
+        .filter(|face| face.edge_iter().any(|edge| edge.id() == arc.id()))
+        .map(Face::surface)
+        .collect();
+    let curve = arc.curve();
+    let (a, b) = curve.range_tuple();
+    let at = |t: f64| curve.subs(a + (b - a) * t);
+    let (knots, points) = match gap {
+        None => (
+            vec![0.0, 0.0, 0.5, 1.0, 1.0],
+            vec![at(0.0), at(0.5), at(1.0)],
+        ),
+        Some(t) => (
+            vec![0.0, 0.0, t - 0.001, t + 0.001, 1.0, 1.0],
+            vec![at(0.0), at(t), at(t), at(1.0)],
+        ),
+    };
+    let leader = BSplineCurve::new(KnotVec::from(knots), points);
+    let curve = IntersectionCurve::new(beside[0].clone(), beside[1].clone(), leader);
+    arc.set_curve(curve.into());
+    solid
+}
+
+/// A view of every edge and silhouette or none: without the wall at the gap, what is behind it
+/// would be drawn as visible.
+#[test]
+fn an_incomplete_view_is_refused() {
+    let direction = -Vector3::unit_x();
+    let view = |solid: &Solid, post: &[Solid]| {
+        let shells = post.iter().chain([solid]).flat_map(Solid::boundaries);
+        let solid = Solid::new(shells.cloned().collect());
+        project(&solid, &view_plane(direction), direction, TOL)
+    };
+    // In front of the middle of the arc, so that the gap is in the middle of a piece of it.
+    let before = cuboid(Point3::new(20.0, 0.0, 0.0), Point3::new(21.0, 1.0, 20.0));
+    let behind = cuboid(Point3::new(0.0, 0.1, 0.0), Point3::new(1.0, 1.0, 20.0));
+    for (angle, gap, post, error) in [
+        (1.0, 0.5, vec![], ProjectionError::UnresolvedEdge),
+        (0.045, 0.25, vec![before], ProjectionError::UnresolvedEdge),
+        (0.045, 0.5, vec![behind], ProjectionError::UnmeshedFace),
+    ] {
+        let exact = view(&segment(angle), &post).unwrap().curves;
+        let healthy = view(&implicit(segment(angle), None), &post).unwrap().curves;
+        assert_eq!(exact.len(), healthy.len());
+        for ((a, seen), (b, expected)) in healthy.iter().zip(&exact) {
+            assert_eq!(seen, expected);
+            assert!(a.front().distance(b.front()) < TOL && a.back().distance(b.back()) < TOL);
+        }
+        let refused = view(&implicit(segment(angle), Some(gap)), &post);
+        assert_eq!(refused.unwrap_err(), error);
+    }
+}
+
+/// Inputs that define no projection are told apart from a direction that is only very short.
+#[test]
+fn a_projection_must_be_defined() {
+    let cube = cuboid(Point3::origin(), Point3::new(1.0, 1.0, 1.0));
+    let [o, x, y] = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)].map(|(x, y)| Point3::new(x, y, 0.0));
+    let (plane, down) = (Plane::new(o, x, y), -Vector3::unit_z());
+    let nan = Vector3::new(f64::NAN, 0.0, -1.0);
+    let visible = |plane, direction, tol| {
+        project(&cube, &plane, direction, tol).map(|view| count(&view, Visibility::Visible))
+    };
+    for length in [1e-9, 1.0, 1e9] {
+        assert_eq!(visible(plane, down * length, TOL), Ok(4));
+    }
+    for plane in [
+        Plane::new(o, o, y),
+        Plane::new(o, x, o + Vector3::unit_x() * 2.0),
+        Plane::new(o + nan, x + nan, y + nan),
+    ] {
+        let refused = Err(ProjectionError::InvalidPlane);
+        assert_eq!(visible(plane, down, TOL), refused);
+    }
+    for direction in [Vector3::unit_x(), down * 0.0, down * f64::INFINITY, nan] {
+        let refused = Err(ProjectionError::InvalidDirection);
+        assert_eq!(visible(plane, direction, TOL), refused);
+    }
+    for tol in [0.0, -TOL, 1e-7, f64::NAN, f64::INFINITY] {
+        let refused = Err(ProjectionError::InvalidTolerance);
+        assert_eq!(visible(plane, down, tol), refused);
+    }
 }

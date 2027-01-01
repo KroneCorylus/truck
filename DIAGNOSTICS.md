@@ -84,7 +84,7 @@ computations with extreme control point values.
 | Shell partitions | `try_split_shell`, `try_split_shell_by_plane`, `try_trim_shell` |
 | Booleans | `try_and`, `try_or`, `try_subtract`, `try_subtract_with_effect`, `try_solid_components` |
 | Modeling blends | `try_fillet_solid_edges`, `try_fillet_solid_edges_with_history`, `try_fillet_solid_edges_with_sources`, `try_fillet_solid_edges_with_radii`, `try_fillet_solid_along_wire`, `try_chamfer_solid_edge`, `try_chamfer_solid_edges`, `try_chamfer_solid_edges_with_distances`, `try_chamfer_solid_edges_with_history`, `try_chamfer_solid_along_wire`, `try_chamfer_solid_along_wire_chord`, `try_chamfer_solid_along_wire_angle` |
-| Generic shell blends | `try_fillet_edges`, `try_fillet_along_wire`, `try_chamfer_along_wire` |
+| Shell blends | `try_fillet_edges`, `try_fillet_shell_along_wire`, `try_chamfer_shell_along_wire` |
 | Local operations | `try_move_faces`, `try_offset_faces`, `try_replace_surfaces`, `try_delete_face`, `try_draft`, `try_shell`, `try_thicken`, `try_thicken_between`, `try_intersect_surfaces` |
 | Meshing | `triangulation_with_diagnostics`, `robust_triangulation_with_diagnostics`, `try_triangulation` |
 | STEP | `Table::from_step_with_diagnostics`, `record_diagnostics`, `to_compressed_shell_with_diagnostics`, `to_compressed_solid_with_diagnostics` |
@@ -101,9 +101,20 @@ reported as `TRUCK_PROJECTION_FAILED` at `sample_boundary`, and every other omit
 `TRUCK_TESSELLATION_FAILED` at `tessellate`. Partitions, Booleans and `try_solid_components`
 return the same errors when they mesh their input, with the shell and face index, and with the
 operand where there are two. Only points that are sampled at the given tolerance are checked. A
-cut that meets a gap between the samples fails at `intersect_faces` or `divide_faces`. A gap
-that nothing meets stays in the result. Surfaces have no such check: meshing a face that is
-extruded or revolved from such a curve can still panic at a gap that its boundary samples miss.
+cut that meets a gap between the samples fails at `intersect_faces`, `divide_faces` or
+`fit_curves`. A gap that nothing meets stays in the result.
+
+A face that is extruded, revolved or blended from such a curve has no points across the gap
+either. If its boundary can be sampled but its inside needs one, it is omitted as
+`TRUCK_TESSELLATION_FAILED` at `tessellate`, without naming the gap. `try_sweep_along_wire` returns
+`TRUCK_INTERSECTION_FAILED` at `refine_profile` where the profile lacks a point at a curved corner,
+or at `sew_corner_seams`, which has other causes too, if only the seam there needs it.
+`builder::sweep_along_wire` and `builder::sweep_along_wire_fixed` return
+`TRUCK_MODELING_UNRESOLVED_CURVE` for a gap in the path or the profile that they sample.
+
+Curves and surfaces answer `is_resolved`, `try_subs`, `try_ders` and `try_parameter_division`.
+`subs`, the derivatives, `normal` and `parameter_division` panic in a gap. `is_resolved` says
+nothing about regularity, such as at a pole.
 
 Keep STEP parsing diagnostics and conversion diagnostics: an unreadable record anywhere in
 the table and an omitted face in a selected shell are different observations. Unsupported
@@ -188,11 +199,14 @@ an island inside one. The check compares meshes at the requested tolerance. A fa
 mesh is replaced by its whole surface. If the new face comes within a few tolerances of that,
 the result is `TRUCK_PROJECTION_FAILED` at `sample_boundary` where a boundary could not be
 sampled, and `TRUCK_TESSELLATION_FAILED` at `validate_clearance` otherwise. Faces that share a
-vertex with the new one are not covered, and the generic shell blends have no such check.
+vertex with the new one are not covered. `try_fillet_shell_along_wire` and
+`try_chamfer_shell_along_wire` make the same comparison within their shell. `try_fillet_edges`
+does not, and only accepts closed convex planar shells.
 
 A blend that trims a planar or curved face past one of its holes returns
 `TRUCK_OUTSIDE_NEIGHBOUR` at `validate_trims`. On curved faces this needs an outer loop that
-closes in the parameters of the surface, unlike the rims of an unsplit cylinder.
+closes in the parameters of the surface, unlike the rims of an unsplit cylinder. A hole that runs
+the same way round as the outer loop is not diagnosed.
 
 A chamfer that trims a planar face returns `TRUCK_PROJECTION_FAILED` at `sample_boundary` when
 an intersection curve in the boundary has no point at some parameter. So does
@@ -215,6 +229,19 @@ or bevel to its selected edge. Faces that only fill a corner have no entry.
 `consumed_supports` set when rounds that meet exactly cut away the faces between them. These
 maps describe the result only on success. `try_fillet_solid_edges_with_radii` and the wire APIs
 do not return one, and `BlendResult` has no such field.
+
+Draft, shell, and moving, offsetting, replacing or deleting faces sample the boundaries of the
+faces they rebuild. An intersection curve without a point at a sampled parameter returns
+`TRUCK_PROJECTION_FAILED`, at `sample_boundary` with the index of the face, or at
+`parameterize_boundary` when the extent of a surface depends on that boundary. An edit that
+shrinks an edge to a point returns an error at `trim_edges`, also where a body without that edge
+exists.
+
+`builder::try_attach_plane` returns `TRUCK_MODELING_UNRESOLVED_CURVE` when a curve has no point at
+its middle parameter; gaps elsewhere are not found. `builder::try_wire_homotopy` returns
+`TRUCK_MODELING_NO_NURBS_FORM` for an intersection curve or a curve on a surface.
+`truck_hlr::project` has its own `ProjectionError`, without a code. It returns a complete view or
+none, and only checks the parameters that it samples at the given tolerance.
 
 Low-level optional queries, explicitly panicking constructors and the `Option` forms of
 operations have their own documented contracts. Application callbacks and custom curve/surface implementations

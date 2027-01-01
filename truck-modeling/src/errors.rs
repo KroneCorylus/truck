@@ -22,6 +22,10 @@ pub enum Error {
     /// cf. [`builder::try_attach_plane`](../builder/fn.try_attach_plane.html)
     #[error("cannot attach a plane to a wire that is not on one plane.")]
     WireNotInOnePlane,
+    /// a curve has no point at a parameter the operation needs, as an intersection curve where
+    /// its surfaces cannot be solved together.
+    #[error("a curve has no point at a parameter the operation needs.")]
+    UnresolvedCurve,
     /// tried to create homotopy for two wires with different numbers of edges.
     /// cf. [`builder::try_wire_homotopy`](../builder/fn.try_wire_homotopy.html)
     #[error("The wires must contain the same number of edges to create a homotopy.")]
@@ -38,9 +42,9 @@ pub enum Error {
     /// cf. [`builder::try_loft_shell`](../builder/fn.try_loft_shell.html)
     #[error("sections {0} and {1} of the loft coincide; closed lofts and repeated sections are not supported.")]
     LoftSectionsCoincide(usize, usize),
-    /// a curve that cannot be lofted: an intersection curve, which has no exact NURBS form, or a
-    /// NURBS curve whose end weights differ.
-    #[error("the curve has no NURBS form usable for lofting: an intersection curve, or unequal weights at its ends.")]
+    /// a curve that cannot be lofted: an intersection curve or a curve on a surface, which has no
+    /// exact NURBS form, or a NURBS curve whose end weights differ.
+    #[error("the curve has no NURBS form usable for lofting: an intersection curve, a curve on a surface, or unequal weights at its ends.")]
     NoNurbsForm,
     /// a sweep path with a gap or a corner at a vertex.
     /// cf. [`builder::sweep_along_wire`](../builder/fn.sweep_along_wire.html)
@@ -97,6 +101,7 @@ impl Error {
             Self::FixedSweepFold(..) => "TRUCK_MODELING_FIXED_SWEEP_FOLD",
             Self::FromTopology(error) => error.code(),
             Self::WireNotInOnePlane => "TRUCK_MODELING_WIRE_NOT_IN_ONE_PLANE",
+            Self::UnresolvedCurve => "TRUCK_MODELING_UNRESOLVED_CURVE",
             Self::NotSameNumberOfEdges => "TRUCK_MODELING_NOT_SAME_NUMBER_OF_EDGES",
             Self::TooFewLoftSections => "TRUCK_MODELING_TOO_FEW_LOFT_SECTIONS",
             Self::LoftSectionsMismatch(..) => "TRUCK_MODELING_LOFT_SECTIONS_MISMATCH",

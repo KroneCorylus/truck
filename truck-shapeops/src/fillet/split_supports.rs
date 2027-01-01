@@ -15,7 +15,9 @@ pub(super) fn fillet<R: ScalarFunctionD1>(
     tol: f64,
 ) -> Option<Shell> {
     let joined = join(shell, wire)?;
-    joined.split(super::fillet_along_wire(&joined.shell, wire, radius, tol)?)
+    let rounded =
+        super::along_wire::try_fillet_along_wire_or(&joined.shell, wire, radius, tol, || None);
+    joined.split(rounded.ok()?)
 }
 
 /// `shell` with some faces joined, and what it takes to split them again.

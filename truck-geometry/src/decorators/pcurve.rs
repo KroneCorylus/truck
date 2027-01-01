@@ -83,6 +83,16 @@ where
         self.surface.subs(pt[0], pt[1])
     }
     #[inline(always)]
+    fn is_resolved(&self, t: f64) -> bool {
+        let pt = self.curve.try_subs(t);
+        pt.is_some_and(|pt| self.surface.is_resolved(pt[0], pt[1]))
+    }
+    #[inline(always)]
+    fn try_subs(&self, t: f64) -> Option<Self::Point> {
+        let pt = self.curve.try_subs(t)?;
+        self.surface.try_subs(pt[0], pt[1])
+    }
+    #[inline(always)]
     fn der(&self, t: f64) -> Self::Vector {
         let [pt, der] = self.curve.ders(1, t).to_array::<2>();
         self.surface.uder(pt[0], pt[1]) * der[0] + self.surface.vder(pt[0], pt[1]) * der[1]
@@ -204,6 +214,13 @@ where
     type Point = S::Point;
     fn parameter_division(&self, range: (f64, f64), tol: f64) -> (Vec<f64>, Vec<S::Point>) {
         algo::curve::parameter_division(self, range, tol)
+    }
+    fn try_parameter_division(
+        &self,
+        range: (f64, f64),
+        tol: f64,
+    ) -> Option<(Vec<f64>, Vec<S::Point>)> {
+        algo::curve::try_parameter_division(self, range, tol)
     }
 }
 

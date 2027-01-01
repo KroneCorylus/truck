@@ -52,6 +52,7 @@ where
     type Point = C0::Point;
     type Vector = C0::Vector;
     derive_method!(subs, C0::Point, t: f64);
+    derive_method!(is_resolved, bool, t: f64);
     derive_method!(try_subs, Option<C0::Point>, t: f64);
     derive_method!(der, C0::Vector, t: f64);
     derive_method!(der2, C0::Vector, t: f64);
@@ -77,6 +78,8 @@ where
     type Point = S0::Point;
     type Vector = S0::Vector;
     derive_method!(subs, S0::Point, u: f64, v: f64);
+    derive_method!(is_resolved, bool, u: f64, v: f64);
+    derive_method!(try_subs, Option<S0::Point>, u: f64, v: f64);
     derive_method!(uder, S0::Vector, u: f64, v: f64);
     derive_method!(vder, S0::Vector, u: f64, v: f64);
     derive_method!(uuder, S0::Vector, u: f64, v: f64);
@@ -134,6 +137,12 @@ where
     derive_method!(
         parameter_division,
         (Vec<f64>, Vec<f64>),
+        range: ((f64, f64), (f64, f64)),
+        tol: f64
+    );
+    derive_method!(
+        try_parameter_division,
+        Option<(Vec<f64>, Vec<f64>)>,
         range: ((f64, f64), (f64, f64)),
         tol: f64
     );

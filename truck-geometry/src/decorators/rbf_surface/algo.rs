@@ -525,7 +525,8 @@ pub(super) fn v_parameter_division_for_fillet<S>(
     udiv: &[f64],
     vdiv: &mut Vec<f64>,
     tol: f64,
-) where
+) -> Option<()>
+where
     S: ParametricSurface,
     S::Point: EuclideanSpace<Scalar = f64> + MetricSpace<Metric = f64> + HashGen<f64>,
 {
@@ -538,16 +539,16 @@ pub(super) fn v_parameter_division_for_fillet<S>(
                 continue;
             }
             let (u_gen, v_gen) = ((u[0] + u[1]) / 2.0, (v[0] + v[1]) / 2.0);
-            let gen = surface.subs(u_gen, v_gen);
+            let gen = surface.try_subs(u_gen, v_gen)?;
             let p = 0.5 + (0.2 * HashGen::hash1(gen) - 0.1);
             let q = 0.5 + (0.2 * HashGen::hash1(gen) - 0.1);
             let u0 = u[0] * (1.0 - p) + u[1] * p;
             let v0 = v[0] * (1.0 - q) + v[1] * q;
-            let p0 = surface.subs(u0, v0);
-            let pt00 = surface.subs(u[0], v[0]);
-            let pt01 = surface.subs(u[0], v[1]);
-            let pt10 = surface.subs(u[1], v[0]);
-            let pt11 = surface.subs(u[1], v[1]);
+            let p0 = surface.try_subs(u0, v0)?;
+            let pt00 = surface.try_subs(u[0], v[0])?;
+            let pt01 = surface.try_subs(u[0], v[1])?;
+            let pt10 = surface.try_subs(u[1], v[0])?;
+            let pt11 = surface.try_subs(u[1], v[1])?;
             let pt = S::Point::from_vec(
                 pt00.to_vec() * (1.0 - p) * (1.0 - q)
                     + pt01.to_vec() * (1.0 - p) * q
@@ -571,8 +572,9 @@ pub(super) fn v_parameter_division_for_fillet<S>(
 
     if vdiv.len() != new_vdiv.len() {
         *vdiv = new_vdiv;
-        v_parameter_division_for_fillet(surface, udiv, vdiv, tol);
+        v_parameter_division_for_fillet(surface, udiv, vdiv, tol)?;
     }
+    Some(())
 }
 
 impl<C, S0, S1, R> RbfSurface<C, S0, S1, R>
@@ -615,7 +617,12 @@ where
         let n = sign * surface0.normal(u0, v0);
 
         let function = |t: f64| {
-            let eders = edge_curve.ders(2, t);
+            let Some(eders) = edge_curve.try_ders(2, t) else {
+                return CalcOutput {
+                    value: 0.,
+                    derivation: 0.,
+                };
+            };
             let (p, der, der2) = (Point3::from_vec(eders[0]), eders[1], eders[2]);
             let rders = radius.ders(1, t);
             let (r, r_der) = (rders[0], rders[1]);
@@ -732,15 +739,16 @@ where
         let (n0, n1) = (surface0.normal(u0, v0), surface1.normal(u1, v1));
         let sign = -f64::signum(n0.cross(n1).dot(edge_curve.der(t)));
 
-        let _ = (0..=trials).find_map(|_i| {
-            let eders = edge_curve.ders(2, t);
+        let mut converged = false;
+        for _ in 0..=trials {
+            let eders = edge_curve.try_ders(2, t)?;
             let (p, der, der2) = (Point3::from_vec(eders[0]), eders[1], eders[2]);
             let rders = radius.ders(1, t);
             let (r, r_der) = (rders[0] * sign, rders[1] * sign);
-            let ders0 = surface0.ders(1, u0, v0);
+            let ders0 = surface0.try_ders(1, u0, v0)?;
             let (p0, uder0, vder0) = (Point3::from_vec(ders0[0][0]), ders0[1][0], ders0[0][1]);
             let n0 = uder0.cross(vder0).normalize();
-            let ders1 = surface1.ders(1, u1, v1);
+            let ders1 = surface1.try_ders(1, u1, v1)?;
             let (p1, uder1, vder1) = (Point3::from_vec(ders1[0][0]), ders1[1][0], ders1[0][1]);
             let n1 = uder1.cross(vder1).normalize();
 
@@ -750,21 +758,24 @@ where
                 let cc0 = self.contact_curve0();
                 t = cc0.search_parameter(point, t, trials)?;
                 c = p0 + sign * radius.subs(t) * n0;
-                (u1, v1) = surface1.search_nearest_parameter(c, (u1, v1), trials)?;
-                return Some((p0, surface1.subs(u1, v1)));
+                surface1.search_nearest_parameter(c, (u1, v1), trials)?;
+                converged = true;
+                break;
             }
             if pp1.so_small() {
                 let cc1 = self.contact_curve1();
                 t = cc1.search_parameter(point, t, trials)?;
                 c = p1 + sign * radius.subs(t) * n1;
-                (u0, v0) = surface0.search_nearest_parameter(c, (u0, v0), trials)?;
-                return Some((surface0.subs(u0, v0), p1));
+                surface0.search_nearest_parameter(c, (u0, v0), trials)?;
+                converged = true;
+                break;
             }
             let center_contact0 = (p0 + r * n0).near(&c);
             let center_contact1 = (p1 + r * n1).near(&c);
             let same_plane = pp0.cross(pp1).normalize().dot(pc).so_small();
             if center_contact0 && center_contact1 && same_plane {
-                return Some((p0, p1));
+                converged = true;
+                break;
             }
 
             let c_next = {
@@ -813,8 +824,10 @@ where
             (u0, v0) = (u0 + duv0.x, v0 + duv0.y);
             let duv1 = duv1.0 + duv1.1 * dt;
             (u1, v1) = (u1 + duv1.x, v1 + duv1.y);
-            None
-        })?;
+        }
+        if !converged {
+            return None;
+        }
 
         // Recover the angle on the evaluated section, not the iteration's approximate circle.
         let circle = self.contact_circle(t)?;
@@ -934,22 +947,21 @@ where
 
         for _i in 0..=trials {
             // An intersection curve may have no point where a step leads.
-            edge_curve.try_subs(t).and(adjacent_curve.try_subs(s))?;
-            let cders = edge_curve.ders(2, t);
+            let cders = edge_curve.try_ders(2, t)?;
             let (p, der, der2) = (Point3::from_vec(cders[0]), cders[1], cders[2]);
 
             let rders = radius.ders(1, t);
             let (r, r_der) = (rders[0] * sign, rders[1] * sign);
 
-            let ders0 = surface0.ders(1, u0, v0);
+            let ders0 = surface0.try_ders(1, u0, v0)?;
             let (p0, uder0, vder0) = (Point3::from_vec(ders0[0][0]), ders0[1][0], ders0[0][1]);
             let n0 = uder0.cross(vder0).normalize();
 
-            let ders1 = surface1.ders(1, u1, v1);
+            let ders1 = surface1.try_ders(1, u1, v1)?;
             let (p1, uder1, vder1) = (Point3::from_vec(ders1[0][0]), ders1[1][0], ders1[0][1]);
             let n1 = uder1.cross(vder1).normalize();
 
-            let aders = adjacent_curve.ders(1, s);
+            let aders = adjacent_curve.try_ders(1, s)?;
             let (e, eder) = (Point3::from_vec(aders[0]), aders[1]);
 
             let pc = c - p;

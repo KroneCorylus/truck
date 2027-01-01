@@ -150,6 +150,8 @@ where
         self.transform.transform_point(self.entity.subs(t))
     }
     #[inline(always)]
+    fn is_resolved(&self, t: f64) -> bool { self.entity.is_resolved(self.get_curve_parameter(t)) }
+    #[inline(always)]
     fn try_subs(&self, t: f64) -> Option<C::Point> {
         let point = self.entity.try_subs(self.get_curve_parameter(t))?;
         Some(self.transform.transform_point(point))
@@ -218,8 +220,12 @@ where
     type Point = S::Point;
     type Vector = S::Vector;
     fn ders(&self, max_order: usize, u: f64, v: f64) -> SurfaceDers<Self::Vector> {
+        self.try_ders(max_order, u, v)
+            .expect("unresolved surface sample")
+    }
+    fn try_ders(&self, max_order: usize, u: f64, v: f64) -> Option<SurfaceDers<Self::Vector>> {
         let mut result = SurfaceDers::new(max_order);
-        result[0][0] = self.subs(u, v).to_vec();
+        result[0][0] = self.try_subs(u, v)?.to_vec();
         let (u, v) = if self.orientation { (u, v) } else { (v, u) };
         // Keep each derivative's original evaluation order: lower-order evaluators
         // can use different floating-point arithmetic from a higher-order batch.
@@ -235,7 +241,7 @@ where
                 result[m][n] = self.transform.transform_vector(value);
             }
         }
-        result
+        Some(result)
     }
     #[inline(always)]
     fn der_mn(&self, m: usize, n: usize, u: f64, v: f64) -> Self::Vector {
@@ -258,6 +264,21 @@ where
             true => self.transform.transform_point(self.entity.subs(u, v)),
             false => self.transform.transform_point(self.entity.subs(v, u)),
         }
+    }
+    #[inline(always)]
+    fn is_resolved(&self, u: f64, v: f64) -> bool {
+        match self.orientation {
+            true => self.entity.is_resolved(u, v),
+            false => self.entity.is_resolved(v, u),
+        }
+    }
+    #[inline(always)]
+    fn try_subs(&self, u: f64, v: f64) -> Option<Self::Point> {
+        let point = match self.orientation {
+            true => self.entity.try_subs(u, v)?,
+            false => self.entity.try_subs(v, u)?,
+        };
+        Some(self.transform.transform_point(point))
     }
     #[inline(always)]
     fn uder(&self, u: f64, v: f64) -> Self::Vector {
@@ -502,6 +523,14 @@ impl<S: ParameterDivision2D> ParameterDivision2D for Processor<S, Matrix3> {
         range: ((f64, f64), (f64, f64)),
         tol: f64,
     ) -> (Vec<f64>, Vec<f64>) {
+        self.try_parameter_division(range, tol)
+            .expect("unresolved surface sample")
+    }
+    fn try_parameter_division(
+        &self,
+        range: ((f64, f64), (f64, f64)),
+        tol: f64,
+    ) -> Option<(Vec<f64>, Vec<f64>)> {
         let a = self.transform;
         let range = match self.orientation {
             true => range,
@@ -513,11 +542,11 @@ impl<S: ParameterDivision2D> ParameterDivision2D for Processor<S, Matrix3> {
         let n = f64::abs(k[0][0])
             .max(f64::abs(k[1][1]))
             .max(f64::abs(k[2][2]));
-        let (udiv, vdiv) = self.entity.parameter_division(range, tol / n);
-        match self.orientation {
+        let (udiv, vdiv) = self.entity.try_parameter_division(range, tol / n)?;
+        Some(match self.orientation {
             true => (udiv, vdiv),
             false => (vdiv, udiv),
-        }
+        })
     }
 }
 
@@ -527,6 +556,14 @@ impl<S: ParameterDivision2D> ParameterDivision2D for Processor<S, Matrix4> {
         range: ((f64, f64), (f64, f64)),
         tol: f64,
     ) -> (Vec<f64>, Vec<f64>) {
+        self.try_parameter_division(range, tol)
+            .expect("unresolved surface sample")
+    }
+    fn try_parameter_division(
+        &self,
+        range: ((f64, f64), (f64, f64)),
+        tol: f64,
+    ) -> Option<(Vec<f64>, Vec<f64>)> {
         let a = self.transform;
         let range = match self.orientation {
             true => range,
@@ -539,11 +576,11 @@ impl<S: ParameterDivision2D> ParameterDivision2D for Processor<S, Matrix4> {
             .max(f64::abs(k[1][1]))
             .max(f64::abs(k[2][2]))
             / f64::abs(k[3][3]);
-        let (udiv, vdiv) = self.entity.parameter_division(range, tol / n);
-        match self.orientation {
+        let (udiv, vdiv) = self.entity.try_parameter_division(range, tol / n)?;
+        Some(match self.orientation {
             true => (udiv, vdiv),
             false => (vdiv, udiv),
-        }
+        })
     }
 }
 

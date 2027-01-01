@@ -28,6 +28,21 @@ pub trait ParametricSurface: Clone {
             .for_each(|m| (0..=max_order - m).for_each(|n| ders[m][n] = self.der_mn(m, n, u, v)));
         ders
     }
+    /// Whether the implicit geometry the surface is made of, such as an intersection curve, can be
+    /// evaluated at `(u, v)`. Where it cannot, the surface has no position, derivatives or normal,
+    /// and evaluating them may panic. This says nothing about regularity, such as at a pole.
+    #[inline(always)]
+    fn is_resolved(&self, _u: f64, _v: f64) -> bool { true }
+    /// Substitutes the parameter `(u, v)` if the surface [is resolved](Self::is_resolved) there.
+    #[inline(always)]
+    fn try_subs(&self, u: f64, v: f64) -> Option<Self::Point> {
+        self.is_resolved(u, v).then(|| self.subs(u, v))
+    }
+    /// Returns [`ders`](Self::ders) if the surface [is resolved](Self::is_resolved) at `(u, v)`.
+    #[inline(always)]
+    fn try_ders(&self, max_order: usize, u: f64, v: f64) -> Option<SurfaceDers<Self::Vector>> {
+        self.is_resolved(u, v).then(|| self.ders(max_order, u, v))
+    }
     /// The range of the parameter of the surface.
     #[inline(always)]
     fn parameter_range(&self) -> (ParameterRange, ParameterRange) {
@@ -58,6 +73,10 @@ impl<S: ParametricSurface> ParametricSurface for &S {
     #[inline(always)]
     fn subs(&self, u: f64, v: f64) -> Self::Point { (*self).subs(u, v) }
     #[inline(always)]
+    fn is_resolved(&self, u: f64, v: f64) -> bool { (*self).is_resolved(u, v) }
+    #[inline(always)]
+    fn try_subs(&self, u: f64, v: f64) -> Option<Self::Point> { (*self).try_subs(u, v) }
+    #[inline(always)]
     fn uder(&self, u: f64, v: f64) -> Self::Vector { (*self).uder(u, v) }
     #[inline(always)]
     fn vder(&self, u: f64, v: f64) -> Self::Vector { (*self).vder(u, v) }
@@ -76,6 +95,10 @@ impl<S: ParametricSurface> ParametricSurface for &S {
         (*self).ders(max_order, u, v)
     }
     #[inline(always)]
+    fn try_ders(&self, max_order: usize, u: f64, v: f64) -> Option<SurfaceDers<Self::Vector>> {
+        (*self).try_ders(max_order, u, v)
+    }
+    #[inline(always)]
     fn parameter_range(&self) -> (ParameterRange, ParameterRange) { (*self).parameter_range() }
     #[inline(always)]
     fn u_period(&self) -> Option<f64> { (*self).u_period() }
@@ -88,6 +111,10 @@ impl<S: ParametricSurface> ParametricSurface for Box<S> {
     type Vector = S::Vector;
     #[inline(always)]
     fn subs(&self, u: f64, v: f64) -> Self::Point { (**self).subs(u, v) }
+    #[inline(always)]
+    fn is_resolved(&self, u: f64, v: f64) -> bool { (**self).is_resolved(u, v) }
+    #[inline(always)]
+    fn try_subs(&self, u: f64, v: f64) -> Option<Self::Point> { (**self).try_subs(u, v) }
     #[inline(always)]
     fn uder(&self, u: f64, v: f64) -> Self::Vector { (**self).uder(u, v) }
     #[inline(always)]
@@ -105,6 +132,10 @@ impl<S: ParametricSurface> ParametricSurface for Box<S> {
     #[inline(always)]
     fn ders(&self, max_order: usize, u: f64, v: f64) -> SurfaceDers<Self::Vector> {
         (**self).ders(max_order, u, v)
+    }
+    #[inline(always)]
+    fn try_ders(&self, max_order: usize, u: f64, v: f64) -> Option<SurfaceDers<Self::Vector>> {
+        (**self).try_ders(max_order, u, v)
     }
     #[inline(always)]
     fn parameter_range(&self) -> (ParameterRange, ParameterRange) { (**self).parameter_range() }
@@ -187,6 +218,15 @@ pub trait ParameterDivision2D {
     /// `tol` must be greater than or equal to `TOLERANCE`.
     fn parameter_division(&self, range: ((f64, f64), (f64, f64)), tol: f64)
         -> (Vec<f64>, Vec<f64>);
+    /// Creates the surface division, or returns `None` if it needs a point where the surface is not
+    /// [resolved](ParametricSurface::is_resolved).
+    fn try_parameter_division(
+        &self,
+        range: ((f64, f64), (f64, f64)),
+        tol: f64,
+    ) -> Option<(Vec<f64>, Vec<f64>)> {
+        Some(self.parameter_division(range, tol))
+    }
 }
 
 impl<S: ParameterDivision2D> ParameterDivision2D for &S {
@@ -197,6 +237,13 @@ impl<S: ParameterDivision2D> ParameterDivision2D for &S {
     ) -> (Vec<f64>, Vec<f64>) {
         (*self).parameter_division(range, tol)
     }
+    fn try_parameter_division(
+        &self,
+        range: ((f64, f64), (f64, f64)),
+        tol: f64,
+    ) -> Option<(Vec<f64>, Vec<f64>)> {
+        (*self).try_parameter_division(range, tol)
+    }
 }
 
 impl<S: ParameterDivision2D> ParameterDivision2D for Box<S> {
@@ -206,5 +253,12 @@ impl<S: ParameterDivision2D> ParameterDivision2D for Box<S> {
         tol: f64,
     ) -> (Vec<f64>, Vec<f64>) {
         (**self).parameter_division(range, tol)
+    }
+    fn try_parameter_division(
+        &self,
+        range: ((f64, f64), (f64, f64)),
+        tol: f64,
+    ) -> Option<(Vec<f64>, Vec<f64>)> {
+        (**self).try_parameter_division(range, tol)
     }
 }

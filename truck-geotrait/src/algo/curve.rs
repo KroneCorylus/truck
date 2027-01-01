@@ -3,6 +3,8 @@ use surface::{SsnpVector, SspVector};
 
 /// Divides the domain into equal parts, examines all the values, and returns `t` such that `curve.subs(t)` is closest to `point`.
 /// This method is useful to get an efficient hint of [`search_nearest_parameter`].
+/// Values that an implicit curve cannot resolve are left out. If that leaves none, returns the start
+/// of the range, where the searches find nothing.
 pub fn presearch<C>(curve: &C, point: C::Point, range: (f64, f64), division: usize) -> f64
 where
     C: ParametricCurve,
@@ -13,7 +15,10 @@ where
     for i in 0..=division {
         let p = i as f64 / division as f64;
         let t = t0 * (1.0 - p) + t1 * p;
-        let dist = curve.subs(t).distance2(point);
+        let Some(sample) = curve.try_subs(t) else {
+            continue;
+        };
+        let dist = sample.distance2(point);
         if dist < min {
             min = dist;
             res = t;
@@ -22,7 +27,8 @@ where
     res
 }
 
-/// Searches the nearest parameter by Newton's method.
+/// Searches the nearest parameter by Newton's method. Finds nothing if the search needs a point
+/// that an implicit curve cannot resolve.
 pub fn search_nearest_parameter<C>(
     curve: &C,
     point: C::Point,
@@ -35,13 +41,12 @@ where
     C::Vector: InnerSpace<Scalar = f64> + Tolerance,
 {
     let function = move |t: f64| {
-        if !t.is_finite() {
+        let Some(ders) = t.is_finite().then(|| curve.try_ders(2, t)).flatten() else {
             return CalcOutput {
                 value: 0.,
                 derivation: 0.,
             };
-        }
-        let ders = curve.ders(2, t);
+        };
         let diff = C::Point::from_vec(ders[0]) - point;
         let (der, der2) = (ders[1], ders[2]);
         CalcOutput {
@@ -52,20 +57,21 @@ where
     newton::solve(function, hint, trials).ok()
 }
 
-/// Searches the parameter by Newton's method.
+/// Searches the parameter by Newton's method. Finds nothing if the search needs a point that an
+/// implicit curve cannot resolve.
 pub fn search_parameter<C>(curve: &C, point: C::Point, hint: f64, trials: usize) -> Option<f64>
 where
     C: ParametricCurve,
     C::Point: EuclideanSpace<Scalar = f64, Diff = C::Vector>,
     C::Vector: InnerSpace<Scalar = f64> + Tolerance, {
     let function = move |t: f64| {
-        if !t.is_finite() {
+        let Some(sample) = t.is_finite().then(|| curve.try_subs(t)).flatten() else {
             return CalcOutput {
                 value: 0.,
                 derivation: 0.,
             };
-        }
-        let diff = curve.subs(t) - point;
+        };
+        let diff = sample - point;
         let der = curve.der(t);
         CalcOutput {
             value: der.dot(diff),
@@ -192,6 +198,10 @@ where
     #[inline(always)]
     fn subs(&self, u: f64, v: f64) -> Self::Point { P::from_vec(self.der_mn(0, 0, u, v)) }
     #[inline(always)]
+    fn is_resolved(&self, u: f64, v: f64) -> bool {
+        self.curve0.is_resolved(u) && self.curve1.is_resolved(v)
+    }
+    #[inline(always)]
     fn uder(&self, u: f64, _: f64) -> Self::Vector { self.curve0.der(u) }
     #[inline(always)]
     fn vder(&self, _: f64, v: f64) -> Self::Vector { self.curve1.der(v) * (-1.0) }
@@ -273,7 +283,5 @@ where
     C0: ParametricCurve<Point = P, Vector = P::Diff>,
     C1: ParametricCurve<Point = P, Vector = P::Diff>,
 {
-    let difference = SubSurface { curve0, curve1 };
-    let is_resolved = |s, t| curve0.try_subs(s).is_some() && curve1.try_subs(t).is_some();
-    surface::search_resolved_parameter(&difference, P::origin(), hint, trials, is_resolved)
+    surface::search_parameter(&SubSurface { curve0, curve1 }, P::origin(), hint, trials)
 }

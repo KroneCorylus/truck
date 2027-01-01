@@ -7,7 +7,7 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::f64::consts::PI;
 use truck_base::diagnostics::{Code, Diagnostic};
 use truck_meshalgo::prelude::*;
-use truck_modeling::*;
+use truck_modeling::{errors::Error, *};
 use truck_shapeops::*;
 
 type Result<T> = std::result::Result<T, Diagnostic>;
@@ -618,5 +618,197 @@ fn a_sweep_around_a_corner_reports_an_unresolved_edge_of_its_profile() {
             }
             assert_eq!(json(&broken), before);
         }
+
+        // A narrow gap is only noticed where the corner is cut or sewn.
+        let narrow = square_profile(i, Some((0.503, 0.512)));
+        match try_sweep_along_wire(&narrow, &mirrored, TOL) {
+            Ok(sweep) => common::assert_solid(&sweep.solid, volume, &[0], TOL),
+            Err(error) => {
+                let stages = [
+                    (Code::ProjectionFailed, "sample_boundary"),
+                    (Code::IntersectionFailed, "sew_corner_seams"),
+                ];
+                assert!(stages.contains(&(error.code, error.stage)), "{error}");
+                assert_eq!(error.operation, "sweep");
+                assert_eq!(error.context.selection_index, Some(1));
+            }
+        }
+    }
+}
+
+/// A square face of 0.6 by 0.6 with an intersection curve as one of its edges: with this gap, or
+/// with a point at every parameter.
+fn square_profile(edge: usize, gap: Option<(f64, f64)>) -> Face {
+    let body = cuboid([-5., -0.3, -0.3], [-4., 0.3, 0.3]);
+    let faces = |face: &&Face| face.oriented_surface().normal(0.5, 0.5).x > 0.5;
+    let profile = body.face_iter().find(faces).unwrap().clone();
+    let edge = profile.edge_iter().nth(edge).unwrap();
+    match gap {
+        Some(gap) => assert!(break_edge(body.boundaries(), &edge, gap).is_some()),
+        None => keep_edge(body.boundaries(), &edge),
+    }
+    profile
+}
+
+#[test]
+fn builder_sweeps_report_a_missing_point_of_the_profile_or_the_path() {
+    let vertex = |x, y| builder::vertex(Point3::new(x, y, 0.));
+    let (sin, cos) = (PI / 8.).sin_cos();
+    let c = 4. / f64::sqrt(2.);
+    let transit = Point3::new(4. * sin - 4., 4. - 4. * cos, 0.);
+    let arc: Wire = vec![builder::circle_arc(
+        &vertex(-4., 0.),
+        &vertex(c - 4., 4. - c),
+        transit,
+    )]
+    .into();
+    for edge in 0..4 {
+        let sweep = |gap| builder::sweep_along_wire(&square_profile(edge, gap), &arc, TOL);
+        common::assert_solid(&sweep(None).unwrap(), 0.36 * PI, &[0], TOL);
+        for gap in [(0.2, 0.3), MIDDLE, (0.7, 0.8)] {
+            assert_eq!(sweep(Some(gap)).err(), Some(Error::UnresolvedCurve));
+        }
+    }
+
+    // An edge along x from -4 to 0.
+    let path = |gap: Option<(f64, f64)>| -> Wire {
+        let body = cuboid([-4., 0., 0.], [0., 1., 1.]);
+        let along = |edge: &Edge| {
+            let [p, q] = [edge.front(), edge.back()].map(|v| v.point());
+            p.near(&Point3::new(-4., 0., 0.)) && q.near(&Point3::origin())
+        };
+        let edge = body
+            .face_iter()
+            .flat_map(|face| face.edge_iter())
+            .find(along);
+        let edge = edge.unwrap();
+        match gap {
+            Some(gap) => assert!(break_edge(body.boundaries(), &edge, gap).is_some()),
+            None => keep_edge(body.boundaries(), &edge),
+        }
+        vec![edge].into()
+    };
+    let profile = cuboid([-5., -0.3, -0.3], [-4., 0.3, 0.3]);
+    let faces = |face: &&Face| face.oriented_surface().normal(0.5, 0.5).x > 0.5;
+    let profile = profile.face_iter().find(faces).unwrap();
+    let sweep = builder::sweep_along_wire(profile, &path(None), TOL).unwrap();
+    common::assert_solid(&sweep, 1.44, &[0], TOL);
+    let fixed = |gap| builder::sweep_along_wire_fixed(profile, &path(gap), TOL).err();
+    assert_eq!(fixed(None), Some(Error::NoNurbsForm));
+    let sweep = builder::sweep_along_wire(profile, &path(Some(MIDDLE)), TOL);
+    assert_eq!(sweep.err(), Some(Error::UnresolvedCurve));
+    for gap in [(0.2, 0.3), MIDDLE, (0.7, 0.8)] {
+        assert_eq!(fixed(Some(gap)), Some(Error::UnresolvedCurve));
+    }
+}
+
+/// A sweep of the square profile, with its volume, and a prism below the height `z` that contains
+/// the first half of the sweep, with its volume.
+struct Sweep {
+    sweep: fn(&Face) -> Solid,
+    volume: f64,
+    half: fn(f64) -> Solid,
+    half_volume: f64,
+}
+
+const SWEEPS: [Sweep; 2] = [
+    Sweep {
+        sweep: |profile| builder::tsweep(profile, 4. * Vector3::unit_x()),
+        volume: 1.44,
+        half: |z| cuboid([-4.5, -1., -1.], [-2., 1., z]),
+        half_volume: 5.,
+    },
+    // An eighth of a circle of radius 4.
+    Sweep {
+        sweep: |profile| {
+            let center = Point3::new(-4., 4., 0.);
+            builder::rsweep(profile, center, Vector3::unit_z(), Rad(PI / 4.), 1)
+        },
+        volume: 0.36 * PI,
+        half: |z| {
+            let (sin, cos) = (PI / 8.).sin_cos();
+            let [x0, x1, y] = [-4. - 8. * sin, -4. + 8. * sin, 4. - 8. * cos];
+            prism(&[(-4., 4.), (x0, y), (x1, y)], -1., z + 1.)
+        },
+        half_volume: 16. * std::f64::consts::SQRT_2,
+    },
+];
+
+/// A body with its volume and the volume it shares with a sweep, and the genus of every shell of
+/// their intersection and of their union.
+type Tool = (Solid, [f64; 2], [&'static [usize]; 2]);
+
+/// Runs every Boolean of the sweep, as either operand, with a body beside it and with one that cuts
+/// across it. Checks every result, and counts them and the refusals.
+fn sweep_booleans(sweep: &Sweep, profile: &Face, cut: f64) -> [usize; 2] {
+    // In an edge or a face of the mesh of the operand, in the mesh or the outline of a divided face,
+    // and in a cut across the gap, which belongs to both operands.
+    let refusals = [
+        ("sample_boundary", Code::ProjectionFailed, 1),
+        ("tessellate", Code::TessellationFailed, 1),
+        ("divide_faces", Code::ProjectionFailed, 1),
+        ("fit_curves", Code::ProjectionFailed, 0),
+    ];
+    let mut counts = [0; 2];
+    let half_volume = sweep.half_volume * (cut + 1.);
+    let common = sweep.volume / 2. * (cut + 0.3) / 0.6;
+    let tools: [Tool; 2] = [
+        (
+            cuboid([10., 0., 0.], [11., 1., 1.]),
+            [1., 0.],
+            [&[], &[0, 0]],
+        ),
+        ((sweep.half)(cut), [half_volume, common], [&[0], &[0]]),
+    ];
+    for (tool, [tool_volume, common], [and, or]) in tools {
+        for side in 0..2 {
+            let mut operands = [(sweep.sweep)(profile), tool.clone()];
+            operands.rotate_left(side);
+            let first = [sweep.volume, tool_volume][side];
+            let all = sweep.volume + tool_volume - common;
+            let results = [(common, and), (all, or), (first - common, &[0][..])];
+            for (name, k, operation) in BOOLEANS {
+                match run(operation, &operands, TOL) {
+                    Ok(result) => {
+                        counts[0] += 1;
+                        assert_result(&result, results[k], 1.);
+                    }
+                    Err(error) => {
+                        counts[1] += 1;
+                        let places = usize::from(error.context.operand == Some(side));
+                        assert_eq!(places, usize::from(error.context.face_index.is_some()));
+                        assert!(
+                            refusals.contains(&(error.stage, error.code, places)),
+                            "{error}"
+                        );
+                        assert_eq!(error.operation, name);
+                    }
+                }
+            }
+        }
+    }
+    counts
+}
+
+/// The faces swept from an edge cannot be evaluated where the edge has no point.
+#[test]
+fn faces_swept_from_an_unresolved_edge_are_diagnosed_or_leave_an_exact_result() {
+    let gaps = [(0.2, 0.3), (0.503, 0.512), (0.7, 0.8)];
+    for sweep in &SWEEPS {
+        let (mut built, mut refused) = (0, 0);
+        for edge in 0..4 {
+            // The second cuts the sweep right at the narrow gap.
+            for cut in [0.1, 0.0045] {
+                let run = |gap| sweep_booleans(sweep, &square_profile(edge, gap), cut);
+                assert_eq!(run(None), [24, 0]);
+                assert_eq!(run(Some(MIDDLE)), [0, 24]);
+                for gap in [gaps, [NEAR_ENDS[0], NEAR_ENDS[1], (0.1, 0.4)]].concat() {
+                    let counts = run(Some(gap));
+                    built += counts[0];
+                    refused += counts[1];
+                }
+            }
+        }
+        assert!(built > 600 && refused > 100, "{built}, {refused}");
     }
 }

@@ -134,14 +134,14 @@ fn search_in_domain(
     [0..1, 1..2, 0..3].into_iter().find_map(|allowed| {
         let mut found = clamp_to_domain(surface, hint);
         for _ in 0..100 {
-            let gap = point - surface.subs(found.0, found.1);
+            let gap = point - surface.try_subs(found.0, found.1)?;
             let steps = &steps(found, gap)[allowed.clone()];
             let closer = (0..8).find_map(|halvings| {
                 let scale = 0.5_f64.powi(halvings);
                 (steps.iter())
                     .map(|step| (found.0 + scale * step.x, found.1 + scale * step.y))
                     .map(|uv| clamp_to_domain(surface, uv))
-                    .map(|(u, v)| (surface.subs(u, v).distance(point), (u, v)))
+                    .filter_map(|(u, v)| Some((surface.try_subs(u, v)?.distance(point), (u, v))))
                     .filter(|(distance, _)| *distance < gap.magnitude())
                     .min_by(|a, b| a.0.total_cmp(&b.0))
             });
@@ -402,7 +402,7 @@ fn compressed_face_polygon<S: PreMeshableSurface>(
         .map(|wire| compressed_boundary(&face.surface, wire, edges, &sp))
         .collect::<Option<Vec<_>>>()?;
     let boundary = PolyBoundary::new(pieces, &face.surface, tol)?;
-    Some(trimming_tessellation(&face.surface, &boundary, tol))
+    trimming_tessellation(&face.surface, &boundary, tol)
 }
 
 fn repair_and_check_shell<C: PolylineableCurve, S: PreMeshableSurface>(
@@ -565,7 +565,7 @@ fn shell_create_polygon<S: PreMeshableSurface>(
         .collect::<Option<Vec<_>>>();
     let polygon: Option<PolygonMesh> = preboundary.and_then(|preboundary| {
         let boundary = PolyBoundary::new(preboundary, &surface, tol)?;
-        Some(trimming_tessellation(surface, &boundary, tol))
+        trimming_tessellation(surface, &boundary, tol)
     });
     let mut new_face = Face::debug_new(wires, polygon);
     if !orientation {
@@ -643,12 +643,16 @@ impl PolyBoundaryPiece {
                     if let Some((u0, v0)) = previous {
                         if !u0.near(&u) && surface.uder(u0, v0).so_small() {
                             return vec![
-                                Some((Point2::new(u, v0), surface.subs(u, v0)).into()),
+                                surface
+                                    .try_subs(u, v0)
+                                    .map(|pole| (Point2::new(u, v0), pole).into()),
                                 Some((Point2::new(u, v), pt).into()),
                             ];
                         } else if !v0.near(&v) && surface.vder(u0, v0).so_small() {
                             return vec![
-                                Some((Point2::new(u0, v), surface.subs(u0, v)).into()),
+                                surface
+                                    .try_subs(u0, v)
+                                    .map(|pole| (Point2::new(u0, v), pole).into()),
                                 Some((Point2::new(u, v), pt).into()),
                             ];
                         }
@@ -719,7 +723,7 @@ fn subdivide_poles(
     loops: Vec<Vec<SurfacePoint>>,
     surface: &impl PreMeshableSurface,
     tol: f64,
-) -> Vec<Vec<SurfacePoint>> {
+) -> Option<Vec<Vec<SurfacePoint>>> {
     let bounds: BoundingBox<Point2> = loops.iter().flatten().map(|p| p.uv).collect();
     let range = (
         (bounds.min()[0], bounds.max()[0]),
@@ -739,8 +743,10 @@ fn subdivide_poles(
                 (false, true) => 0,
                 _ => continue,
             };
-            let (udiv, vdiv) =
-                division.get_or_insert_with(|| surface.parameter_division(range, tol));
+            if division.is_none() {
+                division = Some(surface.try_parameter_division(range, tol)?);
+            }
+            let (udiv, vdiv) = division.as_ref()?;
             let (from, to) = (a.uv[axis], b.uv[axis]);
             let at = |t: f64| {
                 let mut uv = a.uv;
@@ -749,12 +755,13 @@ fn subdivide_poles(
             };
             let stays = (1..4).all(|i| {
                 let uv = at(from + (to - from) * i as f64 / 4.0);
-                surface.subs(uv.x, uv.y).near(&a.point)
+                let point = surface.try_subs(uv.x, uv.y);
+                point.is_some_and(|point| point.near(&a.point))
             });
             if !stays {
                 continue;
             }
-            let mut crossed: Vec<f64> = [&*udiv, &*vdiv][axis]
+            let mut crossed: Vec<f64> = [udiv, vdiv][axis]
                 .iter()
                 .copied()
                 .filter(|t| (t - from) * (t - to) < 0.0 && !t.near(&from) && !t.near(&to))
@@ -767,7 +774,7 @@ fn subdivide_poles(
         }
         result.push(subdivided);
     }
-    result
+    Some(result)
 }
 
 fn abs_diff(previous: f64) -> impl Fn(&f64, &f64) -> std::cmp::Ordering {
@@ -863,6 +870,9 @@ impl PolyBoundary {
                     };
                     let mut at_pole = p.uv;
                     at_pole[1 - axis] = pole;
+                    if !surface.is_resolved(at_pole.x, at_pole.y) {
+                        return None;
+                    }
                     let tangent = if axis == 0 {
                         surface.uder(at_pole.x, at_pole.y)
                     } else {
@@ -909,10 +919,10 @@ impl PolyBoundary {
                     };
                     x[1 - axis] = pole;
                     y[1 - axis] = pole;
-                    let x = (x, surface.subs(x.x, x.y)).into();
-                    let y = (y, surface.subs(y.x, y.y)).into();
-                    let vec0 = polyline_on_surface(surface, q, y, tol);
-                    let vec1 = polyline_on_surface(surface, y, x, tol);
+                    let x = (x, surface.try_subs(x.x, x.y)?).into();
+                    let y = (y, surface.try_subs(y.x, y.y)?).into();
+                    let vec0 = polyline_on_surface(surface, q, y, tol)?;
+                    let vec1 = polyline_on_surface(surface, y, x, tol)?;
                     let vec2 = if polar_seam {
                         // Both copies of a periodic seam need identical spatial samples.
                         vec0.iter()
@@ -923,7 +933,7 @@ impl PolyBoundary {
                             })
                             .collect()
                     } else {
-                        polyline_on_surface(surface, x, p, tol)
+                        polyline_on_surface(surface, x, p, tol)?
                     };
                     closed.push(connect_edges([vec0, vec1, vec2, curve]));
                 }
@@ -945,8 +955,8 @@ impl PolyBoundary {
                     }
                 }
                 let ((p0, p1), (q0, q1)) = (end_pts(&curve0), end_pts(&curve1));
-                let vec0 = polyline_on_surface(surface, p1, q0, tol);
-                let vec1 = polyline_on_surface(surface, q1, p0, tol);
+                let vec0 = polyline_on_surface(surface, p1, q0, tol)?;
+                let vec1 = polyline_on_surface(surface, q1, p0, tol)?;
                 closed.push(connect_edges([curve0, vec0, curve1, vec1]));
             }
             _ => {}
@@ -961,19 +971,19 @@ impl PolyBoundary {
             }
             if let (Some((u0, u1)), Some((v0, v1))) = surface.try_range_tuple() {
                 let p = [
-                    (Point2::new(u0, v0), surface.subs(u0, v0)).into(),
-                    (Point2::new(u1, v0), surface.subs(u1, v0)).into(),
-                    (Point2::new(u1, v1), surface.subs(u1, v1)).into(),
-                    (Point2::new(u0, v1), surface.subs(u0, v1)).into(),
+                    (Point2::new(u0, v0), surface.try_subs(u0, v0)?).into(),
+                    (Point2::new(u1, v0), surface.try_subs(u1, v0)?).into(),
+                    (Point2::new(u1, v1), surface.try_subs(u1, v1)?).into(),
+                    (Point2::new(u0, v1), surface.try_subs(u0, v1)?).into(),
                 ];
-                let vec0 = polyline_on_surface(surface, p[0], p[1], tol);
-                let vec1 = polyline_on_surface(surface, p[1], p[2], tol);
-                let vec2 = polyline_on_surface(surface, p[2], p[3], tol);
-                let vec3 = polyline_on_surface(surface, p[3], p[0], tol);
+                let vec0 = polyline_on_surface(surface, p[0], p[1], tol)?;
+                let vec1 = polyline_on_surface(surface, p[1], p[2], tol)?;
+                let vec2 = polyline_on_surface(surface, p[2], p[3], tol)?;
+                let vec3 = polyline_on_surface(surface, p[3], p[0], tol)?;
                 closed.push(connect_edges([vec0, vec1, vec2, vec3]));
             }
         }
-        Some(Self::from_loops(subdivide_poles(closed, surface, tol)))
+        Some(Self::from_loops(subdivide_poles(closed, surface, tol)?))
     }
 
     fn from_loops(loops: Vec<Vec<SurfacePoint>>) -> Self {
@@ -1078,19 +1088,26 @@ fn spade_round(x: f64) -> f64 {
     }
 }
 
-/// Tessellates one surface trimmed by polyline.
-fn trimming_tessellation<S>(surface: &S, polyboundary: &PolyBoundary, tol: f64) -> PolygonMesh
-where S: PreMeshableSurface {
+/// Tessellates one surface trimmed by polyline, unless it needs a point that the surface cannot
+/// resolve.
+fn trimming_tessellation<S>(
+    surface: &S,
+    polyboundary: &PolyBoundary,
+    tol: f64,
+) -> Option<PolygonMesh>
+where
+    S: PreMeshableSurface,
+{
     let mut triangulation = Cdt::new();
     let mut boundary_map = HashMap::<FixedVertexHandle, Point3>::default();
     let bounds: BoundingBox<Point2> = polyboundary.loops.iter().flatten().map(|p| p.uv).collect();
-    let mut divisions = surface.parameter_division(
+    let mut divisions = surface.try_parameter_division(
         (
             (bounds.min().x, bounds.max().x),
             (bounds.min().y, bounds.max().y),
         ),
         tol,
-    );
+    )?;
     let (udiv, vdiv) = (&divisions.0, &divisions.1);
     let single_direction =
         (udiv.len() > 2 && vdiv.len() == 2) || (udiv.len() == 2 && vdiv.len() > 2);
@@ -1120,7 +1137,7 @@ where S: PreMeshableSurface {
         tol,
         &metric,
         divisions,
-    );
+    )?;
     if single_direction || undivided {
         refine_interior(
             &mut triangulation,
@@ -1129,7 +1146,7 @@ where S: PreMeshableSurface {
             tol,
             &metric,
             &boundary_map,
-        );
+        )?;
     }
     let mut mesh = triangulation_into_polymesh(
         triangulation.vertices(),
@@ -1152,7 +1169,7 @@ where S: PreMeshableSurface {
         unfold(&mut mesh, surface, tol);
         orient_to_normals(&mut mesh);
     }
-    mesh
+    Some(mesh)
 }
 
 /// Swaps the diagonal of two triangles wherever that improves the worse one in space and keeps
@@ -1189,11 +1206,12 @@ fn unfold(mesh: &mut PolygonMesh, surface: &impl PreMeshableSurface, tol: f64) {
     // Measured from the facets, as the middle of a chord may run ahead of its parameter.
     let close = |[c, d]: [usize; 2], triangles: [[usize; 3]; 2]| {
         let middle = (uv_coords[c] + uv_coords[d]) / 2.0;
-        let point = surface.subs(middle.x, middle.y);
-        triangles.into_iter().all(|triangle| {
-            let [p, q, r] = triangle.map(|i| positions[i]);
-            let normal = (q - p).cross(r - p);
-            (point - p).dot(normal).abs() <= tol * normal.magnitude()
+        surface.try_subs(middle.x, middle.y).is_some_and(|point| {
+            triangles.into_iter().all(|triangle| {
+                let [p, q, r] = triangle.map(|i| positions[i]);
+                let normal = (q - p).cross(r - p);
+                (point - p).dot(normal).abs() <= tol * normal.magnitude()
+            })
         })
     };
     let mut triangles: Vec<[usize; 3]> = (faces.tri_faces().iter())
@@ -1256,7 +1274,7 @@ fn refine_interior(
     tol: f64,
     metric: &MeshMetric,
     boundary_map: &HashMap<FixedVertexHandle, Point3>,
-) {
+) -> Option<()> {
     for _ in 0..64 {
         let mut positions = vec![Point3::origin(); triangulation.num_vertices()];
         for vertex in triangulation.vertices() {
@@ -1274,7 +1292,9 @@ fn refine_interior(
             .filter_map(|edge| {
                 let [a, b] = edge.vertices().map(|v| v.as_ref().uv);
                 let uv = Point2::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
-                let point = surface.subs(uv.x, uv.y);
+                let Some(point) = surface.try_subs(uv.x, uv.y) else {
+                    return boundary.include(uv).then_some(None);
+                };
                 let directed = edge.as_directed();
                 // Parameter speed can vary even on a plane (e.g. polar caps).
                 // Measure departure from the adjacent facets, not the chord midpoint.
@@ -1291,9 +1311,9 @@ fn refine_interior(
                     let distance = (point - p).dot(normal);
                     distance * distance > tol * tol * normal.magnitude2()
                 });
-                (curved && boundary.include(uv)).then_some(metric.vertex(uv.x, uv.y))
+                (curved && boundary.include(uv)).then_some(Some(metric.vertex(uv.x, uv.y)))
             })
-            .collect();
+            .collect::<Option<_>>()?;
         if points.is_empty() {
             break;
         }
@@ -1305,6 +1325,7 @@ fn refine_interior(
             break;
         }
     }
+    Some(())
 }
 
 /// Inserts the surface parameter grid.
@@ -1315,10 +1336,10 @@ fn insert_surface(
     tol: f64,
     metric: &MeshMetric,
     (udiv, vdiv): (Vec<f64>, Vec<f64>),
-) {
+) -> Option<()> {
     let crosses_boundary_chord = |uv: Point2| {
-        let point = surface.subs(uv.x, uv.y);
-        polyline.loops.iter().any(|boundary| {
+        let point = surface.try_subs(uv.x, uv.y)?;
+        Some(polyline.loops.iter().any(|boundary| {
             boundary.iter().circular_tuple_windows().any(|(a, b)| {
                 let axis = b.point - a.point;
                 let parameter = ((point - a.point).dot(axis) / axis.magnitude2()).clamp(0., 1.);
@@ -1329,7 +1350,7 @@ fn insert_surface(
                 let side_space = axis.cross(point - a.point).dot(surface.normal(uv.x, uv.y));
                 side_uv * side_space < 0.
             })
-        })
+        }))
     };
     let insert_res: Vec<Vec<Option<_>>> = udiv
         .into_iter()
@@ -1338,16 +1359,15 @@ fn insert_surface(
                 // Near a trim chord, a valid UV point can map across the spatial chord.
                 // Excluding these points prevents inverted slivers without changing shared edges.
                 .map(|v| {
-                    match polyline.include(Point2::new(u, *v))
-                        && !crosses_boundary_chord(Point2::new(u, *v))
-                    {
+                    let uv = Point2::new(u, *v);
+                    Some(match polyline.include(uv) && !crosses_boundary_chord(uv)? {
                         true => triangulation.insert(metric.vertex(u, *v)).ok(),
                         false => None,
-                    }
+                    })
                 })
                 .collect()
         })
-        .collect();
+        .collect::<Option<_>>()?;
     insert_res.windows(2).for_each(|vec| {
         vec[0].windows(2).zip(&vec[1]).for_each(|(a, z)| {
             if let Some(x) = a[0] {
@@ -1370,6 +1390,7 @@ fn insert_surface(
             }
         }
     });
+    Some(())
 }
 
 /// Turns each triangle to face the way the surface normals at its corners point. A triangle
@@ -1469,11 +1490,11 @@ fn polyline_on_surface(
     p: SurfacePoint,
     q: SurfacePoint,
     tol: f64,
-) -> Vec<SurfacePoint> {
+) -> Option<Vec<SurfacePoint>> {
     use truck_geometry::prelude::*;
     let line = Line(p.uv, q.uv);
     let pcurve = PCurve::new(line, &surface);
-    let (vec, _) = pcurve.parameter_division(pcurve.range_tuple(), tol);
+    let (vec, _) = pcurve.try_parameter_division(pcurve.range_tuple(), tol)?;
     let mut points: Vec<_> = vec
         .into_iter()
         .map(|t| {
@@ -1488,7 +1509,7 @@ fn polyline_on_surface(
     if let Some(last) = points.last_mut() {
         *last = q;
     }
-    points
+    Some(points)
 }
 
 #[test]

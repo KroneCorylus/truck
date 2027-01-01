@@ -822,8 +822,8 @@ fn divide(mut rows: Vec<Row>, (start, end): (f64, f64), tol: f64) -> Option<Vec<
     )
 }
 
-/// Parameters over `range` that follow all of the curve within `tol`. Returns `None` if it is an
-/// intersection with no point on its supports at one of them.
+/// Parameters over `range` that follow all of the curve within `tol`. Returns `None` if it needs a
+/// point that an intersection lacks.
 fn divide_curve(curve: &Curve, range: (f64, f64), tol: f64) -> Option<Vec<f64>> {
     let general = || curve.parameter_division(range, tol).0;
     let starts = match curve {
@@ -833,7 +833,7 @@ fn divide_curve(curve: &Curve, range: (f64, f64), tol: f64) -> Option<Vec<f64>> 
             let division = row.and_then(|row| divide(vec![row], range, tol));
             return Some(division.unwrap_or_else(general));
         }
-        Curve::PCurve(c) => grid_crossings(c.curve(), c.surface(), range, tol),
+        Curve::PCurve(c) => grid_crossings(c.curve(), c.surface(), range, tol)?,
         Curve::IntersectionCurve(c) => divide_curve(c.leader(), range, tol)?,
     };
     // Between those, sample as the general mesher does.
@@ -853,7 +853,7 @@ fn grid_crossings(
     surface: &Surface,
     range: (f64, f64),
     tol: f64,
-) -> Vec<f64> {
+) -> Option<Vec<f64>> {
     let knots = path.knot_vec().to_single_multi().0.into_iter();
     let mut ahead: Vec<_> = knots.filter(|&t| range.0 < t && t < range.1).collect();
     ahead.push(range.1);
@@ -863,7 +863,7 @@ fn grid_crossings(
     } else {
         let poles = path.roughly_bounding_box();
         let (a, b) = (poles.min(), poles.max());
-        ResolvedSurface(surface.clone()).parameter_division(((a.x, b.x), (a.y, b.y)), tol)
+        ResolvedSurface(surface.clone()).try_parameter_division(((a.x, b.x), (a.y, b.y)), tol)?
     };
     let cell = |t: f64| {
         let p = path.subs(t);
@@ -882,7 +882,7 @@ fn grid_crossings(
             ahead.push(middle);
         }
     }
-    division
+    Some(division)
 }
 
 /// A curve whose divisions follow all of its shape.
@@ -902,12 +902,20 @@ impl ResolvedCurve {
 impl ParameterDivision1D for ResolvedCurve {
     type Point = Point3;
     fn parameter_division(&self, range: (f64, f64), tol: f64) -> (Vec<f64>, Vec<Point3>) {
+        let division = self.try_parameter_division(range, tol);
+        division.expect("unresolved curve sample")
+    }
+    fn try_parameter_division(
+        &self,
+        range: (f64, f64),
+        tol: f64,
+    ) -> Option<(Vec<f64>, Vec<Point3>)> {
         // The mesher halves its tolerance up to seven times to unfold triangles. Where that needs
         // a point that an intersection lacks, a coarser division still keeps the one requested.
-        let division = (0..8).find_map(|k| divide_curve(&self.0, range, tol * f64::from(1 << k)));
-        let division = division.expect("unresolved intersection");
-        let points = division.iter().map(|&t| self.0.subs(t)).collect();
-        (division, points)
+        let division =
+            (0..8).find_map(|k| divide_curve(&self.0, range, tol * f64::from(1 << k)))?;
+        let points: Option<_> = division.iter().map(|&t| self.0.try_subs(t)).collect();
+        Some((division, points?))
     }
 }
 
@@ -936,24 +944,32 @@ impl ParameterDivision2D for ResolvedSurface {
         range: ((f64, f64), (f64, f64)),
         tol: f64,
     ) -> (Vec<f64>, Vec<f64>) {
+        let division = self.try_parameter_division(range, tol);
+        division.expect("unresolved surface sample")
+    }
+    fn try_parameter_division(
+        &self,
+        range: ((f64, f64), (f64, f64)),
+        tol: f64,
+    ) -> Option<(Vec<f64>, Vec<f64>)> {
         match &self.0 {
             // A sphere has no division at a tolerance beyond its radius.
             Surface::Sphere(s) => {
                 let hull = surface_hull(&self.0, &Domain::new());
                 let bounds: Bounds = hull.iter().flatten().collect();
-                s.parameter_division(range, tol.min(bounds.diagonal().magnitude() / 8.))
+                s.try_parameter_division(range, tol.min(bounds.diagonal().magnitude() / 8.))
             }
             Surface::Extruded(s) => {
                 let curve = ResolvedCurve(s.entity_curve().clone());
                 ExtrudedCurve::by_extrusion(curve, s.extruding_vector())
-                    .parameter_division(range, tol)
+                    .try_parameter_division(range, tol)
             }
             Surface::RevolutedCurve(s) => s
                 .map_ref(|s| {
                     let curve = ResolvedCurve(s.entity_curve().clone());
                     RevolutedCurve::by_revolution(curve, s.origin(), s.axis())
                 })
-                .parameter_division(range, tol),
+                .try_parameter_division(range, tol),
             surface => rows(surface)
                 .and_then(|[us, vs]| {
                     // Both directions share the tolerance, unless one hardly needs it.
@@ -961,7 +977,7 @@ impl ParameterDivision2D for ResolvedSurface {
                     let (u_tol, v_tol) = (left(&vs)?, left(&us)?);
                     Some((divide(us, range.0, u_tol)?, divide(vs, range.1, v_tol)?))
                 })
-                .unwrap_or_else(|| surface.parameter_division(range, tol)),
+                .or_else(|| surface.try_parameter_division(range, tol)),
         }
     }
 }
@@ -1180,6 +1196,47 @@ mod tests {
                     let close: Vec<_> = (0..parts.len()).map(|i| i % 3 == 0).collect();
                     pieces.keep(parts, close);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn divisions_report_a_missing_point_of_the_generating_intersection() {
+        let at = |x: f64| Point3::new(x, 0., 2.);
+        let level = Plane::new(at(0.), at(1.), at(0.) + Vector3::unit_y());
+        for stop in [false, true] {
+            let (start, end) = if stop { (1.5, 1.5) } else { (1.4, 1.7) };
+            let knots = KnotVec::from(vec![0., 0., 0.4, 0.7, 1., 1.]);
+            let leader = BSplineCurve::new(knots, vec![at(1.), at(start), at(end), at(2.)]);
+            let profile = Curve::IntersectionCurve(IntersectionCurve::new(
+                Box::new(level.into()),
+                Box::new(Plane::zx().into()),
+                Box::new(leader.into()),
+            ));
+            let is_missing = |curve: &Curve, range| {
+                let division = ResolvedCurve(curve.clone()).try_parameter_division(range, 0.01);
+                division.is_none()
+            };
+            assert_eq!(is_missing(&profile, (0., 1.)), stop);
+            assert!(!is_missing(&profile, (0., 0.3)));
+
+            let extruded = ExtrudedCurve::by_extrusion(profile.clone(), Vector3::unit_y());
+            let turned =
+                RevolutedCurve::by_revolution(profile, Point3::origin(), Vector3::unit_z());
+            let turned = Surface::from(Processor::new(turned));
+            let moved = turned.transformed(placement());
+            for wall in [extruded.into(), moved, turned.inverse()] {
+                assert_eq!(ResolvedSurface::new(&wall, 0.01).is_none(), stop);
+                let surface = ResolvedSurface(wall.clone());
+                let division = surface.try_parameter_division(((0., 1.), (0., 1.)), 0.01);
+                assert_eq!(division.is_none(), stop);
+
+                let poles = [(0.1, 0.1), (0.5, 0.9), (0.9, 0.1)]
+                    .map(Point2::from)
+                    .to_vec();
+                let path = BSplineCurve::new(KnotVec::bezier_knot(2), poles);
+                let on_wall = Curve::PCurve(PCurve::new(path, Box::new(wall)));
+                assert_eq!(is_missing(&on_wall, (0., 1.)), stop);
             }
         }
     }

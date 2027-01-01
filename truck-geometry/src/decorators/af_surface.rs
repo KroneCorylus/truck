@@ -54,10 +54,13 @@ impl<S0, S1> ApproxFilletSurface<S0, S1> {
         S1: ParametricSurface3D, {
         NurbsCurve::new(BSplineCurve::new(
             KnotVec::bezier_knot(3),
-            self.section_control_points(v).to_vec(),
+            self.section_control_points(v)
+                .expect("unresolved contact")
+                .to_vec(),
         ))
     }
-    fn section_control_points(&self, v: f64) -> [Vector4; 4]
+    /// Returns `None` if a contact surface has no point at `v`.
+    fn section_control_points(&self, v: f64) -> Option<[Vector4; 4]>
     where
         S0: ParametricSurface3D,
         S1: ParametricSurface3D, {
@@ -83,9 +86,9 @@ impl<S0, S1> ApproxFilletSurface<S0, S1> {
             .sum();
         let striple0 = (surface0, side_control_points0, tangent_vecs0);
         let striple1 = (surface1, side_control_points1, tangent_vecs1);
-        let (pt0, pt1) = u_control_points(&basis, &dbasis, striple0, weight);
-        let (pt3, pt2) = u_control_points(&basis, &dbasis, striple1, weight);
-        [pt0, pt1, pt2, pt3]
+        let (pt0, pt1) = u_control_points(&basis, &dbasis, striple0, weight)?;
+        let (pt3, pt2) = u_control_points(&basis, &dbasis, striple1, weight)?;
+        Some([pt0, pt1, pt2, pt3])
     }
     fn vdegree(&self) -> usize { self.knot_vec.len() - self.weights.len() - 1 }
 }
@@ -99,14 +102,14 @@ fn u_control_points<S: ParametricSurface3D>(
     dbasis: &BasisWindow,
     (surface, side_control_points, tangent_vecs): SurfaceTriple<'_, S>,
     weight: f64,
-) -> (Vector4, Vector4) {
+) -> Option<(Vector4, Vector4)> {
     let uv: Vector2 = basis
         .as_slice()
         .iter()
         .zip(&side_control_points[basis.base()..])
         .map(pmul)
         .sum();
-    let sders = surface.ders(1, uv.x, uv.y);
+    let sders = surface.try_ders(1, uv.x, uv.y)?;
     let (p, uder, vder) = (sders[0][0], sders[1][0], sders[0][1]);
     let duv: Vector2 = dbasis
         .as_slice()
@@ -123,7 +126,7 @@ fn u_control_points<S: ParametricSurface3D>(
         .map(tmul)
         .sum();
     let wq = weight * p + (axis * tuv.x + cder * tuv.y) / 3.0;
-    (p.extend(1.0), wq.extend(weight))
+    Some((p.extend(1.0), wq.extend(weight)))
 }
 
 const fn bezier_3rd_basis(n: usize, u: f64) -> [f64; 4] {
@@ -390,10 +393,22 @@ where
     fn der_mn(&self, m: usize, n: usize, u: f64, v: f64) -> Self::Vector {
         self.ders(m + n, u, v)[m][n]
     }
-    fn subs(&self, u: f64, v: f64) -> Point3 {
-        let [pt0, pt1, pt2, pt3] = self.section_control_points(v);
+    fn subs(&self, u: f64, v: f64) -> Point3 { self.try_subs(u, v).expect("unresolved contact") }
+    fn try_subs(&self, u: f64, v: f64) -> Option<Point3> {
+        let [pt0, pt1, pt2, pt3] = self.section_control_points(v)?;
         let b = bezier_3rd_basis(0, u);
-        Point3::from_homogeneous(b[0] * pt0 + b[1] * pt1 + b[2] * pt2 + b[3] * pt3)
+        let point = b[0] * pt0 + b[1] * pt1 + b[2] * pt2 + b[3] * pt3;
+        Some(Point3::from_homogeneous(point))
+    }
+    fn is_resolved(&self, _: f64, v: f64) -> bool {
+        let basis = (self.knot_vec).bspline_basis_functions(self.vdegree(), 0, v);
+        let contact = |points: &[Point2]| -> (f64, f64) {
+            let poles = basis.as_slice().iter().zip(&points[basis.base()..]);
+            poles.map(pmul).sum::<Vector2>().into()
+        };
+        let (u0, v0) = contact(&self.side_control_points0);
+        let (u1, v1) = contact(&self.side_control_points1);
+        self.surface0.is_resolved(u0, v0) && self.surface1.is_resolved(u1, v1)
     }
     fn uder(&self, u: f64, v: f64) -> Self::Vector { self.der_mn(1, 0, u, v) }
     fn vder(&self, u: f64, v: f64) -> Self::Vector { self.der_mn(0, 1, u, v) }
@@ -436,6 +451,13 @@ where
         tol: f64,
     ) -> (Vec<f64>, Vec<f64>) {
         algo::surface::parameter_division(self, range, tol)
+    }
+    fn try_parameter_division(
+        &self,
+        range: ((f64, f64), (f64, f64)),
+        tol: f64,
+    ) -> Option<(Vec<f64>, Vec<f64>)> {
+        algo::surface::try_parameter_division(self, range, tol)
     }
 }
 
@@ -499,7 +521,7 @@ impl<S0: ParametricSurface3D, S1: ParametricSurface3D> ApproxFilletSurface<S0, S
             temporary = self.make_search_grid(range);
             &temporary
         };
-        let mut result = (0.0, 0.0);
+        let mut result = (range.0 .0, range.1 .0);
         let mut distance = f64::INFINITY;
         for &(u, v, candidate) in grid {
             let d = candidate.distance2(point);
@@ -519,9 +541,9 @@ impl<S0: ParametricSurface3D, S1: ParametricSurface3D> ApproxFilletSurface<S0, S
         let sections: Vec<_> = (0..=PRESEARCH_DIVISION)
             .map(|j| {
                 let q = j as f64 / PRESEARCH_DIVISION as f64;
-                let v = v0 * (1.0 - q) + v1 * q;
-                (v, self.section_control_points(v))
+                v0 * (1.0 - q) + v1 * q
             })
+            .filter_map(|v| Some((v, self.section_control_points(v)?)))
             .collect();
         let mut result = Vec::with_capacity((PRESEARCH_DIVISION + 1).pow(2));
         for i in 0..=PRESEARCH_DIVISION {
@@ -958,6 +980,49 @@ mod tests {
         }
     }
     impl ParametricSurface3D for CountedPlane {}
+
+    #[test]
+    fn a_contact_without_a_point_leaves_no_point_on_the_blend() {
+        let at = |x: f64| Point3::new(x, 0., 0.);
+        let level = Plane::xy();
+        for stop in [false, true] {
+            // The corner from x = 0 to 1, where the edge of the wall misses its points from 0.4 to 0.7.
+            let (start, end) = if stop { (0.5, 0.5) } else { (0.4, 0.7) };
+            let knots = KnotVec::from(vec![0., 0., 0.4, 0.7, 1., 1.]);
+            let leader = BSplineCurve::new(knots, vec![at(0.), at(start), at(end), at(1.)]);
+            let edge = IntersectionCurve::new(level, Plane::zx(), leader);
+            let wall = ExtrudedCurve::by_extrusion(edge, Vector3::unit_z());
+            let surface = ApproxFilletSurface {
+                search_grid: Default::default(),
+                knot_vec: KnotVec::bezier_knot(1),
+                surface0: wall,
+                side_control_points0: vec![(0., 1.).into(), (1., 1.).into()],
+                tangent_vecs0: vec![(f64::sqrt(2.), 0.).into(); 2],
+                surface1: level,
+                side_control_points1: vec![(0., 1.).into(), (1., 1.).into()],
+                tangent_vecs1: vec![(-f64::sqrt(2.), 0.).into(); 2],
+                weights: vec![(1. + f64::sqrt(2.)) / 3.; 2],
+            };
+            for i in 0..20 {
+                let v = (i as f64 + 0.5) / 20.;
+                let resolved = !(stop && 0.4 < v && v < 0.7);
+                assert_eq!(surface.is_resolved(0.3, v), resolved);
+                assert_eq!(surface.try_subs(0.3, v).is_some(), resolved);
+                if resolved {
+                    let point = surface.subs(0.3, v);
+                    assert!(surface.normal(0.3, v).magnitude().near(&1.));
+                    let (u, w) = surface.search_parameter(point, None, 100).unwrap();
+                    assert_near!(surface.subs(u, w), point);
+                }
+            }
+            let inside = ((0., 1.), (0.45, 0.65));
+            let corner = surface.subs(0., 0.);
+            let found = surface.search_nearest_parameter(corner, inside, 100);
+            assert_eq!(found.is_none(), stop);
+            let division = surface.try_parameter_division(((0., 1.), (0., 1.)), 0.01);
+            assert_eq!(division.is_none(), stop);
+        }
+    }
 
     #[test]
     fn search_reuses_grid_across_clones() {

@@ -104,17 +104,23 @@ pub(super) fn draft_impl(
                 }
                 let curve = edge.curve();
                 let (a, b) = curve.range_tuple();
-                let tangent = [0.2, 0.5, 0.8].into_iter().all(|t| {
-                    let p = curve.subs(a + t * (b - a));
+                let mut tangent = true;
+                for t in [0.2, 0.5, 0.8] {
+                    let p = curve
+                        .try_subs(a + t * (b - a))
+                        .ok_or_else(|| Failure::unsampled(id))?;
                     let normal = |s: &Surface| {
                         let (u, v) = s.search_parameter(p, None, 100)?;
                         Some(s.normal(u, v).normalize())
                     };
-                    match (normal(&surface), normal(&next)) {
+                    tangent = match (normal(&surface), normal(&next)) {
                         (Some(n), Some(m)) => n.dot(m) > 1. - 1e-8,
                         _ => false,
+                    };
+                    if !tangent {
+                        break;
                     }
-                });
+                }
                 if tangent {
                     selected.insert(neighbor.id());
                     targets.push(neighbor.id());
@@ -184,15 +190,19 @@ pub(super) fn draft_impl(
                     let direction = along * cos + outward_radial * (out * sin);
                     // the generator over the face's own height and a margin, kept on the
                     // side of the apex where the radius is positive
-                    let heights = face.edge_iter().flat_map(|edge| {
+                    let mut heights = face.edge_iter().flat_map(|edge| {
                         let curve = edge.curve();
                         let (t0, t1) = curve.range_tuple();
                         (0..=8).map(move |i| {
-                            (curve.subs(t0 + (t1 - t0) * i as f64 / 8.0) - origin).dot(along)
+                            let p = curve.try_subs(t0 + (t1 - t0) * i as f64 / 8.0)?;
+                            Some((p - origin).dot(along))
                         })
                     });
-                    let (lo, hi) =
-                        heights.fold((f64::MAX, f64::MIN), |(lo, hi), z| (lo.min(z), hi.max(z)));
+                    let (lo, hi) = heights
+                        .try_fold((f64::MAX, f64::MIN), |(lo, hi), z| {
+                            z.map(|z| (lo.min(z), hi.max(z)))
+                        })
+                        .ok_or_else(|| Failure::unsampled(id))?;
                     let margin = (hi - lo).max(radius);
                     let radius_at = |z: f64| radius + (z - neutral_height) * out * sin / cos;
                     let mut span = (lo - margin, hi + margin);

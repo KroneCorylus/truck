@@ -52,12 +52,15 @@ impl Incidence {
 
 /// `face` with its loops mapped through `new_edges`: an edge mapped to `None` is left out, one
 /// mapped to a new edge takes it with the loop's orientation, and the others stay. The loops are
-/// the face's oriented loops, so `surface` must be its oriented surface.
+/// the face's oriented loops, so `surface` must be its oriented surface. `source` is the input
+/// face a failure is reported against, and `stage` where the new loops do not make a face.
 pub(super) fn rebuild_face(
     face: &Face,
     new_edges: &HashMap<EdgeID, Option<Edge>>,
     surface: Surface,
-) -> Result<Face, truck_topology::errors::Error> {
+    source: FaceID,
+    stage: &'static str,
+) -> Result<Face, Failure> {
     let loops: Vec<Wire> = face
         .boundaries()
         .into_iter()
@@ -130,20 +133,31 @@ pub(super) fn rebuild_face(
                     }
                 }
             }
-            let generator = super::intersect::extend_conic(
-                extruded.entity_curve(),
-                loops.iter().flat_map(|w| w.iter()).flat_map(|e| {
+            let points = loops
+                .iter()
+                .flat_map(|w| w.iter())
+                .flat_map(|e| {
                     let c = e.oriented_curve();
                     let (a, b) = c.range_tuple();
-                    (0..=16).map(move |i| c.subs(a + (b - a) * i as f64 / 16.))
-                }),
-            )
-            .transformed(Matrix4::from_translation(span.0 * vector));
+                    (0..=16).map(move |i| c.try_subs(a + (b - a) * i as f64 / 16.))
+                })
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| Failure::unsampled(source))?;
+            let generator =
+                super::intersect::extend_conic(extruded.entity_curve(), points.into_iter())
+                    .transformed(Matrix4::from_translation(span.0 * vector));
             ExtrudedCurve::by_extrusion(generator, (span.1 - span.0) * vector).into()
         }
         _ => surface,
     };
-    Face::try_new(loops, surface)
+    Face::try_new(loops, surface).map_err(|e| {
+        Failure::new(
+            LocalOpError::Unsupported { face: source },
+            Code::InvalidOutputTopology,
+            stage,
+        )
+        .source(e)
+    })
 }
 
 /// `solid` with the faces in `rebuilt` replaced by index and the faces in `dropped` left out.
@@ -183,8 +197,8 @@ pub(super) fn rebuild_solid(
 /// The surfaces involved, new and old, must be planes, cylinders or cones as `elementary`
 /// reports them, and exactly three faces must meet at every vertex of a replaced face; anything
 /// else is [`LocalOpError::Unsupported`]. An edge between two faces neither of which is replaced
-/// keeps its curve, extended or trimmed to its new vertex, which a curve other than a line can
-/// only be within its range. A neighbour whose surface no longer meets the new one, or two new
+/// keeps its curve, trimmed or extended to its new vertex. A line or a conic is extended as it
+/// is, an intersection curve by intersecting its faces again, and any other curve cannot be. A neighbour whose surface no longer meets the new one, or two new
 /// edges that no longer meet at a vertex, is [`LocalOpError::NoIntersection`].
 /// # Examples
 /// ```
@@ -323,6 +337,56 @@ pub(super) fn replace_surfaces_with_curves(
         }
     }
 
+    // the curve where the effective surfaces of two faces meet, nearest to the edge between them
+    let intersect = |edge: &Edge, f0: usize, f1: usize| -> Result<Curve, Failure> {
+        let (s0, s1) = (effective(f0), effective(f1));
+        let domain = |i: usize, s: &Surface| {
+            domain_on(s, &faces[i], MARGIN).ok_or_else(|| {
+                Failure::new(
+                    unsupported(i),
+                    Code::ProjectionFailed,
+                    "parameterize_boundary",
+                )
+            })
+        };
+        let curves =
+            super::try_intersect_surfaces(&s0, domain(f0, &s0)?, &s1, domain(f1, &s1)?, 0.01);
+        let (face, neighbour) = match new_surface.contains_key(&f0) {
+            true => (f0, f1),
+            false => (f1, f0),
+        };
+        let no_intersection = LocalOpError::NoIntersection {
+            face: faces[face].id(),
+            neighbour: faces[neighbour].id(),
+        };
+        match curves {
+            Ok(curves) if curves.len() == 1 => Ok(curves[0].clone()),
+            Ok(curves) if curves.is_empty() => Err(no_intersection.into()),
+            Err(diagnostic) => Err(Failure {
+                legacy: no_intersection,
+                diagnostic,
+            }),
+            Ok(curves) => {
+                let original = edge.curve();
+                let (a, b) = original.range_tuple();
+                let unsampled = || Failure::unsampled(faces[face].id());
+                let point = original.try_subs((a + b) / 2.).ok_or_else(unsampled)?;
+                let nearest = curves
+                    .into_iter()
+                    .filter_map(|curve| {
+                        let t = curve.search_nearest_parameter(point, None, 100)?;
+                        let found = curve.try_subs(t).ok_or_else(unsampled);
+                        Some(found.map(|found| (found.distance2(point), curve)))
+                    })
+                    .collect::<Result<Vec<_>, Failure>>()?
+                    .into_iter()
+                    .min_by(|(a, _), (b, _)| a.total_cmp(b))
+                    .ok_or(no_intersection)?;
+                Ok(nearest.1)
+            }
+        }
+    };
+
     // an edge between two faces neither of which is replaced keeps its curve; one between
     // faces whose effective surfaces coincide, like the seams of a drafted boss, is not an
     // intersection and takes its old line projected onto the new surface
@@ -364,49 +428,7 @@ pub(super) fn replace_surfaces_with_curves(
             new_curves.insert(edge.id(), Curve::Line(Line(p, q)));
             continue;
         }
-        let domain = |i: usize, s: &Surface| {
-            domain_on(s, &faces[i], MARGIN).ok_or_else(|| {
-                Failure::new(
-                    unsupported(i),
-                    Code::ProjectionFailed,
-                    "parameterize_boundary",
-                )
-            })
-        };
-        let curves =
-            super::try_intersect_surfaces(&s0, domain(f0, &s0)?, &s1, domain(f1, &s1)?, 0.01);
-        let (face, neighbour) = match new_surface.contains_key(&f0) {
-            true => (f0, f1),
-            false => (f1, f0),
-        };
-        let no_intersection = LocalOpError::NoIntersection {
-            face: faces[face].id(),
-            neighbour: faces[neighbour].id(),
-        };
-        match curves {
-            Ok(curves) if curves.len() == 1 => new_curves.insert(edge.id(), curves[0].clone()),
-            Ok(curves) if curves.is_empty() => return Err(no_intersection.into()),
-            Err(diagnostic) => {
-                return Err(Failure {
-                    legacy: no_intersection,
-                    diagnostic,
-                })
-            }
-            Ok(curves) => {
-                let original = edge.curve();
-                let (a, b) = original.range_tuple();
-                let point = original.subs((a + b) / 2.);
-                let nearest = curves
-                    .into_iter()
-                    .filter_map(|curve| {
-                        let t = curve.search_nearest_parameter(point, None, 100)?;
-                        Some((curve.subs(t).distance2(point), curve))
-                    })
-                    .min_by(|(a, _), (b, _)| a.total_cmp(b))
-                    .ok_or(no_intersection)?;
-                new_curves.insert(edge.id(), nearest.1)
-            }
-        };
+        new_curves.insert(edge.id(), intersect(edge, f0, f1)?);
     }
 
     let mut new_vertices: HashMap<VertexID, Vertex> = HashMap::default();
@@ -429,7 +451,7 @@ pub(super) fn replace_surfaces_with_curves(
         let tangent = |e: &Edge| -> Option<Vector3> {
             let curve = &new_curves[&e.id()];
             let t = curve.search_nearest_parameter(point, None, 100)?;
-            Some(curve.der(t).normalize())
+            curve.is_resolved(t).then(|| curve.der(t).normalize())
         };
         let tangents: Vec<Option<Vector3>> = edges.iter().map(tangent).collect();
         let mut best = None;
@@ -462,7 +484,11 @@ pub(super) fn replace_surfaces_with_curves(
             }
             _ => None,
         };
-        let Some((t0, _)) = met.filter(|&(t0, t1)| c0.subs(t0).near(&c1.subs(t1))) else {
+        let meeting = met.and_then(|(t0, t1)| {
+            let (p, q) = (c0.try_subs(t0)?, c1.try_subs(t1)?);
+            p.near(&q).then_some(p)
+        });
+        let Some(point) = meeting else {
             let across = &faces_of_edge[&e1.id()];
             let face = replaced_at(e0);
             let neighbour = across
@@ -480,13 +506,13 @@ pub(super) fn replace_surfaces_with_curves(
             ));
         };
         // a vertex that does not move stays the same object, bit for bit
-        let point = c0.subs(t0);
         if !contact_curves.is_empty()
             && edges.iter().any(|edge| {
                 let curve = &new_curves[&edge.id()];
                 curve
                     .search_nearest_parameter(point, None, 100)
-                    .is_none_or(|t| !curve.subs(t).near(&point))
+                    .and_then(|t| curve.try_subs(t))
+                    .is_none_or(|p| !p.near(&point))
             })
         {
             return Err(Failure::new(
@@ -512,14 +538,21 @@ pub(super) fn replace_surfaces_with_curves(
                     .unwrap_or_else(|| v.clone())
             };
             let (front, back) = (end(edge.front()), end(edge.back()));
-            let curve =
-                trimmed(&new_curves[&edge.id()], front.point(), back.point()).ok_or_else(|| {
-                    Failure::new(
-                        unsupported(replaced_at(edge)),
-                        Code::ProjectionFailed,
-                        "trim_edges",
-                    )
-                })?;
+            let trim = |curve: &Curve| trimmed(curve, front.point(), back.point());
+            let old = &new_curves[&edge.id()];
+            let mut curve = trim(old);
+            let across = &faces_of_edge[&edge.id()];
+            let kept = across.iter().all(|i| !new_surface.contains_key(i));
+            if curve.is_none() && kept && matches!(old, Curve::IntersectionCurve(_)) {
+                curve = trim(&intersect(edge, across[0], across[1])?);
+            }
+            let curve = curve.ok_or_else(|| {
+                Failure::new(
+                    unsupported(replaced_at(edge)),
+                    Code::ProjectionFailed,
+                    "trim_edges",
+                )
+            })?;
             Ok((edge.id(), Some(Edge::new(&front, &back, curve))))
         })
         .collect::<Result<_, Failure>>()?;
@@ -540,32 +573,24 @@ pub(super) fn replace_surfaces_with_curves(
             Ok((i, surface.normal(u, v).dot(outward) > 0.0))
         })
         .collect::<Result<_, Failure>>()?;
-    let rebuilt = |i: usize| -> Result<Face, truck_topology::errors::Error> {
-        match new_surface.get(&i) {
-            None => rebuild_face(&faces[i], &new_edges, faces[i].oriented_surface()),
-            Some(&surface) => {
-                let face = rebuild_face(&faces[i], &new_edges, surface.clone())?;
-                if orientation[&i] {
-                    Ok(face)
-                } else {
-                    let loops = face.boundaries().iter().map(Wire::inverse).collect();
-                    Ok(Face::try_new(loops, face.surface())?.inverse())
-                }
-            }
+    let rebuilt = |i: usize| -> Result<Face, Failure> {
+        let (surface, flip) = match new_surface.get(&i) {
+            None => (faces[i].oriented_surface(), false),
+            Some(&surface) => (surface.clone(), !orientation[&i]),
+        };
+        let stage = "validate_output";
+        let face = rebuild_face(&faces[i], &new_edges, surface, faces[i].id(), stage)?;
+        if !flip {
+            return Ok(face);
         }
+        let loops = face.boundaries().iter().map(Wire::inverse).collect();
+        Face::try_new(loops, face.surface())
+            .map(|face| face.inverse())
+            .map_err(|e| Failure::new(unsupported(i), Code::InvalidOutputTopology, stage).source(e))
     };
     let rebuilt: HashMap<usize, Face> = touched_faces
         .iter()
-        .map(|&i| {
-            rebuilt(i).map(|face| (i, face)).map_err(|e| {
-                Failure::new(
-                    unsupported(i),
-                    Code::InvalidOutputTopology,
-                    "validate_output",
-                )
-                .source(e)
-            })
-        })
+        .map(|&i| Ok((i, rebuilt(i)?)))
         .collect::<Result<_, Failure>>()?;
     let first = replacements.first().map(|(face, _)| *face);
     rebuild_solid(solid, &rebuilt, &HashSet::default()).map_err(|e| {
@@ -581,10 +606,14 @@ pub(super) fn replace_surfaces_with_curves(
 }
 
 /// `curve` between `front` and `back`, running from the one to the other: a line is remade
-/// between them, anything else is cut at their parameters and must contain them.
+/// between them, a conic is extended to them, and anything else is cut at their parameters and
+/// must contain them. `None` also when they are one point, which leaves nothing of the curve.
 fn trimmed(curve: &Curve, front: Point3, back: Point3) -> Option<Curve> {
     if let Curve::Line(_) = curve {
         return Some(Curve::Line(Line(front, back)));
+    }
+    if front.near(&back) {
+        return None;
     }
     let param = |c: &Curve, p: Point3| {
         let (a, b) = c.range_tuple();
@@ -593,8 +622,12 @@ fn trimmed(curve: &Curve, front: Point3, back: Point3) -> Option<Curve> {
             .into_iter()
             .chain((0..=16).map(|i| a + (b - a) * i as f64 / 16.))
         {
+            t = t.clamp(a, b);
             for _ in 0..30 {
-                let delta = c.subs(t) - p;
+                let Some(found) = c.try_subs(t) else {
+                    break;
+                };
+                let delta = found - p;
                 let derivative = c.der(t);
                 if delta.so_small() {
                     return Some(t);
@@ -617,10 +650,9 @@ fn trimmed(curve: &Curve, front: Point3, back: Point3) -> Option<Curve> {
     // Reversed processors rebase their parameter mapping when the range is cut.
     let end = param(&tail, back)?;
     tail.cut(end);
-    if !tail.front().near(&front) || !tail.back().near(&back) {
-        return None;
-    }
-    Some(tail)
+    let (a, b) = tail.range_tuple();
+    let ends = (tail.try_subs(a)?, tail.try_subs(b)?);
+    (ends.0.near(&front) && ends.1.near(&back)).then_some(tail)
 }
 
 /// Whether two surfaces are the same plane, cylinder or cone.

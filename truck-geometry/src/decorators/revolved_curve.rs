@@ -10,6 +10,15 @@ impl Revolution {
     }
     #[inline(always)]
     fn rotation_matrix(self, v: f64) -> Matrix3 { Matrix3::from_axis_angle(self.axis, Rad(v)) }
+    /// The derivative of a surface, where `u_part` is that of its curve, from the origin.
+    #[inline(always)]
+    fn der_mn(self, m: usize, n: usize, u_part: Vector3, v: f64) -> Vector3 {
+        let center = match (m, n) {
+            (0, 0) => self.origin.to_vec(),
+            _ => Vector3::zero(),
+        };
+        from_axis_angle_derivation(n, self.axis, Rad(v)) * u_part + center
+    }
     #[inline(always)]
     fn invert(&mut self) { self.axis *= -1.0; }
     #[inline(always)]
@@ -62,22 +71,42 @@ impl<C: ParametricCurve3D> ParametricSurface for RevolutedCurve<C> {
     type Vector = Vector3;
     #[inline(always)]
     fn der_mn(&self, m: usize, n: usize, u: f64, v: f64) -> Vector3 {
-        let center = match (m, n) {
-            (0, 0) => self.origin().to_vec(),
-            _ => Vector3::zero(),
-        };
         let u_part = match m {
             0 => self.curve.subs(u) - self.origin(),
             _ => self.curve.der_n(m, u),
         };
-        let v_part = from_axis_angle_derivation(n, self.axis(), Rad(v));
-        v_part * u_part + center
+        self.revolution.der_mn(m, n, u_part, v)
     }
     #[inline(always)]
     fn subs(&self, u: f64, v: f64) -> Point3 {
         let mat = self.revolution.rotation_matrix(v);
         let (p, o) = (self.curve.subs(u), self.origin());
         o + mat * (p - o)
+    }
+    #[inline(always)]
+    fn is_resolved(&self, u: f64, _: f64) -> bool { self.curve.is_resolved(u) }
+    #[inline(always)]
+    fn try_subs(&self, u: f64, v: f64) -> Option<Point3> {
+        let (p, o) = (self.curve.try_subs(u)?, self.origin());
+        Some(o + self.revolution.rotation_matrix(v) * (p - o))
+    }
+    #[inline(always)]
+    fn ders(&self, max_order: usize, u: f64, v: f64) -> SurfaceDers<Vector3> {
+        self.try_ders(max_order, u, v)
+            .expect("unresolved curve sample")
+    }
+    fn try_ders(&self, max_order: usize, u: f64, v: f64) -> Option<SurfaceDers<Vector3>> {
+        let mut u_part = self.curve.try_subs(u)? - self.origin();
+        let mut ders = SurfaceDers::new(max_order);
+        for m in 0..=max_order {
+            if m > 0 {
+                u_part = self.curve.der_n(m, u);
+            }
+            for n in 0..=max_order - m {
+                ders[m][n] = self.revolution.der_mn(m, n, u_part, v);
+            }
+        }
+        Some(ders)
     }
     #[inline(always)]
     fn uder(&self, u: f64, v: f64) -> Vector3 {
@@ -182,6 +211,17 @@ impl<C: ParametricCurve3D> ParametricCurve for ProjectedCurve<C> {
     #[inline(always)]
     fn subs(&self, t: f64) -> Self::Point { self.revolution.proj_point(self.curve.subs(t)) }
     #[inline(always)]
+    fn is_resolved(&self, t: f64) -> bool { self.curve.is_resolved(t) }
+    #[inline(always)]
+    fn try_subs(&self, t: f64) -> Option<Self::Point> {
+        Some(self.revolution.proj_point(self.curve.try_subs(t)?))
+    }
+    fn try_ders(&self, n: usize, t: f64) -> Option<CurveDers<Vector2>> {
+        let point = self.try_subs(t)?.to_vec();
+        let ders = (1..=n).map(|i| self.der_n(i, t));
+        Some(std::iter::once(point).chain(ders).collect())
+    }
+    #[inline(always)]
     fn der(&self, t: f64) -> Self::Vector {
         self.revolution
             .proj_vector(self.curve.subs(t), self.curve.der(t))
@@ -201,12 +241,15 @@ impl<C: ParametricCurve3D + BoundedCurve> BoundedCurve for ProjectedCurve<C> {}
 
 impl<C: ParametricCurve3D + BoundedCurve> ProjectedCurve<C> {
     fn regular_hint(&self, point: Point2, hint: f64) -> f64 {
-        let regular = |t| {
-            !self.revolution.contains(self.curve.subs(t))
-                && self.der(t).magnitude2().is_finite()
-                && self.der2(t).magnitude2().is_finite()
+        let singular = |t| {
+            let point = self.curve.try_subs(t)?;
+            Some(
+                self.revolution.contains(point)
+                    || !self.der(t).magnitude2().is_finite()
+                    || !self.der2(t).magnitude2().is_finite(),
+            )
         };
-        if regular(hint) {
+        if singular(hint) != Some(true) {
             return hint;
         }
         let (a, b) = self.range_tuple();
@@ -214,7 +257,7 @@ impl<C: ParametricCurve3D + BoundedCurve> ProjectedCurve<C> {
         // Interior seeds avoid that ambiguous radial derivative.
         (0..PRESEARCH_DIVISION)
             .map(|i| a + (b - a) * (i as f64 + 0.5) / PRESEARCH_DIVISION as f64)
-            .filter(|&t| regular(t))
+            .filter(|&t| singular(t) == Some(false))
             .min_by(|&x, &y| {
                 self.subs(x)
                     .distance2(point)
@@ -304,7 +347,10 @@ impl<C: ParametricCurve3D + BoundedCurve> RevolutedCurve<C> {
     /// assert!(!surface1.is_front_fixed());
     /// ```
     #[inline(always)]
-    pub fn is_front_fixed(&self) -> bool { self.revolution.contains(self.curve.front()) }
+    pub fn is_front_fixed(&self) -> bool {
+        let front = self.curve.try_subs(self.curve.range_tuple().0);
+        front.is_some_and(|point| self.revolution.contains(point))
+    }
     /// Returns true if the back point of the curve is on the axis of rotation.
     /// # Examples
     /// ```
@@ -319,7 +365,10 @@ impl<C: ParametricCurve3D + BoundedCurve> RevolutedCurve<C> {
     /// assert!(!surface1.is_back_fixed());
     /// ```
     #[inline(always)]
-    pub fn is_back_fixed(&self) -> bool { self.revolution.contains(self.curve.back()) }
+    pub fn is_back_fixed(&self) -> bool {
+        let back = self.curve.try_subs(self.curve.range_tuple().1);
+        back.is_some_and(|point| self.revolution.contains(point))
+    }
 }
 
 impl<C: ParametricCurve3D + BoundedCurve> SearchParameter<D2> for RevolutedCurve<C> {
@@ -334,7 +383,7 @@ impl<C: ParametricCurve3D + BoundedCurve> SearchParameter<D2> for RevolutedCurve
         if self.is_front_fixed() && self.curve.front().near(&point) {
             match hint.into() {
                 SPHint2D::Parameter(_, y) => Some((t0, y)),
-                SPHint2D::Range((_, y), _) => Some((t0, y)),
+                SPHint2D::Range(_, (y, _)) => Some((t0, y)),
                 SPHint2D::None => Some((t0, 0.0)),
             }
         } else if self.is_back_fixed() && self.curve.back().near(&point) {
@@ -351,7 +400,7 @@ impl<C: ParametricCurve3D + BoundedCurve> SearchParameter<D2> for RevolutedCurve
             let p = self.revolution.proj_point(point);
             let hint0 = match hint.into() {
                 SPHint2D::Parameter(x, _) => SPHint1D::Parameter(x),
-                SPHint2D::Range((x0, _), (x1, _)) => SPHint1D::Range(x0, x1),
+                SPHint2D::Range((x0, x1), _) => SPHint1D::Range(x0, x1),
                 SPHint2D::None => SPHint1D::None,
             };
             let t = proj_curve.search_parameter(p, hint0, trials)?;
@@ -381,7 +430,7 @@ impl<C: ParametricCurve3D + BoundedCurve> SearchNearestParameter<D2> for Revolut
         if self.is_front_fixed() && on_axis(self.curve.front(), self.normal(t0, 0.0)) {
             match hint.into() {
                 SPHint2D::Parameter(_, y) => Some((t0, y)),
-                SPHint2D::Range((_, y), _) => Some((t0, y)),
+                SPHint2D::Range(_, (y, _)) => Some((t0, y)),
                 SPHint2D::None => Some((t0, 0.0)),
             }
         } else if self.is_back_fixed() && on_axis(self.curve.back(), self.normal(t1, 0.0)) {
@@ -398,7 +447,7 @@ impl<C: ParametricCurve3D + BoundedCurve> SearchNearestParameter<D2> for Revolut
             let p = self.revolution.proj_point(point);
             let hint0 = match hint.into() {
                 SPHint2D::Parameter(x, _) => SPHint1D::Parameter(x),
-                SPHint2D::Range((x0, _), (x1, _)) => SPHint1D::Range(x0, x1),
+                SPHint2D::Range((x0, x1), _) => SPHint1D::Range(x0, x1),
                 SPHint2D::None => SPHint1D::None,
             };
             let t = proj_curve.search_nearest_parameter(p, hint0, trials)?;
@@ -510,15 +559,23 @@ where C: ParametricCurve3D + ParameterDivision1D<Point = Point3>
 {
     fn parameter_division(
         &self,
-        (urange, vrange): ((f64, f64), (f64, f64)),
+        range: ((f64, f64), (f64, f64)),
         tol: f64,
     ) -> (Vec<f64>, Vec<f64>) {
+        self.try_parameter_division(range, tol)
+            .expect("unresolved curve sample")
+    }
+    fn try_parameter_division(
+        &self,
+        (urange, vrange): ((f64, f64), (f64, f64)),
+        tol: f64,
+    ) -> Option<(Vec<f64>, Vec<f64>)> {
         assert!(
             tol.is_finite() && tol > 0.0,
             "tolerance must be positive and finite"
         );
         // Reserve error budget for both directions and their mixed curvature on diagonals.
-        let curve_division = self.curve.parameter_division(urange, tol * 0.5);
+        let curve_division = self.curve.try_parameter_division(urange, tol * 0.5)?;
         let max_radius = curve_division.1.iter().fold(0.0_f64, |max, &point| {
             max.max(self.revolution.proj_point(point).y)
         });
@@ -528,7 +585,7 @@ where C: ParametricCurve3D + ParameterDivision1D<Point = Point3>
         let circle_division = (0..=div)
             .map(|j| vrange.0 + (vrange.1 - vrange.0) * j as f64 / div as f64)
             .collect();
-        (curve_division.0, circle_division)
+        Some((curve_division.0, circle_division))
     }
 }
 

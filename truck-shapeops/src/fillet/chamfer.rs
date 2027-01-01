@@ -1025,60 +1025,6 @@ where
     attach_sides(face0, chamfered_edge_id, side0, side1, simple)
 }
 
-/// Chamfers a tangent-continuous wire, with distances on the faces oriented along
-/// (`d0`) and against (`d1`) the wire. Each junction must have matching contact points;
-/// seams between consecutive supporting faces must meet those points without extending the
-/// contact curves. This includes the rim of a prism with filleted vertical edges.
-///
-/// Open ends may share a terminal face. When a terminal neighbor is consumed, its surviving
-/// adjacent faces are trimmed together. Clipped contacts keep their support geometry, with
-/// intersection curves closing the chamfer against terminal faces. The chamfer must fit
-/// inside its supporting faces and avoid distant faces. Branching selections and non-tangent
-/// corners are unsupported. Original faces retain their
-/// order, followed by one ruled chamfer face per wire edge. Returns `None` on failed construction.
-pub fn chamfer_along_wire<C, S>(
-    shell: &Shell<Point3, C, S>,
-    wire: &Wire<Point3, C>,
-    d0: f64,
-    d1: f64,
-    tol: f64,
-) -> Option<Shell<Point3, C, S>>
-where
-    C: FilletedCurve<S> + ParameterDivision1D<Point = Point3>,
-    S: FilletedSurface<C> + SearchNearestParameter<D2, Point = Point3>,
-    PCurve<BSplineCurve<Point2>, S>: ToSameGeometry<C>,
-    BSplineSurface<Point3>: ToSameGeometry<S>,
-    IntersectionCurve<C, S, S>: ToSameGeometry<C>,
-{
-    try_chamfer_along_wire(shell, wire, d0, d1, tol).ok()
-}
-
-/// Tangent-chain chamfers with validation, contact and trimming diagnostics.
-pub fn try_chamfer_along_wire<C, S>(
-    shell: &Shell<Point3, C, S>,
-    wire: &Wire<Point3, C>,
-    d0: f64,
-    d1: f64,
-    tol: f64,
-) -> Result<Shell<Point3, C, S>, Diagnostic>
-where
-    C: FilletedCurve<S> + ParameterDivision1D<Point = Point3>,
-    S: FilletedSurface<C> + SearchNearestParameter<D2, Point = Point3>,
-    PCurve<BSplineCurve<Point2>, S>: ToSameGeometry<C>,
-    BSplineSurface<Point3>: ToSameGeometry<S>,
-    IntersectionCurve<C, S, S>: ToSameGeometry<C>,
-{
-    try_chamfer_along_wire_with_trim(
-        shell,
-        wire,
-        (d0, d1),
-        tol,
-        along_wire::trim_contact_edge,
-        (ContactExtent::Bounded, |_, _| None, None),
-        DistanceMode::TangentProjection,
-    )
-}
-
 pub(super) struct ContactContinuation<C, S> {
     pub guide: C,
     pub supports: [S; 2],
@@ -1188,6 +1134,7 @@ impl QuadraticContactChart {
     }
 }
 
+/// Chamfers a tangent-continuous wire without checking the result against holes and other faces.
 pub(super) fn try_chamfer_along_wire_with_trim<C, S>(
     shell: &Shell<Point3, C, S>,
     wire: &Wire<Point3, C>,
@@ -1450,6 +1397,24 @@ where
             ),
             surfaces[k].to_same_geometry(),
         ));
+        let mut free_ends = [Vec::new(), Vec::new()];
+        for (end, (j, k)) in [(0, 0), (n, n - 1)].into_iter().enumerate() {
+            let vertex = [wire.front_vertex(), wire.back_vertex()][end].unwrap();
+            let Some([e0, e1]) = free_end(shell, &wire[k], vertex, &trimmed.cuts) else {
+                continue;
+            };
+            let [v0, v1] = &trimmed.vertices[j];
+            cross[j] = cross_parameters(k, j, end == 1)
+                .and_then(|uv| {
+                    let ends = [
+                        (v0, (uv[0], sides[k].0), &e0),
+                        (v1, (uv[1], sides[k].1), &e1),
+                    ];
+                    free_end_edge(&surfaces[k].to_same_geometry(), ends)
+                })
+                .ok_or_else(|| failed().stage("trim_end_faces"))?;
+            free_ends[end].push(cross[j].clone());
+        }
         if along_wire::has_consumed_edges(&trimmed) {
             terminal_cross = Some(
                 along_wire::trim_consumed_chamfer_ends(
@@ -1460,6 +1425,7 @@ where
                         .iter()
                         .map(ToSameGeometry::to_same_geometry)
                         .collect::<Vec<S>>(),
+                    free_ends,
                     &intersect_exit,
                 )
                 .ok_or_else(|| failed().stage("trim_end_faces"))?,
@@ -1467,6 +1433,9 @@ where
         } else {
             let mut ends: Vec<(usize, Vec<usize>)> = Vec::new();
             for j in [0, n] {
+                if !free_ends[usize::from(j != 0)].is_empty() {
+                    continue;
+                }
                 let vertex = if j == 0 {
                     wire.front_vertex().unwrap()
                 } else {
@@ -1481,18 +1450,7 @@ where
                     })
                     .collect();
                 let [(index, _)] = candidates.as_slice() else {
-                    let k = if j == 0 { 0 } else { n - 1 };
-                    let blend = surfaces[k].to_same_geometry();
-                    let end = free_end(shell, &wire[k], vertex, &trimmed.cuts)
-                        .and_then(|[e0, e1]| {
-                            let uv = cross_parameters(k, j, j != 0)?;
-                            let [v0, v1] = &trimmed.vertices[j];
-                            let end0 = (v0, (uv[0], sides[k].0), &e0);
-                            free_end_edge(&blend, [end0, (v1, (uv[1], sides[k].1), &e1)])
-                        })
-                        .ok_or_else(|| failed().stage("trim_end_faces"))?;
-                    cross[j] = end;
-                    continue;
+                    return Err(failed().stage("trim_end_faces"));
                 };
                 let surface = shell[*index].oriented_surface();
                 let guide = cross[j].curve();

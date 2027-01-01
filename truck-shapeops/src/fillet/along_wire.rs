@@ -37,6 +37,10 @@ impl<C: ParametricCurve3D + BoundedCurve> ParametricCurve for ExtendedSpine<C> {
         let (curve, t, _) = self.station(t);
         curve.subs(t)
     }
+    fn is_resolved(&self, t: f64) -> bool {
+        let (curve, t, _) = self.station(t);
+        curve.is_resolved(t)
+    }
     fn try_subs(&self, t: f64) -> Option<Point3> {
         let (curve, t, _) = self.station(t);
         curve.try_subs(t)
@@ -317,78 +321,11 @@ impl<C: Clone> Cuts<C> {
     }
 }
 
-/// Fillets a tangent-continuous chain of edges of `shell` with `radius`, a function of the wire
-/// parameter `t ∈ [0, n]`, where edge `k` of the `n` edges covers `[k, k + 1]` in its own
-/// parameter scaled to unit length. A constant `f64` is such a function. The rolling ball uses
-/// derivatives of the radius up to second order, so the function must supply them. At the open
-/// ends of a chain the fillet is extended to meet the end faces, and the radius is evaluated a
-/// little beyond `[0, n]`. At closed-chain seams, the guide and radius law continue on the
-/// neighboring chain edge until the contacts meet the side-face seam.
+/// Rounds a tangent-continuous wire as [`super::try_fillet_shell_along_wire`] describes, without
+/// checking the result against holes and other faces.
 ///
-/// `wire` must be continuous and simple, and consecutive edges must share their tangent at the
-/// common vertex. It may be closed. Every edge of the chain must be shared by two faces of the
-/// shell, and at every interior vertex of the chain the faces on each side must either be the
-/// same face or be separated by exactly one edge. An open chain may end at vertices with any
-/// number of faces: the fillet is trimmed against every face between the two side faces, and the
-/// edges between those faces are cut where they meet the fillet. An existing round can serve as
-/// an end face for a miter; tangent junction patches between meeting rounds are not constructed.
-/// A line or conic leaving an open end may extend past that end to meet a contact, if the
-/// supports of the edge contain the extension. So may a seam between two faces of one surface
-/// that leads to the fillet. The curve's `TryInto<Line<Point3>>` conversion must succeed only
-/// for exact lines. Interior seams and closed chains are never extended.
-///
-/// Contact curves must remain regular: rounding the rim where an existing convex cylindrical
-/// fillet meets a perpendicular plane requires a smaller radius. Equal radii collapse one
-/// contact curve to a point and require a spherical corner with different topology; larger
-/// radii fold the offset surface. These cases return `None`. A slightly smaller radius leaves a
-/// contact too short to search beside the rounding of its coordinates, so its fitted face may
-/// miss its own boundary. [`super::fillet_solid_along_wire`] rejects such faces and builds the
-/// collapsed, short and folded contacts between planes and cylinders exactly.
-///
-/// Returns the shell with the faces along the chain trimmed and one fillet face per chain edge
-/// appended, in chain order. The fillet faces share their cross edges, so the blend is tangent
-/// continuous along the chain up to `tol`. Returns `None` if the chain does not satisfy the
-/// conditions above or if a contact curve cannot be found.
-pub fn fillet_along_wire<C, S, R>(
-    shell: &Shell<Point3, C, S>,
-    wire: &Wire<Point3, C>,
-    radius: R,
-    tol: f64,
-) -> Option<Shell<Point3, C, S>>
-where
-    C: FilletedCurve<S> + TryInto<Line<Point3>>,
-    S: FilletedSurface<C>,
-    R: ScalarFunctionD1,
-    PCurve<BSplineCurve<Point2>, S>: ToSameGeometry<C>,
-    IntersectionCurve<C, S, S>: ToSameGeometry<C>,
-    ApproxFilletSurface<S, S>: ToSameGeometry<S>,
-    NurbsCurve<Vector4>: ToSameGeometry<C>,
-{
-    try_fillet_along_wire(shell, wire, radius, tol).ok()
-}
-
-/// Chain fillets with selection, contact, fitting and trimming diagnostics.
-pub fn try_fillet_along_wire<C, S, R>(
-    shell: &Shell<Point3, C, S>,
-    wire: &Wire<Point3, C>,
-    radius: R,
-    tol: f64,
-) -> Result<Shell<Point3, C, S>, Diagnostic>
-where
-    C: FilletedCurve<S> + TryInto<Line<Point3>>,
-    S: FilletedSurface<C>,
-    R: ScalarFunctionD1,
-    PCurve<BSplineCurve<Point2>, S>: ToSameGeometry<C>,
-    IntersectionCurve<C, S, S>: ToSameGeometry<C>,
-    ApproxFilletSurface<S, S>: ToSameGeometry<S>,
-    NurbsCurve<Vector4>: ToSameGeometry<C>,
-{
-    try_fillet_along_wire_or(shell, wire, radius, tol, || None)
-}
-
-/// [`try_fillet_along_wire`] for supports that may have an `exact` construction. It runs at most
-/// once: before fitting a folded contact or one too short to search accurately, or after a failed
-/// construction.
+/// The supports may have an `exact` construction. It runs at most once: before fitting a folded
+/// contact or one too short to search accurately, or after a failed construction.
 pub(super) fn try_fillet_along_wire_or<C, S, R>(
     shell: &Shell<Point3, C, S>,
     wire: &Wire<Point3, C>,
@@ -434,8 +371,8 @@ pub(super) struct Corners<'a, S> {
     pub(super) sphere: &'a dyn Fn(Point3, f64, Vector3) -> S,
 }
 
-/// [`try_fillet_along_wire`] for a chain with corners. Where its edges are not tangent, the rounds
-/// meet in a crease that runs from the common support to the edge leaving the chain.
+/// [`try_fillet_along_wire_or`] for a chain with corners. Where its edges are not tangent, the
+/// rounds meet in a crease that runs from the common support to the edge leaving the chain.
 pub(super) fn fillet_with_corners<C, S, R>(
     shell: &Shell<Point3, C, S>,
     wire: &Wire<Point3, C>,
@@ -1348,11 +1285,15 @@ pub(super) fn has_consumed_edges<C, S>(trimmed: &TrimmedChain<C, S>) -> bool {
 }
 
 /// Split a chamfer termination across the surviving supports of consumed neighbors.
+///
+/// Returns the edges across both ends, from side 0 to side 1. `ends` has those of an end on a free
+/// boundary, where there is no support to follow, and nothing for the others.
 pub(super) fn trim_consumed_chamfer_ends<C, S>(
     shell: &Shell<Point3, C, S>,
     wire: &Wire<Point3, C>,
     trimmed: &mut TrimmedChain<C, S>,
     surfaces: &[S],
+    mut ends: [Vec<Edge<Point3, C>>; 2],
     intersect_exit: impl Fn(&C, &S) -> Option<Option<Point3>>,
 ) -> Option<[Vec<Edge<Point3, C>>; 2]>
 where
@@ -1362,9 +1303,11 @@ where
     IntersectionCurve<C, S, S>: ToSameGeometry<C>,
 {
     let n = wire.len();
-    let mut result = [Vec::new(), Vec::new()];
     let mut bridges: HashMap<usize, Vec<Edge<Point3, C>>> = HashMap::new();
     for (which, j, k) in [(0, 0, 0), (1, n, n - 1)] {
+        if !ends[which].is_empty() {
+            continue;
+        }
         let blend = &surfaces[k];
         let mut endpoints = Vec::new();
         for side in 0..2 {
@@ -1442,9 +1385,11 @@ where
                 } else if (j == 0 && &end == edge.back()) || (j == n && &end == edge.front()) {
                     Some(edge.clone())
                 } else {
-                    let t = edge
-                        .curve()
-                        .search_nearest_parameter(end.point(), None, 100)?;
+                    // `end` is on the edge, so the search needs no second derivative, which is
+                    // meaningless where an imported curve ends in a span of rounding size.
+                    let (curve, point) = (edge.curve(), end.point());
+                    let hint = algo::curve::presearch(&curve, point, curve.range_tuple(), 50);
+                    let t = algo::curve::search_parameter(&curve, point, hint, 100)?;
                     let (front, back) = edge.cut_with_parameter(&end, t)?;
                     Some(if j == 0 { front } else { back })
                 };
@@ -1482,7 +1427,7 @@ where
             } else {
                 edge.clone()
             });
-            result[which].push(edge);
+            ends[which].push(edge);
             if reaches_target {
                 break;
             }
@@ -1490,7 +1435,7 @@ where
             entry = exit?;
             vertex = end;
         }
-        if result[which].last()?.back() != target {
+        if ends[which].last()?.back() != target {
             return None;
         }
     }
@@ -1525,7 +1470,7 @@ where
         }
         trimmed.faces[index] = Face::try_new(loops, shell[index].oriented_surface()).ok()?;
     }
-    Some(result)
+    Some(ends)
 }
 
 fn trim_run_end<C: FilletedCurve<S>, S>(
@@ -2504,6 +2449,65 @@ pub(super) fn intersect_samples(
 mod tests {
     use super::*;
 
+    /// The line from `x0` to `x1` at the parameters from 0 to `end`. It has no point between 0.4
+    /// and 0.7 of them if the leader stands still there.
+    fn segment(
+        [x0, x1]: [f64; 2],
+        end: f64,
+        stop: bool,
+    ) -> IntersectionCurve<BSplineCurve<Point3>, Plane, Plane> {
+        let at = |w: f64| Point3::new(x0 + (x1 - x0) * w, 0., 0.);
+        let middle = if stop { [0.5, 0.5] } else { [0.4, 0.7] };
+        let knots = KnotVec::from([0., 0., 0.4, 0.7, 1., 1.].map(|w| w * end).to_vec());
+        let leader = BSplineCurve::new(knots, [0., middle[0], middle[1], 1.].map(at).to_vec());
+        IntersectionCurve::new(Plane::xy(), Plane::zx(), leader)
+    }
+
+    #[test]
+    fn a_spine_has_the_gaps_of_the_edges_it_continues_on() {
+        // On the spine these gaps are (-0.6, -0.3), (0.4, 0.7) and (1.4, 1.7).
+        let gaps = [-0.6, 0.4, 1.4].map(|from| (from, from + 0.3));
+        for broken in [None, Some(0), Some(1), Some(2)] {
+            let stops = [0, 1, 2].map(|i| broken == Some(i));
+            let spine = ExtendedSpine {
+                current: segment([1., 2.], 1., stops[1]),
+                neighbors: Some([
+                    (segment([0., 1.], 2., stops[0]), 2.),
+                    (segment([2., 3.], 0.5, stops[2]), 0.5),
+                ]),
+            };
+            let gap = broken.map(|i| gaps[i]);
+            let healthy: Vec<_> = (0..29)
+                .map(|i| -0.95 + 0.1 * i as f64)
+                .filter(|&t| gap.is_none_or(|(a, b)| t < a || b < t))
+                .collect();
+            for &t in &healthy {
+                assert!(spine.is_resolved(t));
+                let point = spine.try_subs(t).unwrap();
+                let found = algo::curve::search_parameter(&spine, point, t + 0.01, 100);
+                assert_near!(found.unwrap(), t);
+                let nearest = point + Vector3::unit_z();
+                let found = algo::curve::search_nearest_parameter(&spine, nearest, t + 0.01, 100);
+                assert_near!(found.unwrap(), t);
+            }
+            let Some((a, b)) = gap else {
+                assert_eq!(healthy.len(), 29);
+                continue;
+            };
+            assert_eq!(healthy.len(), 26);
+            for hint in [0.1, 0.5, 0.9].map(|w| a + (b - a) * w) {
+                assert!(!spine.is_resolved(hint) && spine.try_subs(hint).is_none());
+                let point = spine.subs(healthy[0]);
+                for search in [
+                    algo::curve::search_parameter,
+                    algo::curve::search_nearest_parameter,
+                ] {
+                    assert!(search(&spine, point, hint, 100).is_none());
+                }
+            }
+        }
+    }
+
     #[test]
     fn consumed_terminal_walk_rejects_a_twice_crossing_curved_exit() {
         use truck_modeling::{builder, Curve, Surface};
@@ -2575,6 +2579,7 @@ mod tests {
             &vec![selected].into(),
             &mut trimmed,
             &[blend],
+            Default::default(),
             |curve, surface| {
                 let result = modeling::consumed_chamfer_exit(curve, surface);
                 if matches!(curve, Curve::BSplineCurve(_)) && result.is_none() {
