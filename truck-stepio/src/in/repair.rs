@@ -17,7 +17,7 @@
 
 use super::convert::{ref_id, Skipped};
 use super::*;
-use std::fmt;
+use std::{borrow::Cow, fmt};
 use truck_base::{
     cgmath64::control_point::ControlPoint,
     diagnostics::{Code, CodedError},
@@ -28,6 +28,8 @@ use truck_modeling::{Curve as ModelingCurve, Surface as ModelingSurface};
 const SAMPLES: usize = 128;
 /// Residual accepted from a reconstructed point or curve, far below [`TOLERANCE`].
 const RESIDUAL: f64 = TOLERANCE * 1e-2;
+/// Longest step that ends the iteration for a point.
+const LAST_STEP: f64 = RESIDUAL * 1e-2;
 /// Smallest singular value of the unit normals that still determines a point. A smaller one
 /// would amplify the uncertainty of the supports more than twentyfold.
 const TRANSVERSALITY: f64 = 0.05;
@@ -526,7 +528,7 @@ impl<'a> ShellRepair<'a> {
             .iter()
             .filter(|edge| edge.touches(vertex))
             .filter(|edge| {
-                let foot = Locus::Contact(&edge.guide).foot(point, &mut None);
+                let foot = Locus::contact(&edge.guide).foot(point, &mut None);
                 foot.is_some_and(|foot| self.touch(edge, [foot]))
             })
             .collect()
@@ -548,7 +550,7 @@ impl<'a> ShellRepair<'a> {
         faces.sort_unstable();
         faces.dedup();
         let supports = |faces: &[usize]| -> Vec<_> {
-            let support = |&face: &usize| Locus::Support(&self.supports[face]);
+            let support = |&face: &usize| Locus::support(&self.supports[face]);
             faces.iter().map(support).collect()
         };
         let meet = |loci: &[Locus<'_>], plane, start| {
@@ -563,14 +565,14 @@ impl<'a> ShellRepair<'a> {
                 let mut others = faces.clone();
                 others.retain(|face| !contacts.iter().any(|edge| edge.faces.contains(face)));
                 loci = supports(&others);
-                loci.extend(contacts.iter().map(|edge| Locus::Contact(&edge.guide)));
+                loci.extend(contacts.iter().map(|edge| Locus::contact(&edge.guide)));
                 met = meet(&loci, None, point);
             }
         }
         // A point within the tolerance of a contact can be twice as far from the supports.
         let near = |support: Locus<'_>| {
-            let foot = support.foot(point, &mut None);
-            foot.is_some_and(|foot| foot.near(&point))
+            let foot = support.seen_from(point);
+            foot.is_some_and(|foot| foot.near(&ORIGIN))
         };
         if loci.iter().all(|locus| locus.holds(point)) && supports(&faces).into_iter().all(near) {
             return Ok(None);
@@ -833,17 +835,11 @@ impl<'a> ShellRepair<'a> {
 /// at the origin.
 fn includes(surface: &ModelingSurface, curve: &ModelingCurve) -> bool {
     surface.include(curve) || {
-        let center = Matrix4::from_translation(ORIGIN - curve.front());
+        let point = curve.front();
         surface
-            .transformed(center)
-            .include(&curve.transformed(center))
+            .centered(point)
+            .include(&curve.transformed(centering(point)))
     }
-}
-
-fn surface_foot(surface: &ModelingSurface, point: Point3, hint: Option<Uv>) -> Option<Uv> {
-    search_near(surface, point, |surface, point| {
-        surface.search_nearest_parameter(point, hint, 100)
-    })
 }
 
 fn curve_foot(curve: &Curve3D, point: Point3, hint: f64) -> Option<f64> {
@@ -915,14 +911,25 @@ fn unique(curve: &Curve3D, feet: Vec<(f64, f64)>, radius: f64) -> Option<f64> {
 }
 
 /// What a vertex has to lie on.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Locus<'a> {
-    Support(&'a ModelingSurface),
+    Support(Cow<'a, ModelingSurface>),
     /// The imported curve along which two supports touch.
-    Contact(&'a Curve3D),
+    Contact(Cow<'a, Curve3D>),
 }
 
-impl Locus<'_> {
+impl<'a> Locus<'a> {
+    fn support(surface: &'a ModelingSurface) -> Self { Self::Support(Cow::Borrowed(surface)) }
+
+    fn contact(curve: &'a Curve3D) -> Self { Self::Contact(Cow::Borrowed(curve)) }
+
+    fn centered(&self, point: Point3) -> Locus<'static> {
+        match self {
+            Self::Support(surface) => Locus::Support(Cow::Owned(surface.centered(point))),
+            Self::Contact(curve) => Locus::Contact(Cow::Owned(curve.centered(point))),
+        }
+    }
+
     /// The nearest point. Its parameters replace the hint.
     fn foot(&self, point: Point3, hint: &mut Option<Uv>) -> Option<Point3> {
         match self {
@@ -943,6 +950,12 @@ impl Locus<'_> {
                 Some(curve.subs(t))
             }
         }
+    }
+
+    /// The point nearest `point`, relative to it. Far from the origin the difference of their
+    /// coordinates would round by a good part of the limits.
+    fn seen_from(&self, point: Point3) -> Option<Point3> {
+        self.centered(point).foot(ORIGIN, &mut None)
     }
 
     /// The unit normals at the parameters of a foot. A surface has one, and zero in place of the
@@ -969,8 +982,8 @@ impl Locus<'_> {
             Self::Support(_) => RESIDUAL,
             Self::Contact(_) => TOLERANCE,
         };
-        self.foot(point, &mut None)
-            .is_some_and(|foot| foot.distance(point) <= tolerance)
+        self.seen_from(point)
+            .is_some_and(|foot| foot.distance(ORIGIN) <= tolerance)
     }
 }
 
@@ -982,8 +995,28 @@ fn tangent(curve: &Curve3D, t: f64) -> Option<Vector3> {
 }
 
 /// The point nearest `start` where all `loci`, and `plane` when given, meet.
-/// `None` unless their normals determine it.
+/// `None` unless their normals determine it. Like a failed [`search_near`], a failed iteration is
+/// repeated at the origin.
 fn meet(
+    loci: &[Locus<'_>],
+    hints: &mut [Option<Uv>],
+    plane: Option<(Point3, Vector3)>,
+    start: Point3,
+) -> Option<Point3> {
+    // Coordinates this large round by more than that step, so the iteration would not end.
+    let coarse = (start - ORIGIN).magnitude() * f64::EPSILON > LAST_STEP;
+    let found = (!coarse)
+        .then(|| iterate(loci, hints, plane, start))
+        .flatten();
+    found.or_else(|| {
+        let shift = start - ORIGIN;
+        let loci: Vec<_> = loci.iter().map(|locus| locus.centered(start)).collect();
+        let plane = plane.map(|(point, normal)| (point - shift, normal));
+        Some(iterate(&loci, hints, plane, ORIGIN)? + shift)
+    })
+}
+
+fn iterate(
     loci: &[Locus<'_>],
     hints: &mut [Option<Uv>],
     plane: Option<(Point3, Vector3)>,
@@ -1019,7 +1052,7 @@ fn meet(
         }
         let step = matrix.invert()? * rhs;
         point += step;
-        if step.magnitude() <= RESIDUAL * 1e-2 {
+        if step.magnitude() <= LAST_STEP {
             // A contact only lies on its supports within the tolerance, so it is no more exact.
             let contact = |locus: &Locus<'_>| matches!(locus, Locus::Contact(_));
             let accepted = match loci.iter().any(contact) {
@@ -1190,7 +1223,7 @@ impl Crossing<'_> {
         let supports = match self.supports[..] {
             [] => return self.contact(t),
             [support] => return self.foot(support, t),
-            [a, b, ..] => [a, b].map(Locus::Support),
+            [a, b, ..] => [a, b].map(Locus::support),
         };
         let (origin, der, der2) = (self.guide.subs(t), self.guide.der(t), self.guide.der2(t));
         let point = meet(&supports, &mut self.hints, Some((origin, der)), origin)?;
@@ -1486,10 +1519,43 @@ mod tests {
         for (degrees, crosses) in [(90_f64, true), (10., true), (1., false), (0., false)] {
             let (sin, cos) = degrees.to_radians().sin_cos();
             let other = plane(Vector3::new(cos, sin, 0.));
-            let planes = [&floor, &wall, &other].map(Locus::Support);
+            let planes = [&floor, &wall, &other].map(Locus::support);
             let point = meet(&planes, &mut [None; 3], None, start);
             assert_eq!(point.is_some(), crosses, "{degrees}");
             assert!(point.is_none_or(|p| p.distance(ORIGIN) < 1e-10));
+        }
+    }
+
+    /// A support decides at the same distance wherever it is. The plane and the patch below lie
+    /// in `2x + 3y + 6z = 0`, and every coordinate is exact in both places.
+    #[test]
+    fn acceptance_does_not_depend_on_the_position() {
+        let grid = 2_f64.powi(-32);
+        let (u, v) = (Vector3::new(3., -2., 0.), Vector3::new(12., 18., -13.));
+        let normal = Vector3::new(2., 3., 6.) / 7.;
+        for shift in [Vector3::zero(), Vector3::new(1e6, -1.5e6, 5e5)] {
+            let corner = |i: usize, j: usize| ORIGIN + shift + u * i as f64 + v * j as f64;
+            let plane = truck_modeling::Plane::new(corner(0, 0), corner(1, 0), corner(0, 1));
+            let patch = truck_modeling::BSplineSurface::new(
+                (KnotVec::bezier_knot(3), KnotVec::bezier_knot(3)),
+                (0..4)
+                    .map(|i| (0..4).map(|j| corner(i, j)).collect())
+                    .collect(),
+            );
+            let supports = [
+                ModelingSurface::Plane(plane),
+                ModelingSurface::BSplineSurface(patch),
+            ];
+            for i in 0..200 {
+                let s = i as f64 / 200.;
+                let point = u * (3. * s) + v * (1. + s) + normal * (0.9e-8 + 0.2e-8 * s);
+                let point = point.map(|x| (x / grid).round() * grid);
+                let accepted = point.dot(normal).abs() <= RESIDUAL;
+                for support in &supports {
+                    let holds = Locus::support(support).holds(ORIGIN + shift + point);
+                    assert_eq!(holds, accepted, "{i} {shift:?}");
+                }
+            }
         }
     }
 }

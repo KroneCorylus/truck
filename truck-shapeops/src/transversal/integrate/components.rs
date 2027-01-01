@@ -1,8 +1,6 @@
 use super::*;
 use truck_base::diagnostics::{validate_tolerance, Code, Diagnostic};
 
-type PolyShell = Shell<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>;
-
 pub(super) struct BoundaryNesting {
     parent: Vec<Option<usize>>,
     pub inverted: bool,
@@ -98,7 +96,7 @@ pub(super) fn triangulate_boundaries<C: PolylineableCurve, S: MeshableSurface>(
     let mut meshes = Vec::new();
     for (shell_index, shell) in solid.boundaries().iter().enumerate() {
         let mut poly =
-            try_triangulation(shell, tol).map_err(|e| e.operation("boolean").shell(shell_index))?;
+            try_mesh(shell, tol).map_err(|e| e.operation("boolean").shell(shell_index))?;
         meshes.push(poly.to_polygon());
         poly_shell.append(&mut poly);
     }

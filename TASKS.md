@@ -143,7 +143,7 @@ with E.
 [eight additional ones](audits/fillet-chamfer/capture/2026-10-24-nine-case-cohort/REPORT.md),
 `blend/simple/{Q9,R1,R2,R3,R5,R6,U9,V7}`, have a shell and no solid. OCCT gives a valid input
 and result for each. Report them apart from the solid captures and never add the two counts.
-Truck builds 87 of the 96 and 41 pass the
+Truck builds 91 of the 96 and 41 pass the
 [shell comparison](audits/fillet-chamfer/capture/README.md#shells). Names below without a group
 are in `chamfer/`, and `/002` is the second step of a sequence.
 
@@ -153,7 +153,8 @@ are in `chamfer/`, and `/002` is the second step of a sequence.
    by up to 33.2° there where 30° is requested, and its contact is up to 0.034 from the exact one,
    so a correct result will still differ from it. Chamfers also refuse
    [seams on both sides of a vertex](truck-shapeops/tests/oblique_seams.rs) that cross the
-   contacts in different sections. The chains of E7, F1 and A1 have none.
+   contacts in different sections, and seams of two vertices whose sections are within about 1e-6
+   of each other. The chains of E7, F1 and A1 have none.
 2. Let a bevel that continues behind a consumed edge leave the shell across a second free
    boundary there. It fails in `trim_end_faces`. No capture needs it. Keep the refusal in
    `a_bevel_past_a_second_boundary_is_refused` of
@@ -183,26 +184,53 @@ are in `chamfer/`, and `/002` is the second step of a sequence.
      on spline walls.
    - Three rounds of equal radii that bend the same way, and different radii on the two edges that
      follow the first.
-5. Blend the eight shells whose touching faces now import. `{equal_dist,dist_angle}/E6` build and
-   differ from OCCT by 7.4e-3 and 5.2e-3. `dist_dist/E6` fails in `validate_contact` and `*/E9` in
-   `find_contact`. `blend/simple/{R5,R6}` are refused because a joint of their wires turns by just
-   over the limit of 1e-6, which a file with eight digits cannot guarantee. Two inputs stay refused,
-   and the budget of 1e-4 stays. In `blend/simple/Q9` an edge ends 1.944e-4 from a vertex that is
-   exact, so do not move the vertex to share the gap. In `V7` a vertex is 1.936e-3 from one of its
-   faces, and edges are up to 7.9e-3 from theirs.
+5. Blend the last two shells whose touching faces now import. `blend/simple/{R5,R6}` are refused
+   because a joint of their wires turns by just over the limit of 1e-6, which a file with eight
+   digits cannot guarantee. Two inputs stay refused, and the budget of 1e-4 stays. In
+   `blend/simple/Q9` an edge ends 1.944e-4 from a vertex that is exact, so do not move the vertex
+   to share the gap. In `V7` a vertex is 1.936e-3 from one of its faces, and edges are up to 7.9e-3
+   from theirs.
 6. Check chamfers against their definition, as `compare_shells` checks rounds against the ball,
    and find independent references for the results that OCCT gets wrong. OCCT's chords in `*/A7`
    vary from 0.055 to 0.108 where 0.08 is requested, and its rounds miss the rolling ball by 0.084
    in `blend/simple/R2` and by 4.4 in `U9`, where Truck stays within 3e-4. The STEP input of
    `blend/simple/J7` is itself 180 away from the native one. At the consumed end of
    `dist_dist_sequence/B4/003` OCCT's setbacks are off by 7.9e-4 and 8.9e-4 where 0.1 and 0.08 are
-   requested, and Truck's by at most 1.1e-9. These seven stay failed.
-7. Decide how to judge the curve across a free end. Besides the eleven under 4, 19 captures differ
-   from OCCT by 1.0e-3 to 2.4e-2 only there: `dist_angle/{E4,E8}`, `dist_dist/{E4,E8,F1}`,
-   `equal_dist/{E8,F1}`, `dist_angle_sequence/{B1,B1/002,B2/002,B3/002,B3/003,B4/003}`,
-   `dist_dist_sequence/{B1,B1/002,B2,B2/002,B3/003}` and `equal_dist_sequence/B2/002`. The blend
-   does not determine that curve. OCCT scales it with bounds of its approximated surface, and Truck
-   with lengths at the end. They stay failed.
+   requested, and Truck's by at most 1.1e-9. In `*/E6` OCCT's setback on the top face is off by
+   1.04e-2 where 0.1 or 0.2 is requested, and Truck's by at most 2.8e-8. These ten stay failed.
+7. Keep the curve across a free end outside the sections in which both contacts lie on the shell.
+   In nine captures the free boundary cuts back into the bevel there, so part of the bevel between
+   two correct contacts is missing. The boundary is still one loop, and the face has no hole. By
+   samples, the curve reaches past the start of the selected edge and past both contact ends, along
+   the edge, by:
+   - 0.028 in `dist_dist/F1`, where OCCT's reaches 0.017, and 0.017 in `dist_angle/{E8,E9}`, where
+     OCCT's reaches 5e-4 in E9.
+   - 3.7e-3 or 3.8e-3 in `{dist_dist,equal_dist}_complex/B2` and
+     `{dist_dist,equal_dist}_sequence/B2/002`, and 4.2e-4 in `dist_dist_complex/B1` and
+     `dist_dist_sequence/B1/002`. OCCT's stays behind the contact ends.
+
+   The distance within a section is another measure. In the one at the start of `dist_angle/E9`, the
+   midpoint of the line between the contacts is 0.0132 from the trimmed bevel, and the farthest of
+   60 points 0.0149. In OCCT's result they are 3.1e-4 and 4.5e-4 from it.
+
+   The captured rounds were not checked, but rounds are cut back too. Take two flat walls at a right
+   angle whose boundaries run along `z = -0.05 s²` and `z = -0.1 s²`, with `s` the distance from
+   their common edge. The end curve of a round of 0.4 reaches 7.4e-4 past the start of that edge.
+   Fix both, and test the sections next to each end: 24 sections per edge missed `dist_angle/E9`.
+
+   Outside these sections the blend does not determine the curve. OCCT scales it with bounds of its
+   approximated surface, and Truck with lengths at the end. Decide how to judge it there. Besides
+   the eleven under 4, 22 captures differ from OCCT by 1.0e-3 to 2.4e-2 only at this curve:
+   `dist_angle/{E4,E8,E9}`, `dist_dist/{E4,E8,E9,F1}`, `equal_dist/{E8,E9,F1}`,
+   `dist_angle_sequence/{B1,B1/002,B2/002,B3/002,B3/003,B4/003}`,
+   `dist_dist_sequence/{B1,B1/002,B2,B2/002,B3/003}` and `equal_dist_sequence/B2/002`. They stay
+   failed.
+8. Continue a spline surface past a short last knot span, in `truck-geometry`. Beyond its end a
+   `BSplineSurface` is evaluated with the basis of that span, which multiplies rounding by the cube
+   of the distance in spans. If the last span is 1e-4 of the range, a point 5% past the end is off
+   by 1.2e-7 and `search_parameter` does not find it. `try_chamfer_shell_along_wire` refuses wires
+   whose wall ends in a span shorter than about 3e-3. A short span in the edge alone does not
+   matter, and no capture needs more.
 
 ### E. STEP import and export
 
@@ -225,26 +253,25 @@ Owns `truck-stepio` and import code in `truck-modeling`.
   Within 5e-5 they are also flagged as 3.3e-6 off the wall, because OCCT gives them a
   tolerance of 2.8e-6; within 1e-6 they are not. The solid is valid, and the 4 Booleans
   tried on it in OCCT were right.
-- **Import repair.** Repair small faces hundreds of meters from the origin.
-  - With the first placement of `truck-stepio/tests/distant_repair.rs` and 100 times its shift, at
-    230 m, five captures are refused that import up to 23 m: `chamfer/dist_angle_sequence/B2/002`,
-    `chamfer/dist_dist_sequence/{B6/002,C1/004}` and `chamfer/equal_dist_sequence/{B1/002,B2/002}`.
-    At 2.3 km there are 63, and `blend/simple/Q9` is refused for this reason instead of its
-    displacement. `meet` in `repair.rs` stops when a step is shorter than 1e-10, and rounding keeps
-    the steps longer. In an experiment that repeated a failed `meet` at the origin, as
-    `search_near` does, all but the three below were imported, and Q9 was refused for its
-    displacement again. The imported geometry is unchecked.
-  - At 2.3 km the three `chamfer/*/A7` are refused at vertex #122, because the nearest-point search
-    on its torus finds nothing, even at the origin. The cause is open.
-  - Edges whose faces touch along only a part of them are refused when they have to be rebuilt. No
-    capture needs that.
+- **Import repair.** Edges whose faces touch along only a part of them are refused when they
+  have to be rebuilt. No capture needs that.
+- **Revolved surfaces built far from the origin.** Transforming a `RevolutedCurve` in a
+  `Processor` leaves its curve and axis where they are, and the nearest-point search and
+  `include` use their coordinates. Small surfaces therefore fail even after they are moved
+  back. Import `chamfer/dist_angle/A7`, whose torus has radii 2.5 and 1, with the first
+  placement of `truck-stepio/tests/distant_repair.rs` and 10, 100 or 1000 times its shift, and
+  translate it back. The unhinted search then finds 61, 4 and 2 of 68 points on the edges of
+  the torus, and all 68 without the factor. At 1000 times `include` also rejects all four
+  edges. STEP import works around it with `centered_revolution` in
+  `truck-stepio/src/in/mod.rs`, which a fix in `truck-geometry` or `truck-modeling` should
+  replace.
 
 ### F. Discrepancies (30 cases, analysis first)
 
 Produce independent witnesses for the remaining cases and route each fix to the owning
 stream. Use the [historical classification](audits/fillet-chamfer/notes/discrepancies.txt)
 only for cases listed below. Of the 648 captures, 560 have a solid. The full replay of
-2027-01-01, with the changes after 23ad99e6, builds 555 of them and 489 pass the limited
+2027-01-01, with the changes after 576a4cde, builds 555 of them and 489 pass the limited
 comparison. The other 66 are these 30, 35 under streams B (F9, G2, G6, G9, H9, I4, X1, D3, D5),
 C (A2) and G, and `chamfer/dist_angle_sequence/C1/006`, which the next paragraph explains. The
 five failures are the tied corners in stream A.
@@ -397,16 +424,23 @@ accuracy, STEP, modeling or performance failure.
   bound the residual. Samples out of knot order can fail where sorted ones fit.
 - **Nearest parameters on tiny patches.** `search_nearest_parameter` in `truck-geotrait`
   stops at a fixed step size, so it can fail on very small NURBS patches.
-- **Points inside small bodies.** `Triangle::is_crossing` in
-  [in_out_judge.rs](truck-meshalgo/src/analyzers/in_out_judge.rs) skips a triangle when twice its
-  area times the cosine to the ray is below the absolute tolerance of 1e-6. `PolygonMesh::inside`
-  is then wrong near small triangles, in both directions: for about 6% of the points 4e-4 from the
-  faces of `chamfer/dist_angle_sequence/C1/{006,007}`, which are 0.29 long, meshed at 1e-4, and
-  for none once the mesh is 1000 times as large. Booleans sort uncut faces by the same count. From
-  a block of 0.001, `try_subtract` of an enclosed cube of 0.0004 succeeds and removes nothing, and
-  `try_or` counts the cube twice. At 0.003 both are right. Compare the determinant with the size of
-  the triangle instead. The `winding` of
-  [spline_rim_reach.rs](truck-shapeops/tests/spline_rim_reach.rs) is a witness without rays.
+- **Fine meshes of small arcs.** At the same tolerance relative to its radius, an arc of 0.01 gets
+  10 times as many divisions as one of 1, and a sphere 10 times as many triangles: 336 instead of 34
+  for an arc of 1.5 rad at 2.5e-4 of the radius. `circle_arc` in `truck-modeling` leaves the
+  normal axis of the transform at length 1. `linear_scale_bound` in
+  [processor.rs](truck-geometry/src/decorators/processor.rs) includes it, so below a radius of 1 the
+  tolerance is not divided by the radius. Meshing takes almost all the time of
+  Booleans on small spheres. Intersecting one of radius `r` with a box from its center to
+  `(r, r, r)` at `tol = 2.5e-4 * r` takes 0.2 s at `r = 1` and 4.5 s at 0.01. A fix changes the
+  meshes of all arcs below 1, so replay the captured cases.
+- **Mesh tolerances below 1e-6.** `try_triangulation`, `triangulation_with_diagnostics` and
+  `robust_triangulation_with_diagnostics` return a `Result` but panic at a tolerance between 0 and
+  1e-6, like `triangulation`. They must still accept empty solids. Booleans, partitions and sweeps
+  check it themselves, in `try_mesh` of `transversal/integrate/mod.rs`. Look for other callers.
+- **Contacts far from the origin.** Where a segment passes through the edge that two triangles of
+  size 1 share, `extract_interference` and `collide_with` miss it in 3% to 13% of the cases at 1e4
+  to 1e6 from the origin. Their margin around an edge is smaller than the roundoff there.
+  `precise_interference`, which Booleans try first, misses none.
 - **Bore wall ancestry.** Record the source faces of generated analytic bore walls
   in `transversal/integrate/through_hole.rs` so Pieza can avoid geometric matching.
   See `target/nut-rebuild-20261120/summary.txt`.

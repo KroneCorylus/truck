@@ -27,6 +27,38 @@ fn sphere_interference() {
 }
 
 #[test]
+fn small_spheres_cross_in_a_circle() {
+    for size in [1.0, 1e-2, 1e-3, 1e-4] {
+        let sphere = |height: f64| {
+            let center = Point3::new(0.0, 0.0, height * size);
+            common::shapes::sphere(center, size, 50, 50)
+        };
+        for (other, radius) in [(1.4, 0.51_f64.sqrt()), (2.1, 0.0), (0.4, 0.96_f64.sqrt())] {
+            let [a, b] = [sphere(0.0), sphere(other)];
+            let expected = std::f64::consts::TAU * radius * size;
+            let length = |lines: Vec<(Point3, Point3)>| -> f64 {
+                lines.iter().map(|(p, q)| p.distance(*q)).sum()
+            };
+            let precise = length(precise_interference(&a, &b));
+            assert!(
+                (precise - expected).abs() < 0.01 * size,
+                "{precise} at {size}"
+            );
+            // This one takes points up to `TOLERANCE` from a plane as on it.
+            if size >= 1e-2 {
+                let found = length(a.extract_interference(&b));
+                assert!((found - expected).abs() < 0.01 * size, "{found} at {size}");
+            }
+            assert_eq!(
+                a.collide_with(&b).is_some(),
+                radius > 0.0,
+                "{other} at {size}"
+            );
+        }
+    }
+}
+
+#[test]
 fn in_plane() {
     let positions: Vec<_> = (0..300)
         .map(|_| Point3::new(rand::random::<f64>(), 0.0, rand::random::<f64>()))

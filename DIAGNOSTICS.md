@@ -112,6 +112,13 @@ or at `sew_corner_seams`, which has other causes too, if only the seam there nee
 `builder::sweep_along_wire` and `builder::sweep_along_wire_fixed` return
 `TRUCK_MODELING_UNRESOLVED_CURVE` for a gap in the path or the profile that they sample.
 
+Shells are meshed at tolerances of 1e-6 and more. Below that, partitions, Booleans,
+`try_solid_components` and the curved corners of `try_sweep_along_wire` return
+`TRUCK_INVALID_PARAMETER` at `tessellate`, with `tol` as the parameter. Operations on empty solids
+alone and subtractions with an exact solution need no mesh, so they take any positive tolerance. If
+only one of two solids is empty, the other is still meshed. A tolerance that is not finite and
+positive is always `TRUCK_INVALID_TOLERANCE`.
+
 Curves and surfaces answer `is_resolved`, `try_subs`, `try_ders` and `try_parameter_division`.
 `subs`, the derivatives, `normal` and `parameter_division` panic in a gap. `is_resolved` says
 nothing about regularity, such as at a pole.

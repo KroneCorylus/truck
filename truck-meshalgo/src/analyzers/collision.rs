@@ -84,7 +84,7 @@ fn endpoints(
 ) -> impl Iterator<Item = EndPoint> + '_ {
     tris.iter()
         .enumerate()
-        .filter(|(_, tri)| !(tri[1] - tri[0]).cross(tri[2] - tri[0]).so_small())
+        .filter(|(_, tri)| !is_flat(tri))
         .flat_map(move |(i, tri)| EndPoint::from_seg(tri_to_seg(*tri, unit), segnum, i))
 }
 
@@ -105,14 +105,20 @@ fn disjoint_bdbs(bdb0: &BoundingBox<Point3>, bdb1: &BoundingBox<Point3>) -> bool
         || bdb1.max()[2] < bdb0.min()[2]
 }
 
+/// Whether `tri` is too thin to have a plane. If its sides are up to 1 long, that is when its
+/// height is at most `TOLERANCE`.
+fn is_flat(tri: &[Point3; 3]) -> bool {
+    let [a, b, c] = [tri[1] - tri[0], tri[2] - tri[1], tri[0] - tri[2]];
+    let longest2 = a.magnitude2().max(b.magnitude2()).max(c.magnitude2());
+    a.cross(b).magnitude2() <= TOLERANCE2 * longest2.min(1.0)
+}
+
+/// Where `seg` crosses `tri`, which must not be flat.
 fn collide_seg_triangle(seg: [Point3; 2], tri: [Point3; 3], precise: bool) -> Option<Point3> {
     let ab = tri[1] - tri[0];
     let bc = tri[2] - tri[1];
     let ca = tri[0] - tri[2];
     let nor = ab.cross(ca);
-    if nor.so_small() {
-        return None;
-    }
     let ap = seg[0] - tri[0];
     let aq = seg[1] - tri[0];
     let dotapnor = ap.dot(nor);
@@ -124,11 +130,9 @@ fn collide_seg_triangle(seg: [Point3; 2], tri: [Point3; 3], precise: bool) -> Op
         .chain(&tri)
         .map(|p| p.to_vec().magnitude())
         .fold(1.0, f64::max);
-    let tolerance = if precise {
-        64.0 * f64::EPSILON * scale
-    } else {
-        TOLERANCE
-    } * nor.magnitude();
+    let roundoff = 64.0 * f64::EPSILON * scale;
+    let area = nor.magnitude();
+    let tolerance = if precise { roundoff } else { TOLERANCE } * area;
     let h = match (dotapnor.abs() < tolerance, dotaqnor.abs() < tolerance) {
         (true, true) => return None,
         (true, false) => seg[0],
@@ -139,10 +143,14 @@ fn collide_seg_triangle(seg: [Point3; 2], tri: [Point3; 3], precise: bool) -> Op
     // The edge tests scale with the edge length and normal, so allow the same roundoff
     // distance as the plane test. A wider margin joins faces separated by a real gap.
     let margin = |edge: Vector3| {
+        let length = edge.magnitude();
+        // As a margin, `TOLERANCE2` is a distance that grows as the triangle shrinks. Around a
+        // small one the distance itself is at most `TOLERANCE2` or roundoff.
+        let least = TOLERANCE2.min(TOLERANCE2.max(roundoff) * area * length);
         if precise {
-            TOLERANCE2.max(tolerance * edge.magnitude())
+            least.max(tolerance * length)
         } else {
-            TOLERANCE2
+            least
         }
     };
     if f64::signum(ab.cross(nor).dot(h - tri[0]) + margin(ab))
@@ -364,6 +372,98 @@ fn precise_edge_contact_rejects_a_near_miss_at_every_scale() {
         };
         assert!(hits(1.0e-13) && hits(0.0) && hits(-1.0e-14), "{scale}");
         assert!(!hits(-1.0e-13), "{scale}");
+    }
+}
+
+#[test]
+fn small_triangles_cross_within_their_edges() {
+    for scale in [1.0, 1.0e-2, 2.0e-3, 1.0e-3, 1.0e-4] {
+        let p = |x, y, z| Point3::new(x, y, z) * scale;
+        let tri = [p(0., 0., 0.), p(1., 0., 0.), p(0., 1., 0.)];
+        // It stands on y = y0 and crosses the plane of `tri` from x = -1 to 1.
+        let upright = |y: f64| [p(-1., y, -1.), p(1., y, -1.), p(0., y, 1.)];
+        for precise in [false, true] {
+            let cross = |y| collide_triangles_with_precision(tri, upright(y), precise);
+            let (a, b) = cross(0.3).unwrap();
+            assert!(
+                (a.distance(b) - 0.5 * scale).abs() < 1.0e-9 * scale,
+                "{scale}"
+            );
+            // Without `precise`, points up to `TOLERANCE` from a plane lie on it.
+            let gap = if precise {
+                1.0e-6 * scale
+            } else {
+                2.0 * TOLERANCE
+            };
+            assert!(cross(-gap / scale).is_none(), "{scale}");
+            assert!(cross(1.0 + gap / scale).is_none(), "{scale}");
+        }
+    }
+}
+
+#[test]
+fn a_thin_triangle_is_flat_at_every_rotation_or_at_none() {
+    let cut = |base: f64, height: f64, normal: Vector3| {
+        let z = normal.normalize();
+        let x = z.cross(Vector3::new(0.3, -0.5, 0.1)).normalize();
+        let turn = Matrix3::from_cols(x, z.cross(x), z);
+        let mesh = |tri: [[f64; 3]; 3]| {
+            let positions = tri
+                .iter()
+                .map(|p| Point3::from_vec(turn * Vector3::from(*p)))
+                .collect();
+            let attributes = StandardAttributes {
+                positions,
+                ..Default::default()
+            };
+            PolygonMesh::new(attributes, [[0, 1, 2]].into_iter().collect())
+        };
+        let thin = mesh([[0., 0., 0.], [base, 0., 0.], [0.5 * base, height, 0.]]);
+        // It crosses the thin one where that is half as high.
+        let [x, s] = [0.25 * base, base];
+        let across = mesh([[x, -s, -s], [x, s, -s], [x, 0., s]]);
+        [(&thin, &across), (&across, &thin)].map(|(a, b)| {
+            let lines = precise_interference(a, b);
+            lines.iter().map(|(p, q)| p.distance(*q)).sum::<f64>()
+        })
+    };
+    for base in [1.0e-4, 1.0e-3, 1.0e-2, 1.0] {
+        for normal in [[0., 0., 1.], [1., 1., 1.], [0., 1., -1.], [-3., 1., 2.]] {
+            let height = 1.3 * TOLERANCE;
+            for length in cut(base, height, normal.into()) {
+                assert!(
+                    (length - 0.5 * height).abs() < 1.0e-3 * height,
+                    "{length} at {base}, {normal:?}"
+                );
+            }
+            assert_eq!(cut(base, 0.9 * TOLERANCE, normal.into()), [0.0; 2]);
+        }
+    }
+}
+
+#[test]
+fn small_triangles_far_from_the_origin_leave_no_gap_between_them() {
+    for (size, far) in [
+        (1.0e-2, 1.0),
+        (1.0e-3, 1.0e5),
+        (1.0e-2, 1.0e5),
+        (0.1, 1.0e5),
+    ] {
+        let center = Point3::new(far, -0.7 * far, 0.4 * far);
+        for i in 0..1000 {
+            let t = i as f64;
+            let turn = Matrix3::from_angle_x(Rad(t)) * Matrix3::from_angle_y(Rad(0.7 * t));
+            let p = |x: f64, y: f64, z: f64| center + turn * (Vector3::new(x, y, z) * size);
+            let [a, b] = [p(-1., 0., 0.), p(1., 0., 0.)];
+            let fold = [[a, b, p(0., 1., 2.)], [b, a, p(0., -1., 2.)]];
+            // It passes through the edge `ab`.
+            let x = 0.8 * t.sin();
+            let seg = [p(x, -0.3, -1.), p(x, 0.3, 1.)];
+            for precise in [false, true] {
+                let hit = |&tri: &[Point3; 3]| collide_seg_triangle(seg, tri, precise).is_some();
+                assert!(fold.iter().any(hit), "{size} at {far}, {precise}, {i}");
+            }
+        }
     }
 }
 

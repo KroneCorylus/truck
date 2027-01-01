@@ -112,14 +112,16 @@ struct Run {
     boundary: usize,
     /// index in the loop of the first chain edge
     start: usize,
-    /// chain indices in loop order
+    /// how many edges of the loop the contacts replace
+    edges: usize,
+    /// chain indices of the contacts in loop order
     chain: Vec<usize>,
     /// whether the loop edges run along the chain (side 0) or against it (side 1)
     side: usize,
 }
 
 impl Run {
-    fn whole(&self, len: usize) -> bool { self.chain.len() == len }
+    fn whole(&self, len: usize) -> bool { self.edges == len }
     /// Chain vertex index at the loop start and end of this run.
     fn ends(&self, nv: usize) -> (usize, usize) {
         let (first, last) = (self.chain[0], self.chain[self.chain.len() - 1]);
@@ -168,12 +170,14 @@ fn find_runs<C: Clone, S>(
                         return None;
                     }
                     run.chain.push(k);
+                    run.edges += 1;
                 }
                 (Some((k, side)), None) => {
                     current = Some(Run {
                         face: face_idx,
                         boundary: boundary_idx,
                         start: idx,
+                        edges: 1,
                         chain: vec![k],
                         side,
                     });
@@ -1244,6 +1248,7 @@ pub(super) fn trim_closed_chain<C, S>(
     shell: &Shell<Point3, C, S>,
     wire: &Wire<Point3, C>,
     contact_curves: &[[C; 2]],
+    beside: &[[isize; 2]],
     trim: impl Fn(&mut C, &Edge<Point3, C>, bool) -> Option<TrimmedContact<C>>,
 ) -> Option<TrimmedChain<C, S>>
 where
@@ -1251,7 +1256,7 @@ where
     S: FilletedSurface<C>,
 {
     let chain_index = wire.iter().enumerate().map(|(k, e)| (e.id(), k)).collect();
-    let runs = shell
+    let mut runs = shell
         .iter()
         .enumerate()
         .map(|(i, f)| find_runs(i, f, wire, &chain_index))
@@ -1259,6 +1264,24 @@ where
         .into_iter()
         .flatten()
         .collect::<Vec<_>>();
+    let n = wire.len() as isize;
+    for run in &mut runs {
+        // The contacts beside edge `k`, in a closed chain also those counted past its ends.
+        let on_face = |&k: &usize| {
+            let beside =
+                |i: isize| beside[i.rem_euclid(n) as usize][run.side] + i.div_euclid(n) * n;
+            let contacts = (-n..2 * n).filter(|&i| beside(i) == k as isize);
+            let mut contacts: Vec<_> = contacts.map(|i| i.rem_euclid(n) as usize).collect();
+            if run.side == 1 {
+                contacts.reverse();
+            }
+            contacts
+        };
+        run.chain = run.chain.iter().flat_map(on_face).collect();
+        if run.chain.is_empty() {
+            return None;
+        }
+    }
     let trimmed = trim_runs(shell, wire, &runs, contact_curves, true, |_, _| false, trim)?;
     (!wire.is_cyclic() || !has_consumed_edges(&trimmed)).then_some(trimmed)
 }
@@ -1502,13 +1525,14 @@ where
 
     // An edge that leaves the chain and reaches it again is cut at both ends from the face that has
     // no other one, before the face behind it.
-    let enclosed = |run: &&Run| boundaries[run.face][run.boundary].len() == run.chain.len() + 1;
+    let enclosed = |run: &&Run| boundaries[run.face][run.boundary].len() == run.edges + 1;
     let (first, rest): (Vec<_>, Vec<_>) = runs.iter().partition(enclosed);
     for run in first.into_iter().chain(rest) {
         let side = run.side;
         let boundary = &boundaries[run.face][run.boundary];
         let len = boundary.len();
-        let m = run.chain.len();
+        let m = run.edges;
+        let last = run.chain.len() - 1;
         let whole = run.whole(len);
         if !whole && len < m + 1 {
             return None;
@@ -1529,7 +1553,7 @@ where
         if let (true, [Some(start), Some(end)]) = (!whole && len == m + 1, &ends) {
             // The face behind the only other edge has cut it at both ends.
             trim_to_point(&mut curves[0], start.point(), true)?;
-            trim_to_point(&mut curves[m - 1], end.point(), false)?;
+            trim_to_point(&mut curves[last], end.point(), false)?;
             piece_prev = Some(cuts.piece(&boundary[(run.start + len - 1) % len])?);
         } else if !whole && len == m + 1 {
             if ends.iter().any(Option::is_some) {
@@ -1537,7 +1561,7 @@ where
             }
             let adjacent = &boundary[(run.start + len - 1) % len];
             let (before, start) = trim(&mut curves[0], adjacent, true)?;
-            let (_, end) = trim(&mut curves[m - 1], adjacent, false)?;
+            let (_, end) = trim(&mut curves[last], adjacent, false)?;
             let before = before?;
             let middle = if before.front() == &end {
                 before
@@ -1588,12 +1612,12 @@ where
                     if piece.as_ref().is_some_and(|piece| piece.front() != &vertex) {
                         return None;
                     }
-                    trim_to_point(&mut curves[m - 1], vertex.point(), false)?;
+                    trim_to_point(&mut curves[last], vertex.point(), false)?;
                     piece
                 }
                 None => {
                     let (piece, vertex) = trim_run_end(
-                        &mut curves[m - 1],
+                        &mut curves[last],
                         boundary,
                         (run.start + m) % len,
                         false,
@@ -1612,9 +1636,9 @@ where
             });
         }
         // Interior junctions of the run.
-        let junctions = if whole { m } else { m - 1 };
+        let junctions = if whole { last + 1 } else { last };
         for i in 0..junctions {
-            let (c0, c1) = (&curves[i], &curves[(i + 1) % m]);
+            let (c0, c1) = (&curves[i], &curves[(i + 1) % (last + 1)]);
             let p0 = c0.subs(c0.range_tuple().1);
             let p1 = c1.subs(c1.range_tuple().0);
             let j = match side {
@@ -1644,7 +1668,7 @@ where
             };
             cuts.vertices[j][side].clone().unwrap()
         };
-        let mut loop_edges = Vec::with_capacity(m);
+        let mut loop_edges = Vec::with_capacity(curves.len());
         for (i, curve) in curves.into_iter().enumerate() {
             let k = run.chain[i];
             // A collapsing contact can meet one existing vertex with both ends.

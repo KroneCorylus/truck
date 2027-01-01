@@ -29,7 +29,7 @@ fn trim_sweep_corner(
 > {
     let bisector = (incoming + outgoing).normalize();
     let other = (incoming - outgoing).normalize();
-    let [poly0, poly1] = shells.map(|s| try_triangulation(s, tol));
+    let [poly0, poly1] = shells.map(|s| try_mesh(s, tol));
     let (poly0, poly1) = (poly0?, poly1?);
     let DividedBoundaries {
         classes,

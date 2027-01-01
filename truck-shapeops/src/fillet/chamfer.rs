@@ -558,13 +558,11 @@ where
         }
         params
     };
-    let mut joints = Vec::new();
-    if let ContactExtent::Chain(guide, index) = extent {
+    let mut joints = match extent {
         // The guide can change its curvature where it passes on to the next edge.
-        let ends = [a, b].into_iter().zip(guide.edges[index].ends);
-        let inner = ends.filter(|&(t, end)| matches!(end, GuideEnd::Joint(_)) && t0 < t && t < t1);
-        joints.extend(inner.map(|(t, _)| t));
-    }
+        ContactExtent::Chain(guide, index) => guide.vertices(index, (t0, t1)),
+        _ => Vec::new(),
+    };
     let mut params = spread(&joints, count);
     let mut degree = 3;
     if let ContactExtent::Supports {
@@ -734,13 +732,17 @@ pub(super) fn ruled_bevel<C, S>(
 ) -> Option<(BSplineSurface<Point3>, (f64, f64))>
 where
     C: ParametricCurve3D + BoundedCurve,
-    S: ParametricSurface3D + SearchParameter<D2, Point = Point3>,
+    S: ParametricSurface3D
+        + SearchParameter<D2, Point = Point3>
+        + SearchNearestParameter<D2, Point = Point3>,
 {
     let (a, b) = c0.range_tuple();
     let (start, end) = edge.range_tuple();
     let p = edge.subs(((a + b) / 2.).clamp(start, end));
     let normal = |surface: &S| {
-        let (u, v) = surface.search_parameter(p, None, 100)?;
+        // In a chain the edge need not reach the face of its contact.
+        let found = surface.search_parameter(p, None, 100);
+        let (u, v) = found.or_else(|| surface.search_nearest_parameter(p, None, 100))?;
         Some(surface.normal(u, v))
     };
     let outward = normal(surfaces[0])? + normal(surfaces[1])?;
@@ -1199,11 +1201,7 @@ where
         error.message = "The selected wire is not tangent continuous.".into();
         return Err(error);
     }
-    let mut contacts = Vec::new();
-    let mut support_contacts = Vec::new();
-    let mut cap_sides = Vec::new();
-    let mut surfaces = Vec::new();
-    let mut sides = Vec::new();
+    let mut supports = Vec::new();
     for (index, edge) in wire.iter().enumerate() {
         let mut adjacent = [None, None];
         let mut cap_side = None;
@@ -1227,12 +1225,30 @@ where
                 }
             }
         }
-        let [Some(mut s0), Some(mut s1)] = adjacent else {
+        let [Some(s0), Some(s1)] = adjacent else {
             return Err(
                 Diagnostic::new(Code::UnsupportedTopology, operation, "validate_wire")
                     .selection(index),
             );
         };
+        supports.push(([s0, s1], cap_side));
+    }
+    // On each side the edge beside whose face a contact runs, as in `GuideEdge::beside`.
+    let beside: Vec<_> = match extent {
+        ContactExtent::Chain(guide, _) => guide.edges.iter().map(|edge| edge.beside).collect(),
+        _ => (0..wire.len() as isize).map(|index| [index; 2]).collect(),
+    };
+    let mut contacts = Vec::new();
+    let mut support_contacts = Vec::new();
+    let mut cap_sides = Vec::new();
+    let mut surfaces = Vec::new();
+    let mut sides = Vec::new();
+    for (index, edge) in wire.iter().enumerate() {
+        let [mut s0, mut s1] = [0, 1].map(|side| {
+            let beside = beside[index][side].rem_euclid(wire.len() as isize) as usize;
+            supports[beside].0[side].clone()
+        });
+        let cap_side = supports[index].1;
         let mut curve = edge.oriented_curve();
         if let Some(prepared) = continuation {
             curve = prepared.guide.clone();
@@ -1315,7 +1331,7 @@ where
                 .ok_or_else(|| failed().stage("join_contacts").selection(k))?;
         }
     }
-    let mut trimmed = along_wire::trim_closed_chain(shell, wire, &contacts, trim)
+    let mut trimmed = along_wire::trim_closed_chain(shell, wire, &contacts, &beside, trim)
         .ok_or_else(|| failed().stage("trim_faces"))?;
     if continue_contacts {
         for k in 0..wire.len() {

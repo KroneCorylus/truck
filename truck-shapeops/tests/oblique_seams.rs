@@ -71,42 +71,46 @@ struct Fold {
 const TOP: f64 = 5.;
 const WIDTHS: [f64; 2] = [3., 4.];
 
-impl Fold {
-    fn build(&self) -> (Shell, Wire) {
-        let heights: Vec<_> = [&[0.][..], &self.joints, &[TOP]].concat();
-        let n = heights.len() - 1;
-        let axis: Vec<_> = (heights.iter())
-            .map(|&z| builder::vertex(Point3::new(0., 0., z)))
-            .collect();
-        let wire: Wire = axis
-            .windows(2)
-            .map(|v| builder::line(&v[0], &v[1]))
-            .collect();
-        let mut shell = Shell::new();
-        for (side, slope) in self.slopes.into_iter().enumerate() {
-            let out = [Vector3::unit_x(), Vector3::unit_y()][side] * WIDTHS[side];
-            let rows: Vec<_> = match slope {
-                Some(_) => (0..=n).collect(),
-                None => vec![0, n],
-            };
-            let across: Vec<_> = (rows.iter())
-                .map(|&i| {
-                    let rise = slope.filter(|_| 0 < i && i < n).unwrap_or(0.) * WIDTHS[side];
-                    let end = Point3::origin() + out + (heights[i] + rise) * Vector3::unit_z();
-                    builder::line(&axis[i], &builder::vertex(end))
-                })
-                .collect();
-            for (rows, across) in rows.windows(2).zip(across.windows(2)) {
-                let mut boundary: Wire = wire.iter().take(rows[1]).skip(rows[0]).cloned().collect();
-                let outer = builder::line(across[1].back(), across[0].back());
-                boundary.extend([across[1].clone(), outer, across[0].inverse()]);
-                let boundary = [boundary.clone(), boundary.inverse()][side].clone();
-                shell.push(builder::try_attach_plane(&[boundary]).unwrap());
-            }
+/// The walls `y = 0` and `x = 0` above their common edge, which `joints` divide from 0 to `TOP`. A
+/// seam that rises by the slope given for a side and a joint splits the wall on that side there.
+fn folded(joints: &[f64], slope: impl Fn(usize, usize) -> Option<f64>) -> (Shell, Wire) {
+    let heights: Vec<_> = [&[0.][..], joints, &[TOP]].concat();
+    let n = heights.len() - 1;
+    let axis: Vec<_> = (heights.iter())
+        .map(|&z| builder::vertex(Point3::new(0., 0., z)))
+        .collect();
+    let wire: Wire = axis
+        .windows(2)
+        .map(|v| builder::line(&v[0], &v[1]))
+        .collect();
+    let mut shell = Shell::new();
+    for (side, width) in WIDTHS.into_iter().enumerate() {
+        let out = [Vector3::unit_x(), Vector3::unit_y()][side] * width;
+        let rise = |row: usize| match row {
+            0 => Some(0.),
+            row if row == n => Some(0.),
+            row => slope(side, row - 1),
+        };
+        let rows = (0..=n).filter_map(|row| Some((row, rise(row)?)));
+        let across = rows.map(|(row, rise)| {
+            let end = Point3::origin() + out + (heights[row] + rise * width) * Vector3::unit_z();
+            (row, builder::line(&axis[row], &builder::vertex(end)))
+        });
+        for pair in across.collect::<Vec<_>>().windows(2) {
+            let [(from, lower), (to, upper)] = [&pair[0], &pair[1]];
+            let mut boundary: Wire = wire.iter().take(*to).skip(*from).cloned().collect();
+            let outer = builder::line(upper.back(), lower.back());
+            boundary.extend([upper.clone(), outer, lower.inverse()]);
+            let boundary = [boundary.clone(), boundary.inverse()][side].clone();
+            shell.push(builder::try_attach_plane(&[boundary]).unwrap());
         }
-        assert_eq!(shell.shell_condition(), ShellCondition::Oriented);
-        (shell, wire)
     }
+    assert_eq!(shell.shell_condition(), ShellCondition::Oriented);
+    (shell, wire)
+}
+
+impl Fold {
+    fn build(&self) -> (Shell, Wire) { folded(&self.joints, |side, _| self.slopes[side]) }
 
     /// Asserts the exact areas of a chamfer with contacts at the distances `reach`, whose bevels
     /// meet where the seams on `side` are that far from the fold.
@@ -227,6 +231,341 @@ fn seams_on_both_sides_need_a_common_section() {
         let (shell, wire) = fold(slopes).build();
         assert_refused(&shell, &wire, size);
         assert_refused(&shell, &wire.inverse(), size);
+    }
+}
+
+/// Joints with the side of the only seam there and how much it rises.
+type Seams<'a> = &'a [(f64, usize, f64)];
+
+/// Chamfers a fold with these seams and asserts the exact area of every face and which faces meet.
+fn check_order(
+    seams: Seams<'_>,
+    reach: [f64; 2],
+    size: impl Fn(&Shell, [usize; 2]) -> ChamferSize,
+) {
+    let joints: Vec<_> = seams.iter().map(|seam| seam.0).collect();
+    let slope = |side: usize, joint: usize| (seams[joint].1 == side).then_some(seams[joint].2);
+    let (shell, wire) = folded(&joints, slope);
+    // Of the rows on both sides, at a distance from the fold.
+    let rows = |side: usize, x: f64| -> Vec<f64> {
+        let on_side = seams.iter().filter(|seam| seam.1 == side);
+        let inner = on_side.map(|(z, _, slope)| z + slope * x);
+        [0.].into_iter().chain(inner).chain([TOP]).collect()
+    };
+    let crossings = [0, 1].map(|side| rows(side, reach[side]));
+    let mut sections: Vec<_> = crossings.iter().flatten().copied().collect();
+    sections.sort_by(f64::total_cmp);
+    let sections = &sections[1..sections.len() - 1];
+    let firsts = [0, crossings[0].len() - 1];
+    for (wire, order) in [(wire.clone(), [0, 1]), (wire.inverse(), [1, 0])] {
+        let result = try_chamfer_shell_along_wire(&shell, &wire, size(&shell, order), TOL).unwrap();
+        assert_eq!(result.shell_condition(), ShellCondition::Oriented);
+        assert!(result.is_geometric_consistent());
+        assert_eq!(result.extract_boundaries().len(), 1);
+        assert_eq!(result.len(), shell.len() + wire.len());
+        for side in 0..2 {
+            let middle = rows(side, (reach[side] + WIDTHS[side]) / 2.);
+            for (row, z) in middle.windows(2).enumerate() {
+                let expected = (z[1] - z[0]) * (WIDTHS[side] - reach[side]);
+                assert_near(area(&result[firsts[side] + row], TOL), expected, 1e-6);
+            }
+        }
+        let mut bevels = result.iter().skip(shell.len()).collect::<Vec<_>>();
+        if order == [1, 0] {
+            bevels.reverse();
+        }
+        for (bevel, z) in bevels.into_iter().zip(sections.windows(2)) {
+            let width = reach[0].hypot(reach[1]);
+            assert_near(area(bevel, TOL), width * (z[1] - z[0]), 1e-6);
+            assert_eq!(bevel.edge_iter().count(), 4);
+            for side in 0..2 {
+                let middle = (z[0] + z[1]) / 2.;
+                let row = crossings[side].iter().filter(|&&z| z < middle).count() - 1;
+                let wall = &result[firsts[side] + row];
+                let shared = |e: &Edge| wall.edge_iter().any(|f| f.id() == e.id());
+                assert_eq!(bevel.edge_iter().filter(shared).count(), 1);
+            }
+        }
+    }
+}
+
+const ORDERS: [Seams<'static>; 8] = [
+    // In the order of the joints, in the other one, and with the sides exchanged.
+    &[(2.2, 0, 0.6), (2.4, 1, 0.45)],
+    &[(2.2, 0, 0.6), (2.4, 1, -0.45)],
+    &[(2.2, 1, 0.6), (2.4, 0, -0.45)],
+    // One seam is square to the fold.
+    &[(2.2, 0, 0.), (2.4, 1, -0.45)],
+    &[(2.2, 0, 0.6), (2.4, 1, 0.)],
+    // One seam passes two others, and two pass two.
+    &[(2.2, 0, 0.6), (2.3, 0, 0.6), (2.4, 1, -0.45), (3., 1, 0.)],
+    &[
+        (2.2, 0, 0.9),
+        (2.3, 1, -0.45),
+        (2.4, 1, -0.45),
+        (2.5, 1, -0.4),
+    ],
+    &[(2.2, 0, 0.6), (2.3, 1, -0.5), (2.4, 0, 0.6), (2.5, 1, -0.5)],
+];
+
+#[test]
+fn seams_on_different_sides_may_change_places() {
+    let reach = [0.5, 0.8];
+    for seams in ORDERS {
+        check_order(seams, reach, |_, order| {
+            ChamferSize::Chords(reach[order[0]], reach[order[1]])
+        });
+    }
+}
+
+#[test]
+fn an_angle_finds_seams_that_change_places() {
+    let angle = PI / 5.;
+    for seams in ORDERS {
+        for side in 0..2 {
+            let mut reach = [0.6 * angle.tan(); 2];
+            reach[side] = 0.6;
+            check_order(seams, reach, |shell, _| ChamferSize::Angle {
+                reference: shell[[0, shell.len() - 1][side]].id(),
+                distance: 0.6,
+                angle: Rad(angle),
+            });
+        }
+    }
+}
+
+/// Both contacts cross a seam in one section, and no bevel fits between them.
+#[test]
+fn seams_of_two_joints_in_one_section_are_refused() {
+    let (shell, wire) = folded(&[2.2, 2.4], |side, joint| {
+        (side == joint).then_some([0.8, 0.25][side])
+    });
+    let size = |d0, d1| ChamferSize::Chords(d0, d1);
+    assert_refused(&shell, &wire, size(0.5, 0.8));
+    assert_refused(&shell, &wire.inverse(), size(0.8, 0.5));
+    chamfer(&shell, &wire, size(0.4, 0.8));
+}
+
+/// A cylinder of radius [`RADIUS`] over the floor `z = 0`, which has a hole. Upright seams divide
+/// the wall, and the seams of the floor turn by an angle on their way to the hole.
+struct Round {
+    wall: &'static [f64],
+    floor: &'static [(f64, f64)],
+}
+
+impl Round {
+    const HEIGHT: f64 = 3.;
+    const HOLE: f64 = 0.4;
+
+    fn at(radius: f64, angle: f64, z: f64) -> Point3 {
+        Point3::new(radius * angle.cos(), radius * angle.sin(), z)
+    }
+
+    /// The angle half way from each to the next one.
+    fn middles(angles: &[f64]) -> Vec<f64> {
+        let next = angles.iter().skip(1).copied();
+        let next = next.chain([angles[0] + 2. * PI]);
+        angles.iter().zip(next).map(|(a, b)| (a + b) / 2.).collect()
+    }
+
+    fn arcs(angles: &[f64], radius: f64, z: f64) -> Wire {
+        let ends = angles.iter().map(|&a| Self::at(radius, a, z));
+        let ends: Vec<_> = ends.map(builder::vertex).collect();
+        let middles = Self::middles(angles).into_iter().enumerate();
+        let arc = |(i, middle)| {
+            let back = &ends[(i + 1) % ends.len()];
+            builder::circle_arc(&ends[i], back, Self::at(radius, middle, z))
+        };
+        middles.map(arc).collect()
+    }
+
+    /// A circle from each of the angles to the next one.
+    fn circle(angles: &[f64], radius: f64, z: f64) -> Vec<Wire> {
+        let halves = angles.iter().zip(Self::middles(angles));
+        let halves: Vec<_> = halves.flat_map(|(&a, b)| [a, b]).collect();
+        let arcs = Self::arcs(&halves, radius, z);
+        let pair = |i: usize| vec![arcs[2 * i].clone(), arcs[2 * i + 1].clone()].into();
+        (0..angles.len()).map(pair).collect()
+    }
+
+    fn build(&self) -> (Shell, Wire) {
+        let floor: Vec<_> = self.floor.iter().map(|seam| seam.0).collect();
+        let mut joints = [self.wall, &floor].concat();
+        joints.sort_by(f64::total_cmp);
+        joints.dedup();
+        let rim = Self::arcs(&joints, RADIUS, 0.);
+        let top = Self::circle(self.wall, RADIUS, Self::HEIGHT);
+        let hole: Vec<_> = self.floor.iter().map(|seam| seam.0 + seam.1).collect();
+        let hole = Self::circle(&hole, Self::HOLE, 0.);
+        // The rim from seam `i` of a side to the next one.
+        let along = |seams: &[f64], i: usize| -> Wire {
+            let n = joints.len();
+            let place = |angle: f64| joints.iter().position(|&a| a == angle).unwrap();
+            let (from, to) = (place(seams[i]), place(seams[(i + 1) % seams.len()]));
+            let count = (to + n - from - 1) % n + 1;
+            (from..from + count).map(|k| rim[k % n].clone()).collect()
+        };
+        let up = Self::HEIGHT * Vector3::unit_z();
+        let wall: Shell = builder::tsweep(&Self::arcs(self.wall, RADIUS, -up.z), 3. * up);
+        let posts = (0..self.wall.len()).map(|i| {
+            let foot = along(self.wall, i);
+            builder::line(foot[0].front(), top[i][0].front())
+        });
+        let posts: Vec<_> = posts.collect();
+        let mut shell = Shell::new();
+        for (i, post) in posts.iter().enumerate() {
+            let mut boundary = along(self.wall, i);
+            boundary.push_back(posts[(i + 1) % posts.len()].clone());
+            boundary.extend(top[i].inverse());
+            boundary.push_back(post.inverse());
+            shell.push(Face::new(vec![boundary], wall[i].oriented_surface()));
+        }
+        let seams = (0..floor.len()).map(|i| {
+            let foot = along(&floor, i);
+            builder::line(foot[0].front(), hole[i][0].front())
+        });
+        let seams: Vec<_> = seams.collect();
+        for (i, seam) in seams.iter().enumerate() {
+            let mut boundary = along(&floor, i);
+            boundary.push_back(seams[(i + 1) % seams.len()].clone());
+            boundary.extend(hole[i].inverse());
+            boundary.push_back(seam.inverse());
+            shell.push(builder::try_attach_plane(&[boundary.inverse()]).unwrap());
+        }
+        assert_eq!(shell.shell_condition(), ShellCondition::Oriented);
+        assert!(shell.is_geometric_consistent());
+        (shell, rim)
+    }
+
+    /// Asserts the exact sections and areas of a chamfer that is `up` high on the wall and `inside`
+    /// wide on the floor.
+    fn check(&self, result: &Shell, up: f64, inside: f64) {
+        assert_eq!(result.shell_condition(), ShellCondition::Oriented);
+        assert!(result.is_geometric_consistent());
+        assert_eq!(result.extract_boundaries().len(), 2);
+        let radius = RADIUS - inside;
+        let hole: Vec<_> = self.floor.iter().map(|seam| seam.0 + seam.1).collect();
+        // The angle at which each seam of the floor crosses the contact.
+        let crossing = |&(angle, turn): &(f64, f64)| {
+            let (from, to) = (Self::at(RADIUS, 0., 0.), Self::at(Self::HOLE, turn, 0.));
+            let (mut out, mut within) = (0., 1.);
+            for _ in 0..50 {
+                let middle = (out + within) / 2.;
+                match (from + (to - from) * middle).to_vec().magnitude() > radius {
+                    true => out = middle,
+                    false => within = middle,
+                }
+            }
+            let at = from + (to - from) * out;
+            angle + at.y.atan2(at.x)
+        };
+        let floor: Vec<_> = self.floor.iter().map(crossing).collect();
+        let mut sections = [self.wall, &floor].concat();
+        sections.sort_by(f64::total_cmp);
+        sections.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
+        let spans = |angles: &[f64]| -> Vec<f64> {
+            let middles = Self::middles(angles).into_iter().zip(angles);
+            middles
+                .map(|(middle, angle)| 2. * (middle - angle))
+                .collect()
+        };
+        let (walls, floors) = (self.wall.len(), floor.len());
+        assert_eq!(result.len(), walls + floors + sections.len());
+        for (wall, span) in result.iter().zip(spans(self.wall)) {
+            assert_near(area(wall, TOL), span * RADIUS * (Self::HEIGHT - up), 5e-3);
+        }
+        let seam = |i: usize| {
+            let (from, to) = (
+                Self::at(radius, floor[i], 0.),
+                Self::at(Self::HOLE, hole[i], 0.),
+            );
+            from.to_vec().cross(to.to_vec()).z
+        };
+        for (i, (outer, inner)) in spans(&floor).into_iter().zip(spans(&hole)).enumerate() {
+            let arcs = radius * radius * outer - Self::HOLE * Self::HOLE * inner;
+            let expected = (arcs + seam((i + 1) % floors) - seam(i)) / 2.;
+            assert_near(area(&result[walls + i], TOL), expected, 5e-3);
+        }
+        let mut ends_of_bevels = Vec::new();
+        for bevel in &result[walls + floors..] {
+            let surface = bevel.surface();
+            let (Some((a, b)), Some((c, d))) = surface.try_range_tuple() else {
+                panic!("unbounded bevel");
+            };
+            for i in 0..=40 {
+                let u = a + (b - a) * i as f64 / 40.;
+                let mut ends = [surface.subs(u, c), surface.subs(u, d)];
+                ends.sort_by(|p, q| q.z.total_cmp(&p.z));
+                let angle = ends[0].y.atan2(ends[0].x);
+                if i % 40 == 0 {
+                    ends_of_bevels.push((angle + 1.).rem_euclid(2. * PI) - 1.);
+                }
+                assert!(ends[0].distance(Self::at(RADIUS, angle, up)) < 1e-6);
+                assert!(ends[1].distance(Self::at(radius, angle, 0.)) < 1e-6);
+            }
+        }
+        // Each bevel reaches from one section to the next.
+        ends_of_bevels.sort_by(f64::total_cmp);
+        for (angles, section) in ends_of_bevels.chunks(2).zip(&sections) {
+            angles
+                .iter()
+                .for_each(|&angle| assert_near(angle, *section, 1e-6));
+        }
+    }
+}
+
+const ROUNDS: [Round; 5] = [
+    // The seams change places on either side of the first edge, or of a vertex with both.
+    Round {
+        wall: &[0.1, 3.],
+        floor: &[(0., 1.), (3.1, -1.)],
+    },
+    Round {
+        wall: &[0., 3.],
+        floor: &[(0., 0.), (2.9, 1.)],
+    },
+    // One seam passes two others.
+    Round {
+        wall: &[0.1, 3.],
+        floor: &[(0., 1.), (0.05, 1.)],
+    },
+    Round {
+        wall: &[0.05, 0.1],
+        floor: &[(0., 1.), (3., 0.)],
+    },
+    Round {
+        wall: &[0., 1.5, 3., 4.5],
+        floor: &[(0.1, -1.), (1.4, 1.), (3.1, 0.), (4.6, -1.)],
+    },
+];
+
+#[test]
+fn seams_change_places_around_a_closed_rim() {
+    let (up, inside) = (0.3_f64, 0.5_f64);
+    for round in ROUNDS {
+        let (shell, rim) = round.build();
+        let angle = |face: usize, distance, other: f64| ChamferSize::Angle {
+            reference: shell[face].id(),
+            distance,
+            angle: Rad(other.atan2(distance)),
+        };
+        for start in 0..rim.len() {
+            let mut wire = rim.clone();
+            wire.rotate_left(start);
+            for (wire, chords) in [
+                (wire.clone(), ChamferSize::Chords(up, inside)),
+                (wire.inverse(), ChamferSize::Chords(inside, up)),
+            ] {
+                let mut sizes = vec![chords];
+                if start == 0 {
+                    sizes.extend([angle(1, up, inside), angle(round.wall.len(), inside, up)]);
+                }
+                for size in sizes {
+                    let result = try_chamfer_shell_along_wire(&shell, &wire, size, TOL).unwrap();
+                    round.check(&result, up, inside);
+                }
+            }
+        }
     }
 }
 

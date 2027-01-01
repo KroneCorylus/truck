@@ -547,13 +547,32 @@ fn process_boundaries<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
 /// stays below the features of the faces: a `tol` above the radius of a circular edge collapses
 /// each of its arcs to one chord, the mesh degenerates, and the operation returns `None`.
 /// Tightening `tol` only adds triangles and time. `tol` must be finite and positive; invalid
-/// tolerances return `None`. It must also resolve gaps used to classify nested shells.
+/// tolerances return `None`. So does one below `TOLERANCE` where the operation needs a mesh.
+/// It must also resolve gaps used to classify nested shells.
 pub fn and<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     solid0: &Solid<Point3, C, S>,
     solid1: &Solid<Point3, C, S>,
     tol: f64,
 ) -> Option<Solid<Point3, C, S>> {
     try_and(solid0, solid1, tol).ok()
+}
+
+type PolyShell = Shell<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>;
+
+/// Meshes a shell for an operation. A positive tolerance can be too small for the mesher. It is
+/// still a valid one, since empty solids and exact solutions need no mesh.
+fn try_mesh<C: PolylineableCurve, S: MeshableSurface>(
+    shell: &Shell<Point3, C, S>,
+    tol: f64,
+) -> Result<PolyShell, Diagnostic> {
+    if tol < TOLERANCE {
+        let mut error = Diagnostic::new(Code::InvalidParameter, "triangulation", "tessellate")
+            .parameter("tol", tol);
+        error.message =
+            format!("A shell needs a tolerance of at least {TOLERANCE:e} to be meshed.");
+        return Err(error);
+    }
+    try_triangulation(shell, tol)
 }
 
 /// Union of two solids.

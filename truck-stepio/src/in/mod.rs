@@ -2682,19 +2682,78 @@ where
     Ok((u, v))
 }
 
+fn centering(point: Point3) -> Matrix4 { Matrix4::from_translation(Point3::origin() - point) }
+
+/// Geometry that can be moved so that a point is at the origin. Far from it, roundoff disturbs the
+/// searches on small geometry.
+trait Centered: Transformed<Matrix4> {
+    fn centered(&self, point: Point3) -> Self { self.transformed(centering(point)) }
+}
+
+impl Centered for Curve3D {}
+
+impl Centered for Surface {
+    fn centered(&self, point: Point3) -> Self {
+        let revolved = match self {
+            Self::SweptCurve(SweptCurve::RevolutedCurve(surface)) => {
+                centered_revolution(surface, point)
+                    .map(|surface| Self::SweptCurve(SweptCurve::RevolutedCurve(surface)))
+            }
+            _ => None,
+        };
+        revolved.unwrap_or_else(|| self.transformed(centering(point)))
+    }
+}
+
+impl Centered for truck_modeling::Surface {
+    fn centered(&self, point: Point3) -> Self {
+        let revolved = match self {
+            Self::RevolutedCurve(surface) => {
+                centered_revolution(surface, point).map(Self::RevolutedCurve)
+            }
+            _ => None,
+        };
+        revolved.unwrap_or_else(|| self.transformed(centering(point)))
+    }
+}
+
+/// Moves the curve and the axis of a revolved surface. Transforming it would leave them where they
+/// are, and its searches use their coordinates.
+fn centered_revolution<C: Transformed<Matrix4>>(
+    surface: &Processor<RevolutedCurve<C>, Matrix4>,
+    point: Point3,
+) -> Option<Processor<RevolutedCurve<C>, Matrix4>> {
+    let center = centering(surface.transform().invert()?.transform_point(point));
+    let moved = surface.map_ref(|revolved| {
+        RevolutedCurve::by_revolution(
+            revolved.entity_curve().transformed(center),
+            center.transform_point(revolved.origin()),
+            revolved.axis(),
+        )
+    });
+    let back = Matrix4::from_translation(-surface.transform().w.truncate());
+    Some(moved.transformed(back))
+}
+
 /// Runs `search` for `point` on `geometry`, and if it finds nothing, again with `point` moved to
-/// the origin. The searches end when their parameters settle, and far from the origin roundoff
-/// keeps those of small geometry moving.
-fn search_near<G: Transformed<Matrix4>, T>(
+/// the origin.
+fn search_near<G: Centered, T>(
     geometry: &G,
     point: Point3,
     search: impl Fn(&G, Point3) -> Option<T>,
 ) -> Option<T> {
-    search(geometry, point).or_else(|| {
-        let origin = Point3::origin();
-        let moved = geometry.transformed(Matrix4::from_translation(origin - point));
-        search(&moved, origin)
-    })
+    search(geometry, point).or_else(|| search(&geometry.centered(point), Point3::origin()))
+}
+
+/// The parameters of the point of `surface` nearest `point`. Without a hint it is searched at the
+/// origin at once, because roundoff can also lead such a search to another point.
+fn surface_foot<S>(surface: &S, point: Point3, hint: Option<(f64, f64)>) -> Option<(f64, f64)>
+where S: Centered + SearchNearestParameter<D2, Point = Point3> {
+    let search = |surface: &S, point| surface.search_nearest_parameter(point, hint, 100);
+    match hint {
+        Some(_) => search_near(surface, point, search),
+        None => search(&surface.centered(point), Point3::origin()),
+    }
 }
 
 fn trim_bounded_edge<C, P>(
@@ -3033,10 +3092,8 @@ impl EdgeCurve {
             CurveAny::Pcurve(c) => {
                 let surface: Surface = (&c.basis_surface).try_into()?;
                 let locate = |p| {
-                    search_near(&surface, p, |surface, p| {
-                        surface.search_nearest_parameter(p, None, 100)
-                    })
-                    .ok_or_else(|| "the point is not on surface".to_string())
+                    surface_foot(&surface, p, None)
+                        .ok_or_else(|| "the point is not on surface".to_string())
                 };
                 let (u, v) = (locate(p)?, locate(q)?);
                 let curve2d = c

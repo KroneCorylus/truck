@@ -1,5 +1,5 @@
 //! Blends on shells that need not be closed.
-use super::chain_guide::{ChainGuide, GuideEdge, GuideEnd, Supports};
+use super::chain_guide::{continued_from, ChainGuide, GuideEdge, GuideEnd, Supports};
 use super::chamfer::{interpolate, ContactExtent, DistanceMode};
 use super::chamfer_miter::chamfer_spline_network::{self, Size};
 use super::*;
@@ -300,8 +300,10 @@ fn in_order(original: &Shell, mut blended: Shell, places: impl Iterator<Item = u
 /// The ends and the result are those of [`try_fillet_shell_along_wire`], but a contact may also
 /// pass the edge next to an end inside the shell. The chamfer then continues across the faces
 /// behind that edge. Two chamfers meet in the normal section where a contact crosses the seam
-/// between their faces, so the sections of a face can lie on the next edge of the wire. Seams on
-/// both sides of a vertex are only supported if they cross the contacts in one section.
+/// between their faces, so the sections of a face can lie on the next edge of the wire. Where the
+/// contacts reach two seams on different sides in the other order than the wire, the chamfer
+/// between them lies on the face before it on one side and on the face after it on the other. Seams
+/// on both sides of one vertex are only supported if they cross the contacts in one section.
 ///
 /// An open wire may end at a re-entrant corner of a face beside it, which a contact passes without
 /// meeting the edge that leaves the wire there. If a single face closes that end, its surface
@@ -514,11 +516,19 @@ fn chain_guide(
                 .ok_or_else(|| unsampled(operation).selection(index))?;
             *end = GuideEnd::Open(2. * furthest + distance / 2.);
         }
+        let past = |end: GuideEnd, speed: f64| match end {
+            GuideEnd::Open(reach) => reach / speed,
+            GuideEnd::Joint(_) => 0.,
+        };
+        let continued = [0, 1]
+            .map(|i| continued_from(&curve, [a, b][i], past(ends[i], tangents[i].magnitude())));
         edges.push(GuideEdge {
             curve,
+            continued,
             speeds: tangents.map(|tangent| tangent.magnitude()),
             normals,
             ends,
+            beside: [index as isize; 2],
         });
     }
     for k in 0..if open { n - 1 } else { n } {

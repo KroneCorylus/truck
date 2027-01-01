@@ -109,6 +109,43 @@ fn small_spline_edges_trim_far_from_the_origin() {
 }
 
 #[test]
+fn edges_on_small_revolved_surfaces_are_located_far_from_the_origin() {
+    for scale in [0., 1., 1e3] {
+        let center = Point3::new(1000. * scale, -2000. * scale, 500. * scale);
+        let on_torus = |angle: f64, t: f64| {
+            let radius = 0.015 + 0.004 * t.cos();
+            center + Vector3::new(radius * angle.cos(), radius * angle.sin(), 0.004 * t.sin())
+        };
+        let Point3 { x, y, z } = center;
+        let entity = format!(
+            "#1=PCURVE('',#10,#20);
+            #10=SURFACE_OF_REVOLUTION('',#11,#12); #11=CIRCLE('',#13,0.004);
+            #12=AXIS1_PLACEMENT('',#14,#15); #13=AXIS2_PLACEMENT_3D('',#16,#17,#18);
+            #14=CARTESIAN_POINT('',({x},{y},{z})); #15=DIRECTION('',(0.,0.,1.));
+            #16=CARTESIAN_POINT('',({},{y},{z}));
+            #17=DIRECTION('',(0.,-1.,0.)); #18=DIRECTION('',(1.,0.,0.));
+            #20=DEFINITIONAL_REPRESENTATION('',(#21),#22);
+            #21=LINE('',#23,#24); #23=CARTESIAN_POINT('',(0.5,1.));
+            #24=VECTOR('',#25,1.); #25=DIRECTION('',(1.,1.));
+            #22=(GEOMETRIC_REPRESENTATION_CONTEXT(2) PARAMETRIC_REPRESENTATION_CONTEXT()
+            REPRESENTATION_CONTEXT('',''));",
+            x + 0.015
+        );
+        for reversed in [false, true] {
+            let edge = edge(&entity, on_torus(0.5, 1.), on_torus(2.5, 3.), reversed);
+            let curve = edge.parse_curve3d().unwrap();
+            let (a, b) = curve.range_tuple();
+            for i in 0..=32 {
+                let s = i as f64 / 32.;
+                let t = if reversed { 2. - 2. * s } else { 2. * s };
+                let expected = on_torus(0.5 + t, 1. + t);
+                assert!(curve.subs(a + (b - a) * s).distance(expected) < 1e-8);
+            }
+        }
+    }
+}
+
+#[test]
 fn bounded_edges_reject_unmatched_and_reversed_parameter_intervals() {
     let (entity, original) = spline(false);
     for (p, q) in [

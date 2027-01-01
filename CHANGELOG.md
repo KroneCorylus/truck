@@ -6,6 +6,22 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- `try_chamfer_shell_along_wire` chamfers wires whose contacts reach two seams on
+  different sides in the other order than the wire reaches their vertices. The bevel
+  between them lies on the face before it on one side and on the face after it on the
+  other. Such wires were refused in `find_contact`, as in `chamfer/*/E9`. A curve that
+  ends in a knot span of rounding size now continues past that end with the shape before
+  the span. The rounding bent the contacts there, and `chamfer/dist_dist/E6` was refused
+  in `validate_contact`.
+- Booleans and `PolygonMesh::inside` work on small bodies. Triangles whose sides are about
+  1e-3 or shorter were ignored where a ray crosses a mesh and where two meshes meet.
+  Subtracting a cube of 0.0004 from inside a block of 0.001 succeeded and removed nothing,
+  and a union counted both. Larger bodies with fine meshes were sometimes refused with
+  `InvalidOutputTopology`. `signed_crossing_faces` now also counts a ray through an edge or
+  a corner of a closed mesh once, and one that runs within a face of it not at all.
+- Booleans, `try_solid_components`, shell partitions and `try_sweep_along_wire` no longer panic
+  at a tolerance between 0 and 1e-6. Where they need a mesh, which takes at least 1e-6, they
+  return `Code::InvalidParameter` with the parameter `tol`.
 - Chamfer spline rims whose ends earlier bevels cut off at more sizes and angles. The
   contacts continued past the ends by a fixed multiple of the distance. That was too
   short where a bevel leaves the body far from the end of its rim, and so long in other
@@ -36,12 +52,16 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
   too far from the curve of its edge is now `ExceedsBudget` with the distance
   instead of `Ambiguous`.
 - Import and repair small faces and edges of STEP files far from the origin. Rounding
-  there kept the searches for nearest points from settling. A search that finds
-  nothing is now repeated with the point at the origin. At 2.3 m from it, the repair
-  refused 28 captures that import near it, such as `chamfer/*_sequence/C1` and
-  `chamfer/*/E9`. At 23 m, strict import also skipped small edges. An edge without a
-  nearest point on its imported curve is now `Ambiguous` instead of `ExceedsBudget`
-  with an infinite displacement.
+  there kept the searches for nearest points from settling, or led them to another
+  point. Such searches, and the one for the point where faces meet, now run with the
+  point at the origin, also on revolved surfaces. At 2.3 m from it, the repair refused
+  28 captures that import near it, such as `chamfer/*_sequence/C1` and `chamfer/*/E9`,
+  and more of them farther away. From 2.3 m on, strict import skipped edges on small
+  surfaces of revolution, and at 23 m also other small edges. It ended a few edges of
+  loose captures up to 0.3 from their vertices. At 2.3 km the repair left a vertex in
+  place that missed its faces by more than the limit, because the distance was
+  rounded. An edge without a nearest point on its imported curve is now `Ambiguous`
+  instead of `ExceedsBudget` with an infinite displacement.
 - Refuse to blend a solid or shell with a hole on the wrong side of its boundary,
   such as one that runs the same way round as the outer loop. Fillets and
   chamfers of solids and along wires of shells return `InvalidInputTopology` at

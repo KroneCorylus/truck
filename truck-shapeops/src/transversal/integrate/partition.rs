@@ -24,8 +24,6 @@ pub struct ShellPartition<C, S> {
     pub ancestry: HashMap<FaceID<S>, FaceOrigin<S>>,
 }
 
-type PolyShell = Shell<Point3, PolylineCurve<Point3>, Option<PolygonMesh>>;
-
 fn triangulate<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
     shell: &Shell<Point3, C, S>,
     tol: f64,
@@ -46,7 +44,7 @@ fn triangulate<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             "validate_input",
         ));
     }
-    try_triangulation(shell, tol)
+    try_mesh(shell, tol)
 }
 
 fn separation_error() -> Diagnostic {

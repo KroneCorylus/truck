@@ -232,6 +232,65 @@ fn an_end_out_of_plane_continues_the_boundary_smoothly() {
     }
 }
 
+/// A floor whose free edges lean outward, the wall below its edge along `curve`, and that edge.
+fn leaning(curve: &BSplineCurve<Point3>) -> (Shell, Wire) {
+    let [a, b] = [curve.front(), curve.back()];
+    let far = [Point3::new(-2., a.y, a.z), Point3::new(-2., b.y - 1.5, b.z)];
+    let [a, b, d, c] = [a, b, far[0], far[1]].map(builder::vertex);
+    let edge = Edge::new(&a, &b, curve.clone().into());
+    let floor: Wire = vec![
+        builder::line(&a, &d),
+        builder::line(&d, &c),
+        builder::line(&c, &b),
+        edge.inverse(),
+    ]
+    .into();
+    let shell: Shell = vec![
+        builder::try_attach_plane(&[floor]).unwrap(),
+        builder::tsweep(&edge, -2. * Vector3::unit_z()),
+    ]
+    .into();
+    (shell, vec![edge].into())
+}
+
+/// Splitting the curve of the edge near its end does not move it, but rounding the poles of a short
+/// span leaves it with large higher derivatives.
+#[test]
+fn a_last_span_of_rounding_size_does_not_bend_the_contacts() {
+    let poles = [(0.57, -0.38), (0.61, -1.63), (0.42, -2.81), (0.35, -3.99)];
+    let poles = poles.map(|(x, y)| Point3::new(x, y, 3.7));
+    let curve = BSplineCurve::new(KnotVec::bezier_knot(3), poles.to_vec());
+    let bevel = |span: Option<f64>| {
+        let (shell, wire) = leaning(&curve);
+        if let Some(span) = span {
+            let mut curve = curve.clone();
+            for _ in 0..3 {
+                curve.add_knot(1. - span);
+            }
+            curve.control_point_mut(5).z += 4. * f64::EPSILON;
+            wire[0].set_curve(curve.into());
+        }
+        let size = ChamferSize::Chords(0.3, 0.2);
+        let result = try_chamfer_shell_along_wire(&shell, &wire, size, TOL).unwrap();
+        check(&shell, &result, &wire).remove(0)
+    };
+    let smooth = bevel(None);
+    for span in [1e-2, 1e-4, 1.6e-6, 3e-7] {
+        let split = bevel(Some(span));
+        for (split, smooth) in split.edge_iter().zip(smooth.edge_iter()) {
+            let (split, smooth) = (split.oriented_curve(), smooth.oriented_curve());
+            let [(a, b), (c, d)] = [split.range_tuple(), smooth.range_tuple()];
+            for i in 0..=16 {
+                let w = i as f64 / 16.;
+                let point = split.subs(a + (b - a) * w);
+                let near = smooth.search_nearest_parameter(point, c + (d - c) * w, 100);
+                let gap = near.map(|t| smooth.subs(t).distance(point));
+                assert!(gap.is_some_and(|gap| gap < 1e-6), "{span:e}: {gap:?}");
+            }
+        }
+    }
+}
+
 /// A ring with a cylinder on its inner edge, which is returned too.
 fn rim() -> (Shell, Wire) {
     let points = [(3., 0.), (2., 0.), (2., 2.)].map(|(x, z)| Point3::new(x, 0., z));
