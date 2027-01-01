@@ -2682,12 +2682,33 @@ where
     Ok((u, v))
 }
 
-fn trim_bounded_edge<C, P>(mut curve: C, p: P, q: P) -> Result<C, StepConvertingError>
+/// Runs `search` for `point` on `geometry`, and if it finds nothing, again with `point` moved to
+/// the origin. The searches end when their parameters settle, and far from the origin roundoff
+/// keeps those of small geometry moving.
+fn search_near<G: Transformed<Matrix4>, T>(
+    geometry: &G,
+    point: Point3,
+    search: impl Fn(&G, Point3) -> Option<T>,
+) -> Option<T> {
+    search(geometry, point).or_else(|| {
+        let origin = Point3::origin();
+        let moved = geometry.transformed(Matrix4::from_translation(origin - point));
+        search(&moved, origin)
+    })
+}
+
+fn trim_bounded_edge<C, P>(
+    mut curve: C,
+    p: P,
+    q: P,
+    locate: impl Fn(&C, P) -> Option<f64>,
+) -> Result<C, StepConvertingError>
 where
-    C: Cut<Point = P> + SearchParameter<D1, Point = P>,
-    P: Copy + Tolerance + std::fmt::Debug, {
+    C: Cut<Point = P>,
+    P: Copy + Tolerance + std::fmt::Debug,
+{
     if !curve.front().near(&p) {
-        let u = curve.search_parameter(p, None, 100).ok_or_else(|| {
+        let u = locate(&curve, p).ok_or_else(|| {
             format!(
                 "cannot locate bounded edge start: vertex {p:?}, front {:?}, back {:?}",
                 curve.front(),
@@ -2702,7 +2723,7 @@ where
     }
     if !curve.back().near(&q) {
         // A polyline cut changes its parameterization; locate the end on the retained part.
-        let v = curve.search_parameter(q, None, 100).ok_or_else(|| {
+        let v = locate(&curve, q).ok_or_else(|| {
             format!(
                 "cannot locate bounded edge end: vertex {q:?}, front {:?}, back {:?}",
                 curve.front(),
@@ -2741,7 +2762,9 @@ fn trim_spatial_edge(
             .into_iter()
             .take(8)
             .filter_map(|(_, hint)| {
-                truck_geotrait::algo::curve::search_nearest_parameter(curve, point, hint, 100)
+                search_near(curve, point, |curve, point| {
+                    truck_geotrait::algo::curve::search_nearest_parameter(curve, point, hint, 100)
+                })
             })
             .filter(|t| {
                 t.is_finite() && *t >= a && *t <= b && curve.subs(*t).distance(point) <= tolerance
@@ -2797,7 +2820,10 @@ impl EdgeCurve {
                 let q = line.projection(q);
                 Curve2D::Line(Line(p, q))
             }
-            CurveAny::BoundedCurve(b) => trim_bounded_edge(b.as_ref().try_into()?, p, q)?,
+            CurveAny::BoundedCurve(b) => {
+                let locate = |curve: &Curve2D, p| curve.search_parameter(p, None, 100);
+                trim_bounded_edge(b.as_ref().try_into()?, p, q, locate)?
+            }
             CurveAny::Conic(curve) => match curve.as_ref() {
                 Conic::Circle(circle) => {
                     let mat =
@@ -2914,7 +2940,10 @@ impl EdgeCurve {
             CurveAny::Line(_) => Curve3D::Line(Line(p, q)),
             CurveAny::BoundedCurve(b) => {
                 if tolerance <= TOLERANCE {
-                    trim_bounded_edge(b.as_ref().try_into()?, p, q)?
+                    let locate = |curve: &Curve3D, p| {
+                        search_near(curve, p, |curve, p| curve.search_parameter(p, None, 100))
+                    };
+                    trim_bounded_edge(b.as_ref().try_into()?, p, q, locate)?
                 } else {
                     trim_spatial_edge(b.as_ref().try_into()?, p, q, tolerance)?
                 }
@@ -3003,12 +3032,13 @@ impl EdgeCurve {
             },
             CurveAny::Pcurve(c) => {
                 let surface: Surface = (&c.basis_surface).try_into()?;
-                let u = surface
-                    .search_nearest_parameter(p, None, 100)
-                    .ok_or_else(|| "the point is not on surface".to_string())?;
-                let v = surface
-                    .search_nearest_parameter(q, None, 100)
-                    .ok_or_else(|| "the point is not on surface".to_string())?;
+                let locate = |p| {
+                    search_near(&surface, p, |surface, p| {
+                        surface.search_nearest_parameter(p, None, 100)
+                    })
+                    .ok_or_else(|| "the point is not on surface".to_string())
+                };
+                let (u, v) = (locate(p)?, locate(q)?);
                 let curve2d = c
                     .reference_to_curve
                     .representation_item

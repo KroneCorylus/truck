@@ -228,10 +228,10 @@ with several boundaries. If these disagree about the side of the face, for examp
 runs the same way round as the outer loop, it returns `TRUCK_INVALID_INPUT_TOPOLOGY` at
 `validate_trims` with the index of the face. In a solid this covers every shell, including
 cavities that the blend does not touch, and the error has the index of the shell. Errors in the
-selection come first. Meshes of shells and of compressed shells leave such a face out. Two cases
-are not refused: boundaries that are inverted together on a periodic surface, such as both rims
-of a cylinder, which bound the rest of that surface, and faces with a boundary that cannot be
-followed on its surface.
+selection come first. Meshes of shells and of compressed shells leave such a face out. Two rims of
+a cylinder, cone or sphere with the face beyond them also disagree, as nothing closes it there. On
+a torus they bound the rest of the surface, which is accepted. A face with a boundary that cannot
+be followed on its surface is not refused.
 
 A chamfer that trims a planar face returns `TRUCK_PROJECTION_FAILED` at `sample_boundary` when
 an intersection curve in the boundary has no point at some parameter. So does

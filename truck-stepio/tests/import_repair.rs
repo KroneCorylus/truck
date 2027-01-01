@@ -323,8 +323,14 @@ fn cube() -> Solid {
 
 #[test]
 fn displaced_corners_return_to_their_planes_in_any_placement() {
-    for (scale, angle) in [(1., 0.), (0.05, 0.73), (100., 2.1)] {
-        let placement = Matrix4::from_translation(Vector3::new(1., -2., 3.))
+    let placements = [
+        (1., 0., 1.),
+        (0.05, 0.73, 1.),
+        (100., 2.1, 1.),
+        (0.05, 0.73, 600.),
+    ];
+    for (scale, angle, shift) in placements {
+        let placement = Matrix4::from_translation(Vector3::new(1., -2., 3.) * shift)
             * Matrix4::from_axis_angle(Vector3::new(1., 2., 3.).normalize(), Rad(angle))
             * Matrix4::from_scale(scale);
         let exact = builder::transformed(&cube(), placement).compress();

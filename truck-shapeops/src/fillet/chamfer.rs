@@ -171,7 +171,7 @@ fn unwrap_contact<S: ParametricSurface3D>(
     }
 }
 
-fn contact_pair<S>(
+pub(super) fn contact_pair<S>(
     surfaces: [&S; 2],
     section @ (point, _): (Point3, Vector3),
     (d0, d1): (f64, f64),
@@ -269,9 +269,8 @@ pub(super) struct Joints {
 pub(super) enum ContactExtent<'a> {
     Bounded,
     Cap,
-    Supports(&'a [f64]),
     /// Follows both supports for a known length past each end of the edge.
-    Corners {
+    Supports {
         knots: &'a [f64],
         /// If given, the contacts are fitted separately between the joints instead of as one
         /// smooth curve.
@@ -283,15 +282,13 @@ pub(super) enum ContactExtent<'a> {
 }
 
 impl ContactExtent<'_> {
-    pub(super) fn follows_supports(self) -> bool {
-        matches!(self, Self::Supports(_) | Self::Corners { .. })
-    }
+    pub(super) fn follows_supports(self) -> bool { matches!(self, Self::Supports { .. }) }
 }
 
 /// Outside a trimmed spline, intersect both supports with a plane normal to
-/// the endpoint tangent. The tangent line only locates the plane. Between corners `seeds`
-/// returns the station's support parameters, which start the search at the next one.
-fn station<C, S>(
+/// the endpoint tangent. The tangent line only locates the plane. There `seeds` returns the
+/// station's support parameters, which start the search at the next one.
+pub(super) fn station<C, S>(
     edge: &C,
     [s0, s1]: [&S; 2],
     t: f64,
@@ -331,9 +328,7 @@ where
         Some(locate(s1, seeds[1])?),
         100,
     )?;
-    if matches!(extent, ContactExtent::Corners { .. }) {
-        *seeds = [Some(uv0.into()), Some(uv1.into())];
-    }
+    *seeds = [Some(uv0.into()), Some(uv1.into())];
     let tangent = s0.normal(uv0.x, uv0.y).cross(s1.normal(uv1.x, uv1.y));
     let alignment = direction.dot(tangent);
     if !alignment.is_finite()
@@ -485,24 +480,18 @@ where
             return Some(end);
         }
         let speed = edge.der(end).magnitude();
-        let distance = match mode {
-            DistanceMode::NormalSectionAngle { radians, .. } if extent.follows_supports() => {
-                distances.0 * radians.tan().max(1.)
-            }
-            _ => distances.0.max(distances.1),
-        };
         if !speed.is_finite() || speed <= 0. {
             return None;
         }
         let length = match extent {
-            ContactExtent::Corners { reach, .. } => reach[usize::from(sign > 0.)],
+            ContactExtent::Supports { reach, .. } => reach[usize::from(sign > 0.)],
             ContactExtent::Chain(guide, index) => {
                 match guide.edges[index].ends[usize::from(sign > 0.)] {
                     GuideEnd::Open(reach) => reach,
                     GuideEnd::Joint(t) => return Some(t),
                 }
             }
-            _ => 2. * distance,
+            _ => 2. * distances.0.max(distances.1),
         };
         let delta = sign * length / speed;
         if !delta.is_finite() || !(end + delta).is_finite() {
@@ -578,7 +567,7 @@ where
     }
     let mut params = spread(&joints, count);
     let mut degree = 3;
-    if let ContactExtent::Corners {
+    if let ContactExtent::Supports {
         knots,
         joints: Some(at_most_c1),
         ..
@@ -614,7 +603,7 @@ where
         if params.len() > budget {
             return None;
         }
-    } else if let ContactExtent::Supports(knots) | ContactExtent::Corners { knots, .. } = extent {
+    } else if let ContactExtent::Supports { knots, .. } = extent {
         *params.last_mut()? = t1;
         // Anchor each change of span so a short span cannot escape validation.
         if knots.len() > 2 {
@@ -1475,8 +1464,9 @@ where
                 let surface = shell[*index].oriented_surface();
                 let guide = cross[j].curve();
                 let (a, b) = guide.range_tuple();
-                if (0..=16).any(|i| {
-                    let point = guide.subs(a + (b - a) * i as f64 / 16.);
+                // As many points as the check of the finished face, or it may refuse this edge.
+                if (0..=32).any(|i| {
+                    let point = guide.subs(a + (b - a) * i as f64 / 32.);
                     surface.search_parameter(point, None, 100).is_none()
                 }) {
                     let k = if j == 0 { 0 } else { n - 1 };

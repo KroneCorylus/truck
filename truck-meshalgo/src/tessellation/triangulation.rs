@@ -12,6 +12,7 @@ use std::f64::consts::FRAC_1_SQRT_2;
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 
+mod bent_cut;
 mod trims;
 pub use trims::boundaries_agree;
 
@@ -932,7 +933,10 @@ impl PolyBoundary {
                         }
                     }
                     if !polar_seam {
-                        *ranges[axis] = cut.choose(*ranges[axis], &[&curve])?;
+                        let Some(range) = cut.choose(*ranges[axis], &[&curve]) else {
+                            return Self::cut_open(closed, vec![curve], surface, tol);
+                        };
+                        *ranges[axis] = range;
                     }
                     is_cut[axis] = true;
                     cut.apply(&mut closed, *ranges[axis]);
@@ -956,18 +960,7 @@ impl PolyBoundary {
                     let y = (y, surface.try_subs(y.x, y.y)?).into();
                     let vec0 = polyline_on_surface(surface, q, y, tol)?;
                     let vec1 = polyline_on_surface(surface, y, x, tol)?;
-                    let vec2 = if polar_seam {
-                        // Both copies of a periodic seam need identical spatial samples.
-                        vec0.iter()
-                            .rev()
-                            .map(|point| SurfacePoint {
-                                uv: point.uv + (p.uv - q.uv),
-                                point: point.point,
-                            })
-                            .collect()
-                    } else {
-                        polyline_on_surface(surface, x, p, tol)?
-                    };
+                    let vec2 = opposite_side(surface, &vec0, (x, p), tol)?;
                     closed.push(connect_edges([vec0, vec1, vec2, curve]));
                 }
             }
@@ -982,7 +975,10 @@ impl PolyBoundary {
                 let axis = (0..2).find(|&axis| runs(axis));
                 if let Some((axis, range)) = axis.and_then(|i| Some((i, ranges[i].as_mut()?))) {
                     let cut = trims::Cut::new(&closed, axis, periods[axis]);
-                    *range = cut.choose(*range, &[&curve0, &curve1])?;
+                    let Some(chosen) = cut.choose(*range, &[&curve0, &curve1]) else {
+                        return Self::cut_open(closed, vec![curve0, curve1], surface, tol);
+                    };
+                    *range = chosen;
                     is_cut[axis] = true;
                     cut.apply(&mut closed, *range);
                     normalize_range(&mut curve0, axis, *range);
@@ -1004,10 +1000,12 @@ impl PolyBoundary {
                 }
                 let ((p0, p1), (q0, q1)) = (end_pts(&curve0), end_pts(&curve1));
                 let vec0 = polyline_on_surface(surface, p1, q0, tol)?;
-                let vec1 = polyline_on_surface(surface, q1, p0, tol)?;
+                let vec1 = opposite_side(surface, &vec0, (q1, p0), tol)?;
                 closed.push(connect_edges([curve0, vec0, curve1, vec1]));
             }
-            _ => {}
+            0 => {}
+            // More than two rims leave several bands that nothing connects.
+            _ => return None,
         }
         trims::move_holes_inside(&mut closed, periods);
         // A collapsed trim needs finer shared edges, not the full surface domain.
@@ -1022,7 +1020,10 @@ impl PolyBoundary {
                 for (axis, range) in [&mut *urange, &mut *vrange].into_iter().enumerate() {
                     if !is_cut[axis] {
                         let cut = trims::Cut::new(&closed, axis, periods[axis]);
-                        *range = cut.choose(*range, &[])?;
+                        let Some(chosen) = cut.choose(*range, &[]) else {
+                            return Self::cut_open(closed, Vec::new(), surface, tol);
+                        };
+                        *range = chosen;
                         cut.apply(&mut closed, *range);
                     }
                 }
@@ -1035,12 +1036,27 @@ impl PolyBoundary {
                 ];
                 let vec0 = polyline_on_surface(surface, p[0], p[1], tol)?;
                 let vec1 = polyline_on_surface(surface, p[1], p[2], tol)?;
-                let vec2 = polyline_on_surface(surface, p[2], p[3], tol)?;
-                let vec3 = polyline_on_surface(surface, p[3], p[0], tol)?;
+                let vec2 = opposite_side(surface, &vec0, (p[2], p[3]), tol)?;
+                let vec3 = opposite_side(surface, &vec1, (p[3], p[0]), tol)?;
                 closed.push(connect_edges([vec0, vec1, vec2, vec3]));
             }
         }
         Some(Self::from_loops(subdivide_poles(closed, surface, tol)?))
+    }
+
+    /// Cuts the surface open between its holes, where every straight cut meets one.
+    fn cut_open(
+        closed: Vec<Vec<SurfacePoint>>,
+        open: Vec<Vec<SurfacePoint>>,
+        surface: &impl PreMeshableSurface,
+        tol: f64,
+    ) -> Option<Self> {
+        let boundary = bent_cut::join_boundaries(closed, open, surface, tol)?;
+        Some(Self::from_loops(subdivide_poles(
+            vec![boundary],
+            surface,
+            tol,
+        )?))
     }
 
     fn from_loops(loops: Vec<Vec<SurfacePoint>>) -> Self {
@@ -1567,6 +1583,28 @@ fn polyline_on_surface(
         *last = q;
     }
     Some(points)
+}
+
+/// The line from `p` to `q` across from `side`. Both copies of a periodic seam need the same
+/// samples, so this one is `side` in reverse if it lies whole periods away.
+fn opposite_side(
+    surface: impl PreMeshableSurface,
+    side: &[SurfacePoint],
+    (p, q): (SurfacePoint, SurfacePoint),
+    tol: f64,
+) -> Option<Vec<SurfacePoint>> {
+    let (first, last) = side.first().zip(side.last())?;
+    let shift = p.uv - last.uv;
+    let periods = [surface.u_period(), surface.v_period()];
+    let whole = |axis: usize| periods[axis].map_or(0., |p| (shift[axis] / p).round() * p);
+    let whole = Vector2::new(whole(0), whole(1));
+    let near = |a: Vector2, b: Vector2| (a - b).magnitude() < 1.0e-3;
+    if whole == Vector2::zero() || !near(shift, whole) || !near(q.uv - first.uv, whole) {
+        return polyline_on_surface(surface, p, q, tol);
+    }
+    let side = side.iter().rev();
+    let side = side.map(|point| (point.uv + shift, point.point).into());
+    Some(side.collect())
 }
 
 #[test]

@@ -370,7 +370,7 @@ fn bevel(
     let fit = |joints| {
         let extent = match &chain {
             Some(chain) => ContactExtent::Chain(chain, 0),
-            None => ContactExtent::Corners {
+            None => ContactExtent::Supports {
                 knots: &knots,
                 joints,
                 reach,

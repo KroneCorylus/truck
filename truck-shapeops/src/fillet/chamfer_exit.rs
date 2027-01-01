@@ -140,13 +140,19 @@ pub(in crate::fillet) fn crossing(curve: &Curve, blend: &Surface) -> Option<Opti
         on_blend.then_some(Vector3::new(t, u, v))
     });
     let mut boxes = vec![(Vector3::zero(), Vector3::from_value(1.), 0)];
-    let mut root: Option<f64> = None;
+    // The crossing and a box without any other one.
+    let mut root: Option<(f64, [Vector3; 2])> = None;
     let mut budget = 2048;
     while let Some((lo, hi, depth)) = boxes.pop() {
         if budget == 0 || depth > 33 {
             return None;
         }
         budget -= 1;
+        let part = [lo, hi];
+        // The parts overlap, so a root on the cut between two of them is inside both.
+        let margin = (hi - lo) / 16.;
+        let lo = (lo - margin).map(|x| x.max(0.));
+        let hi = (hi + margin).map(|x| x.min(1.));
         let mid = (lo + hi) * 0.5;
         let r = (hi - lo) * 0.5;
         let f = curve.subs(mid.x) - s.subs(mid.y, mid.z);
@@ -221,7 +227,10 @@ pub(in crate::fillet) fn crossing(curve: &Curve, blend: &Surface) -> Option<Opti
                 let gap = (Matrix3::identity() - limits).invert()? * offset.map(f64::abs);
                 let speed = ct.iter().map(|d| d.magnitude()).fold(0., f64::max);
                 if gap.x * speed <= TOLERANCE {
-                    if root.replace(at.x).is_some_and(|t| t != at.x) {
+                    if root
+                        .replace((at.x, [lo, hi]))
+                        .is_some_and(|(t, _)| t != at.x)
+                    {
                         return None;
                     }
                     continue;
@@ -237,25 +246,29 @@ pub(in crate::fillet) fn crossing(curve: &Curve, blend: &Surface) -> Option<Opti
                     100,
                 )?;
                 let at = Vector3::new(t, u, v);
-                if (0..3).any(|i| !(lo[i]..=hi[i]).contains(&at[i])) || root.is_some() {
+                let inside =
+                    |[lo, hi]: [Vector3; 2]| (0..3).all(|i| (lo[i]..=hi[i]).contains(&at[i]));
+                if !inside([lo, hi]) || root.is_some_and(|(_, found)| !inside(found)) {
                     return None;
                 }
                 if !curve.subs(t).near(&s.subs(u, v)) {
                     return None;
                 }
-                root = Some(t);
+                root.get_or_insert((t, [lo, hi]));
                 continue;
             }
         }
+        let [lo, hi] = part;
         let j = depth % 3;
+        let cut = (lo[j] + hi[j]) / 2.;
         let mut left = hi;
         let mut right = lo;
-        left[j] = mid[j];
-        right[j] = mid[j];
+        left[j] = cut;
+        right[j] = cut;
         boxes.push((lo, left, depth + 1));
         boxes.push((right, hi, depth + 1));
     }
-    Some(root.map(|t| curve.subs(t)))
+    Some(root.map(|(t, _)| curve.subs(t)))
 }
 
 #[cfg(test)]
@@ -319,6 +332,27 @@ mod tests {
         // A second crossing at 0.01, and a start that only touches the blend.
         assert!(crossing(&parabola([0., -0.005, 0.99]), &blend).is_none());
         assert!(crossing(&parabola([0., 0., 1.]), &blend).is_none());
+    }
+
+    #[test]
+    fn a_crossing_on_the_cut_between_two_boxes_is_found() {
+        // z = (x - root) * (x + 0.3) is too curved for the first box to isolate the root.
+        for root in [0.5, 0.25, 0.75, 0.375, 0.4375, 0.453125, 0.3, 0.6] {
+            let z = [
+                -0.3 * root,
+                0.5 * (0.3 - root) - 0.3 * root,
+                1.3 * (1. - root),
+            ];
+            let points = (0..3).map(|i| Point3::new(i as f64 / 2., 0.5, z[i]));
+            let curve = BSplineCurve::new(KnotVec::bezier_knot(2), points.collect());
+            for curve in [curve.clone(), curve.inverse()] {
+                let p = crossing(&curve.into(), &rectangle(1., (0., 1.)));
+                assert!(
+                    p.unwrap().unwrap().near(&Point3::new(root, 0.5, 0.)),
+                    "{root}"
+                );
+            }
+        }
     }
 
     fn knots(degree: usize, (a, b): (f64, f64)) -> KnotVec {

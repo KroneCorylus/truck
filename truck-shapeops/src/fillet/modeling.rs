@@ -1921,8 +1921,29 @@ fn chamfer_solid_wire(
             if error.stage != "trim_faces" || solid.boundaries().len() != 1 {
                 return Err(error);
             }
-            let knots = spline_rim_knots(&solid.boundaries()[index], wire).ok_or(error)?;
-            build(ContactExtent::Supports(&knots))
+            let shell = &solid.boundaries()[index];
+            let knots = spline_rim_knots(shell, wire).ok_or(error)?;
+            let reach = super::contact_reach::contact_reach(shell, &wire[0], (d0, d1), mode)
+                .ok_or_else(|| {
+                    Diagnostic::new(Code::BlendConstructionFailed, operation, "find_contact")
+                })?;
+            let build = |margin: f64| {
+                build(ContactExtent::Supports {
+                    knots: &knots,
+                    joints: None,
+                    reach: reach.map(|length| length + margin * d0.max(d1)),
+                })
+            };
+            let mut result = build(0.25);
+            // The bevel crosses the edges between its end faces further out than its contacts
+            // leave their supports. A spline support may fold there, so go no further than needed.
+            for margin in [0.5, 1., 2., 4.] {
+                if !matches!(&result, Err(error) if error.stage == "trim_end_faces") {
+                    break;
+                }
+                result = build(margin).or(result);
+            }
+            result
         })
         .map_err(|e| e.operation(operation).shell(index))?;
     let shell: Option<Shell> = shell

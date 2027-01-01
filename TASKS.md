@@ -31,25 +31,6 @@ rejected there. Preserve the `chosen>2`, `unequal_triangle_relations` and A6 pre
    crosses the C1 joints of a large split bevel can still fail in `find_contact`. Cover
    supports with many spline spans and fillets beside the bevels. The failed C1 comparison
    is a separate question for stream G.
-   Valid changes to two captures that build also fail: `chamfer/dist_angle_sequence/C1/007`
-   (distance 0.01, 60 degrees) and `C1/008` (0.008, 60 degrees). To reproduce, copy the
-   `.input.json` and `.input.step` of the capture, change `distance` or `angle_degrees` in
-   `selection`, and run `replay_occt_blend PREFIX`.
-   - Build 007 at distance 0.009 (fails in `construct_blend`) and at 54 degrees (`find_contact`),
-     and 008 at 54 degrees (`trim_faces`). Both contacts lie on their faces along the whole edge,
-     and OCCT builds a valid solid for each.
-   - The cause is the fixed length `2 d max(1, tan angle)` by which `fit_contact_curves` extends
-     the contacts past the edge when it follows the supports. 008 needs 0.0275 and gets 0.0220.
-     007 needs at most 0.0078 and gets 0.0312 and 0.0275. From 0.0199 on, the section of its
-     extended face splits, and samples reach a part that is not connected to the edge. No multiple
-     of `d` suits both, so extend until the contacts have crossed their end edges.
-   - Keep refusing 007 at 66 degrees: the bevel misses the other face along the last 5% of the
-     edge. The limit at distance 0.01 is 65.28 degrees. 65 degrees is valid and has to build, but
-     fails in `trim_faces` now.
-   - 007 at 59 degrees fails in `trim_faces` for another reason, still unknown. Its contacts are
-     right and end before the split.
-   - Test neighbouring settings as well. The failures of 007 are scattered: 0.0088 and 0.01 build,
-     0.0085 and 0.0095 do not.
 2. Extend C2 to elliptic procedural fillers and independently varying slopes
    (quartics). See `target/c2-unequal-validation-20261105/`.
 3. **Clearance limits.** No failing case is known. The generic shell functions, which have
@@ -222,12 +203,6 @@ are in `chamfer/`, and `/002` is the second step of a sequence.
    `dist_dist_sequence/{B1,B1/002,B2,B2/002,B3/003}` and `equal_dist_sequence/B2/002`. The blend
    does not determine that curve. OCCT scales it with bounds of its approximated surface, and Truck
    with lengths at the end. They stay failed.
-8. Tell which side of a face its boundaries mean where the rule of `boundaries_agree` cannot.
-   - Both rims of a cylinder band can be inverted together. They then bound the rest of the surface,
-     which is a valid face on a torus. The mesh of such a cylinder band is wrong and not refused.
-   - A periodic face whose holes leave no straight way from rim to rim has no mesh. Cut it along a
-     bent line. An example is a tube with twelve holes of angle 0.7 in two staggered rows that
-     overlap.
 
 ### E. STEP import and export
 
@@ -250,28 +225,39 @@ Owns `truck-stepio` and import code in `truck-modeling`.
   Within 5e-5 they are also flagged as 3.3e-6 off the wall, because OCCT gives them a
   tolerance of 2.8e-6; within 1e-6 they are not. The solid is valid, and the 4 Booleans
   tried on it in OCCT were right.
-- **Import repair.** Repair small faces far from the origin. At 2.3 m from it, 28 captures are
-  refused that import near it: the 21 solids `chamfer/*_sequence/C1/{002..008}` and the shells
-  `chamfer/*/E9`, `chamfer/dist_angle_sequence/{B3/003,B4/003,B5/002}` and
-  `chamfer/dist_dist_sequence/B3/003`. Nearest-point searches stop only when the parameter changes
-  by less than 1e-12, which rounding prevents on small faces. The seven shells import with a search
-  that stops by distance; what else the solids need is open. Edges whose faces touch along only a
-  part of them are also refused when they have to be rebuilt. No capture needs that.
+- **Import repair.** Repair small faces hundreds of meters from the origin.
+  - With the first placement of `truck-stepio/tests/distant_repair.rs` and 100 times its shift, at
+    230 m, five captures are refused that import up to 23 m: `chamfer/dist_angle_sequence/B2/002`,
+    `chamfer/dist_dist_sequence/{B6/002,C1/004}` and `chamfer/equal_dist_sequence/{B1/002,B2/002}`.
+    At 2.3 km there are 63, and `blend/simple/Q9` is refused for this reason instead of its
+    displacement. `meet` in `repair.rs` stops when a step is shorter than 1e-10, and rounding keeps
+    the steps longer. In an experiment that repeated a failed `meet` at the origin, as
+    `search_near` does, all but the three below were imported, and Q9 was refused for its
+    displacement again. The imported geometry is unchecked.
+  - At 2.3 km the three `chamfer/*/A7` are refused at vertex #122, because the nearest-point search
+    on its torus finds nothing, even at the origin. The cause is open.
+  - Edges whose faces touch along only a part of them are refused when they have to be rebuilt. No
+    capture needs that.
 
 ### F. Discrepancies (30 cases, analysis first)
 
 Produce independent witnesses for the remaining cases and route each fix to the owning
 stream. Use the [historical classification](audits/fillet-chamfer/notes/discrepancies.txt)
 only for cases listed below. Of the 648 captures, 560 have a solid. The full replay of
-2027-01-01, with the changes after f12d90a3, builds 555 of them and 490 pass the limited
-comparison. The other 65 are these 30 and 35 under streams B (F9, G2, G6, G9, H9, I4, X1, D3,
-D5), C (A2) and G. The five failures are the tied corners in stream A.
+2027-01-01, with the changes after 23ad99e6, builds 555 of them and 489 pass the limited
+comparison. The other 66 are these 30, 35 under streams B (F9, G2, G6, G9, H9, I4, X1, D3, D5),
+C (A2) and G, and `chamfer/dist_angle_sequence/C1/006`, which the next paragraph explains. The
+five failures are the tied corners in stream A.
 
 OCCT's classifier can keep a sample that lies off the trimmed face when it falls exactly on
 the edge of the chart. Check a failing sample against the actual trim first. The shell
 `chamfer/equal_dist/A1` fails only by such a sample, 0.0138 outside the trim of its face. Inside
 the trim, 10,830 separate samples each way differ by at most 2.4e-4. It counts among the 96
-shells of stream D, not among these 30, and stays failed.
+shells of stream D, not among these 30, and stays failed. The solid
+`chamfer/dist_angle_sequence/C1/006` also fails only by such a sample, a corner of its chart
+0.0012 outside the trim. It passed until Truck continued the contacts of its bevel further, which
+moved that corner. Inside the trims, 5,290 samples on Truck's faces and 4,711 on OCCT's are within
+4.0e-5 of the other result, as before, and both results fit the request. It stays failed too.
 
 The limit of the comparison is absolute, so a pass says little about a small blend. For chamfers
 the [size check](audits/fillet-chamfer/capture/README.md#chamfer-sizes) measures both results
@@ -411,6 +397,16 @@ accuracy, STEP, modeling or performance failure.
   bound the residual. Samples out of knot order can fail where sorted ones fit.
 - **Nearest parameters on tiny patches.** `search_nearest_parameter` in `truck-geotrait`
   stops at a fixed step size, so it can fail on very small NURBS patches.
+- **Points inside small bodies.** `Triangle::is_crossing` in
+  [in_out_judge.rs](truck-meshalgo/src/analyzers/in_out_judge.rs) skips a triangle when twice its
+  area times the cosine to the ray is below the absolute tolerance of 1e-6. `PolygonMesh::inside`
+  is then wrong near small triangles, in both directions: for about 6% of the points 4e-4 from the
+  faces of `chamfer/dist_angle_sequence/C1/{006,007}`, which are 0.29 long, meshed at 1e-4, and
+  for none once the mesh is 1000 times as large. Booleans sort uncut faces by the same count. From
+  a block of 0.001, `try_subtract` of an enclosed cube of 0.0004 succeeds and removes nothing, and
+  `try_or` counts the cube twice. At 0.003 both are right. Compare the determinant with the size of
+  the triangle instead. The `winding` of
+  [spline_rim_reach.rs](truck-shapeops/tests/spline_rim_reach.rs) is a witness without rays.
 - **Bore wall ancestry.** Record the source faces of generated analytic bore walls
   in `transversal/integrate/through_hole.rs` so Pieza can avoid geometric matching.
   See `target/nut-rebuild-20261120/summary.txt`.

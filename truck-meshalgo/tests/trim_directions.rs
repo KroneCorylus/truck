@@ -1,76 +1,12 @@
 //! Faces with several boundaries on flat, periodic and polar surfaces. The areas are closed form.
 
+#[path = "common/trimmed_faces.rs"]
+mod trimmed_faces;
+
 use std::f64::consts::{PI, TAU};
+use trimmed_faces::*;
 use truck_meshalgo::prelude::*;
 use truck_modeling::*;
-
-const TOL: f64 = 0.002;
-
-/// Corners of a loop in the parameters of a surface, with the face on the left.
-type Loop = Vec<(f64, f64)>;
-
-/// Puts a loop given by angle and height into the parameters of a surface.
-type Place = fn(Loop) -> Loop;
-
-fn rectangle(u: (f64, f64), v: (f64, f64)) -> Loop {
-    vec![(u.0, v.0), (u.1, v.0), (u.1, v.1), (u.0, v.1)]
-}
-
-fn reversed(mut points: Loop) -> Loop {
-    points.reverse();
-    points
-}
-
-/// A face whose edges are straight in the parameters of `surface`.
-fn face(surface: &Surface, loops: &[Loop]) -> Face {
-    let wire = |corners: &Loop| -> Wire {
-        let point = |i: usize| surface.subs(corners[i].0, corners[i].1);
-        // The end of a rim is its first vertex one period on.
-        let is_rim = point(0).near(&point(corners.len() - 1));
-        let count = corners.len() - usize::from(is_rim);
-        let vertices: Vec<_> = (0..count).map(|i| builder::vertex(point(i))).collect();
-        let edge = |i: usize| {
-            let ends = [corners[i], corners[(i + 1) % corners.len()]];
-            let line = BSplineCurve::new(
-                KnotVec::bezier_knot(1),
-                ends.map(|(u, v)| Point2::new(u, v)).to_vec(),
-            );
-            let curve = PCurve::new(line, surface.clone()).to_same_geometry();
-            Edge::new(&vertices[i], &vertices[(i + 1) % count], curve)
-        };
-        (0..count).map(edge).collect()
-    };
-    Face::new(loops.iter().map(wire).collect(), surface.clone())
-}
-
-fn mesh_area(mesh: &PolygonMesh) -> f64 {
-    let areas = mesh.faces().triangle_iter().map(|triangle| {
-        let [a, b, c] = triangle.map(|v| mesh.positions()[v.pos]);
-        (b - a).cross(c - a).magnitude() / 2.
-    });
-    areas.sum()
-}
-
-/// The areas of every kind of mesh of `face`.
-fn mesh_areas(face: &Face) -> [(&'static str, Option<f64>); 4] {
-    let shell: Shell = vec![face.clone()].into();
-    let compressed = shell.compress();
-    [
-        ("shell", shell.triangulation(TOL)[0].surface()),
-        ("robust shell", shell.robust_triangulation(TOL)[0].surface()),
-        (
-            "compressed",
-            compressed.triangulation(TOL).faces[0].surface.clone(),
-        ),
-        (
-            "robust compressed",
-            compressed.robust_triangulation(TOL).faces[0]
-                .surface
-                .clone(),
-        ),
-    ]
-    .map(|(name, mesh)| (name, mesh.map(|mesh| mesh_area(&mesh))))
-}
 
 #[track_caller]
 fn assert_area(surface: &Surface, loops: &[Loop], expected: f64) {
@@ -93,31 +29,6 @@ fn assert_refused(surface: &Surface, loops: &[Loop]) {
         for (name, area) in mesh_areas(&face) {
             assert_eq!(area, None, "{name}: {loops:?}");
         }
-    }
-}
-
-fn revolved(curve: Curve) -> Surface {
-    let surface = RevolutedCurve::by_revolution(curve, Point3::origin(), Vector3::unit_z());
-    Surface::RevolutedCurve(Processor::new(surface))
-}
-
-/// An arc of the unit circle around `center` in the xz plane.
-fn upright_arc(center: f64, range: (f64, f64)) -> Curve {
-    let upright =
-        Matrix4::from_translation(center * Vector3::unit_x()) * Matrix4::from_angle_x(Rad(PI / 2.));
-    let arc = TrimmedCurve::new(UnitCircle::new(), range);
-    Curve::Conic(Processor::new(arc).transformed(upright))
-}
-
-/// Swaps the parameters for a surface of revolution, whose angle is the second one.
-fn turned(points: Loop) -> Loop { reversed(points.into_iter().map(|(u, v)| (v, u)).collect()) }
-
-/// A boundary all the way around at the height `v`, with the face above or below it.
-fn rim(v: f64, face_above: bool) -> Loop {
-    let rim = (0..=4).map(|i| (TAU * i as f64 / 4., v)).collect();
-    match face_above {
-        true => rim,
-        false => reversed(rim),
     }
 }
 
@@ -237,6 +148,73 @@ fn holes_around_a_torus() {
             }
         }
     }
+}
+
+/// Rims with the face beyond them bound one only where the surface closes.
+#[test]
+fn faces_beyond_their_rims() {
+    let circle = TrimmedCurve::new(UnitCircle::new(), (0., TAU));
+    let circle = Curve::Conic(Processor::new(circle));
+    let extruded = ExtrudedCurve::by_extrusion(circle, 4. * Vector3::unit_z());
+    let line = |x: f64, z: f64| Line(Point3::new(1., 0., 0.), Point3::new(x, 0., z));
+    let surfaces: [(Surface, Place); 4] = [
+        (extruded.into(), |points| points),
+        (revolved(Curve::Line(line(1., 4.))), turned),
+        (revolved(Curve::Line(line(3., 4.))), turned),
+        (revolved(Curve::Line(line(3., 0.))), turned),
+    ];
+    for (surface, place) in surfaces {
+        let inverted = [rim(0.1, false), rim(0.9, true)].map(place);
+        assert_refused(&surface, &inverted);
+        let [low, high] = inverted.clone();
+        assert_refused(&surface, &[high, low]);
+        // Some of the rest is cut out, or part of the band between the rims is added to it.
+        let hole = |v: (f64, f64)| place(reversed(rectangle((1., 2.), v)));
+        assert_refused(&surface, &[&inverted[..], &[hole((0.95, 0.99))]].concat());
+        let island = place(rectangle((1., 2.), (0.4, 0.6)));
+        assert_refused(&surface, &[&inverted[..], &[island]].concat());
+        // Nothing but holes, or a rim without an end.
+        assert_refused(&surface, &[hole((0.2, 0.4)), hole((0.5, 0.7))]);
+        let single = [
+            hole((0.2, 0.4)),
+            place(rim(0.1, true)),
+            place(rim(0.9, false)),
+        ];
+        for boundary in single {
+            for (name, area) in mesh_areas(&face(&surface, std::slice::from_ref(&boundary))) {
+                assert_eq!(area, None, "{name}: {boundary:?}");
+            }
+        }
+        // Two bands are no face, because nothing connects them.
+        let bands = [(0.1, true), (0.3, false), (0.5, true), (0.9, false)];
+        let bands = bands.map(|(v, above)| place(rim(v, above)));
+        for (name, area) in mesh_areas(&face(&surface, &bands)) {
+            assert_eq!(area, None, "{name}: two bands");
+        }
+    }
+
+    let latitudes = [(0.2, false), (0.7, true)].map(|(v, above)| turned(rim(v, above)));
+    let sphere = revolved(upright_arc(0., (-PI / 2., PI / 2.)));
+    // Two caps are no face, because nothing connects them.
+    assert_refused(&sphere, &latitudes);
+
+    let strip = |from: f64, to: f64| TAU * (3. * (to - from) + to.sin() - from.sin());
+    let (from, to) = (TAU * 0.2, TAU * 0.7);
+    let rest = strip(to, from + TAU);
+    let torus = revolved(upright_arc(3., (0., TAU)));
+    let rims = [rim(from, false), rim(to, true)].map(turned);
+    assert_area(&torus, &rims, rest);
+    // The profile closes, but its curve has no period.
+    let square = [(4., 0.), (4., 1.), (2., 1.), (2., 0.), (4., 0.)];
+    let square = square.map(|(x, z)| Point3::new(x, 0., z)).to_vec();
+    let square = Curve::BSplineCurve(BSplineCurve::new(KnotVec::uniform_knot(1, 4), square));
+    let rims = [rim(0.125, false), rim(0.625, true)].map(turned);
+    // Half of the two upright sides, and the lower of the two flat ones.
+    assert_area(
+        &revolved(square),
+        &rims,
+        TAU * (4. * 0.5 + 2. * 0.5 + 3. * 2.),
+    );
 }
 
 /// The origin of the parameters does not change which side a hole lies on.

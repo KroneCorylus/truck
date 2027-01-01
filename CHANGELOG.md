@@ -6,6 +6,16 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Chamfer spline rims whose ends earlier bevels cut off at more sizes and angles. The
+  contacts continued past the ends by a fixed multiple of the distance. That was too
+  short where a bevel leaves the body far from the end of its rim, and so long in other
+  cases that the extended face folded. They now continue until both have left their
+  faces, and further only if an edge between two end faces needs it. Changing the size of
+  `chamfer/dist_angle_sequence/C1/007` or `C1/008` slightly used to fail in
+  `construct_blend`, `find_contact` or `trim_faces`. An angle that the other face cannot
+  reach is still refused, in `find_contact`. The chamfer no longer fails where such an
+  end crosses an edge exactly at a midpoint of the search for it, or where the end edge
+  is at the tolerance from the end face.
 - Keep the radius of `try_line_arc_line` between nearly parallel lines. It was off by
   more than the tolerance for lines a few millionths of a radian from parallel.
 - Add `try_chamfer_shell_edges` and `try_fillet_shell_edges` for edges of a shell
@@ -25,17 +35,32 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
   the contact. This imports `chamfer/*/{E6,E9}` and `blend/simple/{R5,R6}`. A vertex
   too far from the curve of its edge is now `ExceedsBudget` with the distance
   instead of `Ambiguous`.
+- Import and repair small faces and edges of STEP files far from the origin. Rounding
+  there kept the searches for nearest points from settling. A search that finds
+  nothing is now repeated with the point at the origin. At 2.3 m from it, the repair
+  refused 28 captures that import near it, such as `chamfer/*_sequence/C1` and
+  `chamfer/*/E9`. At 23 m, strict import also skipped small edges. An edge without a
+  nearest point on its imported curve is now `Ambiguous` instead of `ExceedsBudget`
+  with an infinite displacement.
 - Refuse to blend a solid or shell with a hole on the wrong side of its boundary,
   such as one that runs the same way round as the outer loop. Fillets and
   chamfers of solids and along wires of shells return `InvalidInputTopology` at
   `validate_trims`. They used to keep the hole, and a mesh then covered it.
   Meshes of shells and compressed shells now leave such a face out.
-  `tessellation::boundaries_agree` is the check.
+  `tessellation::boundaries_agree` is the check. It also refuses a face that lies
+  beyond the two rims of a cylinder, cone or sphere instead of between them. On a
+  torus that is the rest of the surface, and stays valid. Meshes also leave out a
+  cylinder with only one rim, which they continued to the end of its surface, and a
+  face with more than two rims, which they all ignored.
 - Mesh holes of cylinders, cones, tori and other periodic surfaces wherever they
   lie. A hole across the seam, or beyond it as seen from the middle of the face,
   was covered in part or as a whole. So was a hole in a band of a torus through
-  both seams. A face is now left out if its holes leave no straight way through
-  from rim to rim; the mesh used to cover some of them.
+  both seams. If holes leave no straight way through from rim to rim, such as
+  staggered rows that overlap, the surface is now cut along a bent line between
+  them. The mesh used to cover some of them.
+- Close the mesh along the seam of a periodic face. Its two sides could get
+  different samples, for example on a torus with one hole. The seam could also run
+  through the corner of a hole close to it.
 - Chamfer edges that end on a holed face with the seam of its surface in it. They
   were refused with `OutsideNeighbour` at `validate_trims`.
 - Chamfer a wire of a shell that ends at a re-entrant corner, where a contact

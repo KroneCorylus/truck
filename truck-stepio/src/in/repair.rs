@@ -34,6 +34,7 @@ const TRANSVERSALITY: f64 = 0.05;
 /// Largest sine of the angle between two supports that touch. They cross at any larger angle,
 /// even if too flat to determine a point.
 const CONTACT: f64 = 1e-3;
+const ORIGIN: Point3 = Point3::new(0., 0., 0.);
 
 /// How far a repair may move imported geometry, in the length unit of the file.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -490,7 +491,7 @@ impl<'a> ShellRepair<'a> {
             && modeling.back().near(&back)
             && edge.faces.iter().all(|&face| {
                 let support = &self.supports[face];
-                support.include(&modeling)
+                includes(support, &modeling)
                     || follow(support, curve)
                         .is_some_and(|points| points.iter().all(|(p, foot, _)| p.near(foot)))
             })
@@ -644,15 +645,18 @@ impl<'a> ShellRepair<'a> {
             Some(curve) if !retrimmed => return Ok(curve),
             // Lines and conics follow their vertices, so a trim alone can also move them.
             Some(curve) => {
+                let distance = |t| {
+                    let feet = feet(&edge.guide, curve.subs(t)).into_iter();
+                    feet.map(|(_, distance)| distance).min_by(f64::total_cmp)
+                };
                 let displacement = samples(&curve)
                     .into_iter()
-                    .map(|t| {
-                        feet(&edge.guide, curve.subs(t))
-                            .into_iter()
-                            .map(|(_, distance)| distance)
-                            .fold(f64::INFINITY, f64::min)
-                    })
-                    .fold(0., f64::max);
+                    .try_fold(0., |largest: f64, t| Some(largest.max(distance(t)?)))
+                    .ok_or(RepairError::Ambiguous {
+                        id: edge.id,
+                        entity: "EDGE_CURVE",
+                        reason: "the trimmed curve has no nearest point on the imported curve",
+                    })?;
                 (curve, displacement)
             }
             None => self.rebuild_edge(edge)?,
@@ -785,7 +789,7 @@ impl<'a> ShellRepair<'a> {
             curves.push(curve);
         }
         let outside = |support: &ModelingSurface| {
-            let position = curves.iter().position(|curve| !support.include(curve))?;
+            let position = curves.iter().position(|curve| !includes(support, curve))?;
             Some(self.edges[indices[position]].id)
         };
         let support = modeling_surface(&face.surface, id)?;
@@ -825,17 +829,39 @@ impl<'a> ShellRepair<'a> {
     }
 }
 
+/// Whether `surface` includes `curve`. Like a failed [`search_near`], a failed check is repeated
+/// at the origin.
+fn includes(surface: &ModelingSurface, curve: &ModelingCurve) -> bool {
+    surface.include(curve) || {
+        let center = Matrix4::from_translation(ORIGIN - curve.front());
+        surface
+            .transformed(center)
+            .include(&curve.transformed(center))
+    }
+}
+
+fn surface_foot(surface: &ModelingSurface, point: Point3, hint: Option<Uv>) -> Option<Uv> {
+    search_near(surface, point, |surface, point| {
+        surface.search_nearest_parameter(point, hint, 100)
+    })
+}
+
+fn curve_foot(curve: &Curve3D, point: Point3, hint: f64) -> Option<f64> {
+    search_near(curve, point, |curve, point| {
+        truck_geotrait::algo::curve::search_nearest_parameter(curve, point, hint, 100)
+    })
+}
+
 fn nearest(surface: &ModelingSurface, point: Point3, hint: Option<Uv>) -> Option<Uv> {
     // Farther away, a hinted search may have left the sheet it was following.
     let near = |uv: &Uv| surface.subs(uv.0, uv.1).distance(point) <= 100. * TOLERANCE;
-    let followed = hint.and_then(|hint| surface.search_nearest_parameter(point, hint, 100));
+    let followed = hint.and_then(|uv| surface_foot(surface, point, Some(uv)));
     if followed.as_ref().is_some_and(near) {
         return followed;
     }
     // An unhinted search stays inside a finite patch; searching again from its result does not.
-    surface
-        .search_nearest_parameter(point, None, 100)
-        .and_then(|uv| surface.search_nearest_parameter(point, uv, 100))
+    surface_foot(surface, point, None)
+        .and_then(|uv| surface_foot(surface, point, Some(uv)))
         .or(followed)
 }
 
@@ -866,7 +892,7 @@ fn feet(curve: &Curve3D, point: Point3) -> Vec<(f64, f64)> {
         })
         .filter_map(|i| {
             let hint = stations[i].0;
-            truck_geotrait::algo::curve::search_nearest_parameter(curve, point, hint, 100)
+            curve_foot(curve, point, hint)
                 // The search cannot start where the curve stops, but the distance is stationary.
                 .or_else(|| tangent(curve, hint).is_none().then_some(hint))
         })
@@ -907,9 +933,7 @@ impl Locus<'_> {
             }
             Self::Contact(curve) => {
                 let t = match hint {
-                    Some((t, _)) => {
-                        truck_geotrait::algo::curve::search_nearest_parameter(curve, point, *t, 100)
-                    }
+                    Some((t, _)) => curve_foot(curve, point, *t),
                     None => feet(curve, point)
                         .into_iter()
                         .min_by(|(_, a), (_, b)| a.total_cmp(b))
@@ -1380,8 +1404,6 @@ fn continued_end<P: ControlPoint<f64>>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const ORIGIN: Point3 = Point3::new(0., 0., 0.);
 
     #[test]
     fn continued_supports_keep_their_polynomial_pieces() {

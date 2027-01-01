@@ -80,6 +80,35 @@ fn spline_edges_trim_to_vertices_in_both_dimensions_and_senses() {
 }
 
 #[test]
+fn small_spline_edges_trim_far_from_the_origin() {
+    let corners = [(1., 0., 0.), (1., 1., 0.), (0., 1., 0.)];
+    let points = corners.map(|p| Point3::new(1000., -2000., 500.) + Vector3::from(p) * 0.02);
+    let [p, q, r] = points.map(|p| format!("CARTESIAN_POINT('',({},{},{}))", p.x, p.y, p.z));
+    let entity = format!(
+        "#1=B_SPLINE_CURVE_WITH_KNOTS('',2,(#10,#11,#12),.UNSPECIFIED.,.F.,.F.,
+        (3,3),(0.,1.),.UNSPECIFIED.); #10={p}; #11={q}; #12={r};"
+    );
+    let original = BSplineCurve::new(KnotVec::bezier_knot(2), points.to_vec());
+    for (a, b) in [(0.2, 0.8), (0.05, 0.6), (0.37, 0.93)] {
+        for reversed in [false, true] {
+            let edge = edge(&entity, original.subs(a), original.subs(b), reversed);
+            for curve in [
+                edge.parse_curve3d().unwrap(),
+                edge.parse_curve3d_with_tolerance(1e-5).unwrap(),
+            ] {
+                let (from, to) = curve.range_tuple();
+                for i in 0..=32 {
+                    let s = i as f64 / 32.;
+                    let t = if reversed { 1. - s } else { s };
+                    let expected = original.subs(a + (b - a) * t);
+                    assert!(curve.subs(from + (to - from) * s).distance(expected) < 1e-10);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn bounded_edges_reject_unmatched_and_reversed_parameter_intervals() {
     let (entity, original) = spline(false);
     for (p, q) in [

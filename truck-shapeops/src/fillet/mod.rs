@@ -528,6 +528,7 @@ mod chamfer_miter;
 #[cfg(not(feature = "i2-reviewed-glibc"))]
 mod cone;
 mod cone_section;
+mod contact_reach;
 mod convex;
 mod edges;
 #[cfg(any(test, feature = "i2-reviewed-glibc"))]

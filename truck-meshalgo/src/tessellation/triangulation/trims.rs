@@ -3,8 +3,9 @@
 use super::*;
 
 /// Whether the boundaries of `face` agree on where its inside is. A hole that runs the same way
-/// round as the boundary around it does not. Returns `None` if this cannot be told, for example
-/// because a boundary is not on the surface. Faces with one boundary are not checked.
+/// round as the boundary around it does not, and neither do two rims of a cylinder with the face
+/// beyond them. Returns `None` if this cannot be told, for example because a boundary is not on the
+/// surface. Faces with one boundary are not checked.
 ///
 /// The edges are divided within `tol`, which must be finite and positive. Nothing is meshed, so it
 /// can be smaller than the `TOLERANCE` that [`MeshableShape`](super::MeshableShape) requires.
@@ -40,13 +41,103 @@ struct Step {
 
 fn cross(a: Vector2, b: Vector2) -> f64 { a.x * b.y - a.y * b.x }
 
-/// Whether a walk from the inner side of one boundary to the inner side of any other enters and
-/// leaves the face equally often. This needs neither an outer boundary nor a cut through a
-/// periodic surface.
+/// The periods in which the surface closes. A half circle has the period of its circle, but ends.
+pub(super) fn closing_periods(surface: &impl PreMeshableSurface) -> [Option<f64>; 2] {
+    let (u, v) = surface.try_range_tuple();
+    let closing = |period: Option<f64>, range: Option<(f64, f64)>| {
+        period.filter(|period| range.is_none_or(|(start, end)| period.near(&(end - start))))
+    };
+    [
+        closing(surface.u_period(), u),
+        closing(surface.v_period(), v),
+    ]
+}
+
+/// Whether the left of the boundaries takes in an end of a surface that closes one way which a face
+/// cannot contain. It can contain a pole, both poles if no rim parts them, and both ends if the
+/// surface closes there without a period. Returns `None` if the boundaries do not go round in
+/// whole turns.
+fn passes_an_end(pieces: &[PolyBoundaryPiece], surface: &impl PreMeshableSurface) -> Option<bool> {
+    let (axis, period) = match closing_periods(surface) {
+        [Some(period), None] => (0, period),
+        [None, Some(period)] => (1, period),
+        _ => return Some(false),
+    };
+    let across = 1 - axis;
+    let first = pieces.first()?.0.first()?.uv;
+    let ranges: [Option<(f64, f64)>; 2] = surface.try_range_tuple().into();
+    // Each boundary lies within half a period of the middle of the surface.
+    let periods = [surface.u_period(), surface.v_period()];
+    let lift = |height: f64| match (ranges[across], periods[across]) {
+        (Some((start, end)), Some(period)) => {
+            ((height - start.midpoint(end)) / period).round() * period
+        }
+        _ => 0.,
+    };
+    let (mut turns, mut area, mut roundoff) = (0., 0., 0.);
+    for PolyBoundaryPiece(points) in pieces {
+        let Some(start) = points.first() else {
+            continue;
+        };
+        let end = closes(points).then_some(start);
+        let origin = first[across] + lift(start.uv[across]);
+        for (p, q) in points.iter().chain(end).tuple_windows() {
+            let along = q.uv[axis] - p.uv[axis];
+            let strip = (p.uv[across].midpoint(q.uv[across]) - origin) * along;
+            turns += along / period;
+            area += strip;
+            roundoff += f64::EPSILON * (points.len() + 2) as f64 * strip.abs();
+        }
+    }
+    // The left of a way along u is above it, and that of a way along v below.
+    if axis == 0 {
+        area = -area;
+    } else {
+        turns = -turns;
+    }
+    let [below, above] = match turns.round() as i32 {
+        _ if (turns - turns.round()).abs() > 1.0e-3 => return None,
+        0 => [area < -roundoff; 2],
+        turn => [turn < 0, turn > 0],
+    };
+    if !below && !above {
+        return Some(false);
+    }
+    let Some((start, end)) = ranges[across] else {
+        return Some(true);
+    };
+    let around = |height: f64| {
+        let point = move |i: usize| {
+            let mut uv = first;
+            uv[axis] += period * i as f64 / 4.;
+            uv[across] = height;
+            surface.try_subs(uv.x, uv.y)
+        };
+        (0..4).map(point).collect::<Option<Vec<_>>>()
+    };
+    let (start, end) = (around(start)?, around(end)?);
+    if below && above {
+        if start.iter().zip(&end).all(|(p, q)| p.near(q)) {
+            return Some(false);
+        }
+        if !pieces.iter().all(|piece| closes(&piece.0)) {
+            return Some(true);
+        }
+    }
+    let is_pole = |points: &[Point3]| points.iter().all(|point| point.near(&points[0]));
+    Some(below && !is_pole(&start) || above && !is_pole(&end))
+}
+
+/// Whether the face lies between its boundaries, and a walk from the inner side of one to the inner
+/// side of any other enters and leaves it equally often. This needs neither an outer boundary nor
+/// a cut through a periodic surface.
 pub(super) fn agree(
     pieces: &[PolyBoundaryPiece],
     surface: &impl PreMeshableSurface,
 ) -> Option<bool> {
+    if passes_an_end(pieces, surface) == Some(true) {
+        return Some(false);
+    }
     if pieces.len() < 2 {
         return Some(true);
     }
@@ -254,9 +345,9 @@ impl Cut {
     /// Whether `cut` stays `margin` away from the closed boundaries.
     pub(super) fn is_clear(&self, cut: f64, margin: f64) -> bool {
         self.period.is_none_or(|period| {
-            self.covered
-                .iter()
-                .all(|(start, length)| (cut - start + margin).rem_euclid(period) > length + margin)
+            self.covered.iter().all(|(start, length)| {
+                (cut - start + margin).rem_euclid(period) > length + 2. * margin
+            })
         })
     }
 
@@ -277,19 +368,19 @@ impl Cut {
         if self.is_clear(default.0, margin) {
             return Some(default);
         }
-        // The widest gap starts at the end of a boundary.
+        // The widest gap starts at the end of a boundary that no other one covers.
         let gap = |&(start, length): &(f64, f64)| {
             let end = start + length;
             let others = self.covered.iter();
             let gaps = others.map(|(start, _)| (start - end).rem_euclid(period));
-            (end, gaps.fold(period, f64::min))
+            let width = gaps.fold(period, f64::min);
+            (end + width / 2., width)
         };
         let gaps = self.covered.iter().map(gap);
-        let (end, width) = gaps.max_by(|a, b| a.1.total_cmp(&b.1))?;
-        let cut = end + width / 2.;
+        let gaps = gaps.filter(|(cut, _)| self.is_clear(*cut, margin));
+        let (cut, _) = gaps.max_by(|a, b| a.1.total_cmp(&b.1))?;
         let start = default.0 + (cut - default.0).rem_euclid(period);
-        self.is_clear(cut, margin)
-            .then_some((start, start + default.1 - default.0))
+        Some((start, start + default.1 - default.0))
     }
 
     /// Moves every closed boundary by whole periods into `range`.
