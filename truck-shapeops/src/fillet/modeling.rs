@@ -2648,7 +2648,7 @@ fn chamfer_single_edge(
     finish(solid, index, result, tol).map_err(|e| e.operation(operation))
 }
 
-fn positive(
+pub(super) fn positive(
     value: f64,
     parameter: &'static str,
     operation: &'static str,

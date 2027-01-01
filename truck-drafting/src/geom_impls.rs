@@ -177,8 +177,8 @@ pub fn line_arc_line_transit(
     }
     let direction0 = (point0 - crossing).normalize();
     let direction1 = (point1 - crossing).normalize();
-    let cos = direction0.dot(direction1);
-    let tan_2 = ((1.0 - cos) / (1.0 + cos)).sqrt();
+    // The tangent of the half angle, without the cancellation of `1 - cos` and `1 + cos`.
+    let tan_2 = (direction0 - direction1).magnitude() / (direction0 + direction1).magnitude();
     let length = radius / tan_2;
     Ok((
         crossing + length * direction0,
@@ -643,6 +643,44 @@ mod tests {
         prop_assert_near!(transit1.distance(center), radius);
         let (_, t1) = arc.range_tuple();
         prop_assert!(tangent1.perp_dot(arc.der(t1)).so_small());
+    }
+
+    #[test]
+    fn line_arc_line_transit_keeps_the_radius_between_nearly_parallel_lines() {
+        let point0 = Point2::new(4.812945321392632, 0.0);
+        let point1 = Point2::new(9.090727521625556, 2.163597010211772);
+        let (angle0, angle1) = (0.45773135129831627_f64, 3.599327227195137_f64);
+        let tangent0 = Vector2::new(angle0.cos(), angle0.sin());
+        let tangent1 = Vector2::new(angle1.cos(), angle1.sin());
+
+        let (transit0, transit1) =
+            line_arc_line_transit(point0, point1, tangent0, 1.0, tangent1).unwrap();
+        let arc = circle_arc_by_tangent0(transit0, transit1, transit0 - point0).unwrap();
+        let center = Point2::from_vec(arc.transform().z.truncate());
+        assert_near!(transit0.distance(center), 1.0);
+        assert_near!(transit1.distance(center), 1.0);
+    }
+
+    #[test]
+    fn line_arc_line_transit_is_accurate_at_both_ends_of_the_angle() {
+        let (point0, tangent0, radius) = (Point2::new(5.0, 0.0), Vector2::unit_x(), 2.0);
+        for angle in [2.0e-6_f64, 3.2e-6, 1.0e-5, 1.0e-4, 1.0e-2, 1.0] {
+            let tangent1 = Vector2::new(angle.cos(), angle.sin());
+            let tan_2 = (angle / 2.0).tan();
+            // The lines cross at the origin, with the points on the same side of it and then
+            // on opposite sides.
+            for (side, length) in [(1.0, radius / tan_2), (-1.0, radius * tan_2)] {
+                let point1 = Point2::from_vec(side * 5.0 * tangent1);
+                let (transit0, transit1) =
+                    line_arc_line_transit(point0, point1, tangent0, radius, tangent1).unwrap();
+                assert_near!(transit0.to_vec() / length, tangent0, "{angle} {side}");
+                assert_near!(
+                    transit1.to_vec() / length,
+                    side * tangent1,
+                    "{angle} {side}"
+                );
+            }
+        }
     }
 
     #[property_test]

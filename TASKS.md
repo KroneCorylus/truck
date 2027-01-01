@@ -31,6 +31,25 @@ rejected there. Preserve the `chosen>2`, `unequal_triangle_relations` and A6 pre
    crosses the C1 joints of a large split bevel can still fail in `find_contact`. Cover
    supports with many spline spans and fillets beside the bevels. The failed C1 comparison
    is a separate question for stream G.
+   Valid changes to two captures that build also fail: `chamfer/dist_angle_sequence/C1/007`
+   (distance 0.01, 60 degrees) and `C1/008` (0.008, 60 degrees). To reproduce, copy the
+   `.input.json` and `.input.step` of the capture, change `distance` or `angle_degrees` in
+   `selection`, and run `replay_occt_blend PREFIX`.
+   - Build 007 at distance 0.009 (fails in `construct_blend`) and at 54 degrees (`find_contact`),
+     and 008 at 54 degrees (`trim_faces`). Both contacts lie on their faces along the whole edge,
+     and OCCT builds a valid solid for each.
+   - The cause is the fixed length `2 d max(1, tan angle)` by which `fit_contact_curves` extends
+     the contacts past the edge when it follows the supports. 008 needs 0.0275 and gets 0.0220.
+     007 needs at most 0.0078 and gets 0.0312 and 0.0275. From 0.0199 on, the section of its
+     extended face splits, and samples reach a part that is not connected to the edge. No multiple
+     of `d` suits both, so extend until the contacts have crossed their end edges.
+   - Keep refusing 007 at 66 degrees: the bevel misses the other face along the last 5% of the
+     edge. The limit at distance 0.01 is 65.28 degrees. 65 degrees is valid and has to build, but
+     fails in `trim_faces` now.
+   - 007 at 59 degrees fails in `trim_faces` for another reason, still unknown. Its contacts are
+     right and end before the split.
+   - Test neighbouring settings as well. The failures of 007 are scattered: 0.0088 and 0.01 build,
+     0.0085 and 0.0095 do not.
 2. Extend C2 to elliptic procedural fillers and independently varying slopes
    (quartics). See `target/c2-unequal-validation-20261105/`.
 3. **Clearance limits.** No failing case is known. The generic shell functions, which have
@@ -143,7 +162,7 @@ with E.
 [eight additional ones](audits/fillet-chamfer/capture/2026-10-24-nine-case-cohort/REPORT.md),
 `blend/simple/{Q9,R1,R2,R3,R5,R6,U9,V7}`, have a shell and no solid. OCCT gives a valid input
 and result for each. Report them apart from the solid captures and never add the two counts.
-Truck builds 64 of the 96 and 31 pass the
+Truck builds 87 of the 96 and 41 pass the
 [shell comparison](audits/fillet-chamfer/capture/README.md#shells). Names below without a group
 are in `chamfer/`, and `/002` is the second step of a sequence.
 
@@ -169,14 +188,27 @@ are in `chamfer/`, and `/002` is the second step of a sequence.
      5% of the domain and by 6.7e-3 after 15%.
    - `dist_angle_sequence/B7/002` differs inside the tolerance of 0.016 that OCCT stores at a vertex.
      OCCT's faces leave a gap there.
-4. Join two or three edges at a corner of a shell: 21 captures, `*_complex/B*` and
-   `blend/simple/R1`. The corner constructions only accept solids. The replay refuses the
-   selections of 18, and the kernel refuses the turn in `{dist_dist,equal_dist}_complex/B1` and
-   `equal_dist_complex/B6` at `validate_wire`.
-5. Import the ten inputs that `to_repaired_shells` refuses. Faces that touch without crossing do
-   not determine the edge between them in `*/E9` and `blend/simple/R5`, or a vertex in `*/E6` and
-   `blend/simple/{Q9,R6}`. A vertex of `blend/simple/V7` has to move by 1.0645e-4, beyond the
-   budget of 1e-4. Do not raise the budget for it.
+4. Extend the corners of `try_chamfer_shell_edges` and `try_fillet_shell_edges`. All 21 captures
+   with corners build. Eleven of them differ from OCCT by 1.3e-3 to 1.9e-2, and only at the curve across
+   a free end (see 7) and beside it: `dist_angle_complex/{B1,B2,B3,B4}`,
+   `dist_dist_complex/{B1,B2,B3,B4,B8}` and `equal_dist_complex/{B2,B4}`. In `dist_dist_complex/B8`
+   the bevel next to that end differs too, by up to 0.01, because OCCT continues the edge otherwise.
+   No capture needs the rest, which is refused:
+   - Edges that run on smoothly and then meet others at a corner, more than three edges at a vertex,
+     and two edges that bend opposite ways without the third.
+   - A bevel that ends alone at a re-entrant corner. `try_chamfer_shell_along_wire` builds it if the
+     edge is selected by itself.
+   - Two rounds where the shell goes round the outside of their corner, for most unequal radii and
+     on spline walls.
+   - Three rounds of equal radii that bend the same way, and different radii on the two edges that
+     follow the first.
+5. Blend the eight shells whose touching faces now import. `{equal_dist,dist_angle}/E6` build and
+   differ from OCCT by 7.4e-3 and 5.2e-3. `dist_dist/E6` fails in `validate_contact` and `*/E9` in
+   `find_contact`. `blend/simple/{R5,R6}` are refused because a joint of their wires turns by just
+   over the limit of 1e-6, which a file with eight digits cannot guarantee. Two inputs stay refused,
+   and the budget of 1e-4 stays. In `blend/simple/Q9` an edge ends 1.944e-4 from a vertex that is
+   exact, so do not move the vertex to share the gap. In `V7` a vertex is 1.936e-3 from one of its
+   faces, and edges are up to 7.9e-3 from theirs.
 6. Check chamfers against their definition, as `compare_shells` checks rounds against the ball,
    and find independent references for the results that OCCT gets wrong. OCCT's chords in `*/A7`
    vary from 0.055 to 0.108 where 0.08 is requested, and its rounds miss the rolling ball by 0.084
@@ -184,9 +216,9 @@ are in `chamfer/`, and `/002` is the second step of a sequence.
    `blend/simple/J7` is itself 180 away from the native one. At the consumed end of
    `dist_dist_sequence/B4/003` OCCT's setbacks are off by 7.9e-4 and 8.9e-4 where 0.1 and 0.08 are
    requested, and Truck's by at most 1.1e-9. These seven stay failed.
-7. Decide how to judge the curve across a free end. 19 captures differ from OCCT by 1.0e-3 to
-   2.4e-2 only there: `dist_angle/{E4,E8}`, `dist_dist/{E4,E8,F1}`, `equal_dist/{E8,F1}`,
-   `dist_angle_sequence/{B1,B1/002,B2/002,B3/002,B3/003,B4/003}`,
+7. Decide how to judge the curve across a free end. Besides the eleven under 4, 19 captures differ
+   from OCCT by 1.0e-3 to 2.4e-2 only there: `dist_angle/{E4,E8}`, `dist_dist/{E4,E8,F1}`,
+   `equal_dist/{E8,F1}`, `dist_angle_sequence/{B1,B1/002,B2/002,B3/002,B3/003,B4/003}`,
    `dist_dist_sequence/{B1,B1/002,B2,B2/002,B3/003}` and `equal_dist_sequence/B2/002`. The blend
    does not determine that curve. OCCT scales it with bounds of its approximated surface, and Truck
    with lengths at the end. They stay failed.
@@ -218,36 +250,44 @@ Owns `truck-stepio` and import code in `truck-modeling`.
   Within 5e-5 they are also flagged as 3.3e-6 off the wall, because OCCT gives them a
   tolerance of 2.8e-6; within 1e-6 they are not. The solid is valid, and the 4 Booleans
   tried on it in OCCT were right.
+- **Import repair.** Repair small faces far from the origin. At 2.3 m from it, 28 captures are
+  refused that import near it: the 21 solids `chamfer/*_sequence/C1/{002..008}` and the shells
+  `chamfer/*/E9`, `chamfer/dist_angle_sequence/{B3/003,B4/003,B5/002}` and
+  `chamfer/dist_dist_sequence/B3/003`. Nearest-point searches stop only when the parameter changes
+  by less than 1e-12, which rounding prevents on small faces. The seven shells import with a search
+  that stops by distance; what else the solids need is open. Edges whose faces touch along only a
+  part of them are also refused when they have to be rebuilt. No capture needs that.
 
-### F. Discrepancies (35 cases, analysis first)
+### F. Discrepancies (30 cases, analysis first)
 
 Produce independent witnesses for the remaining cases and route each fix to the owning
 stream. Use the [historical classification](audits/fillet-chamfer/notes/discrepancies.txt)
 only for cases listed below. Of the 648 captures, 560 have a solid. The full replay of
-2027-01-01, with the changes after 286a619f, builds 555 of them and 490 pass the limited
-comparison. The other 65 are these 35 and 30 under streams B (F9, G2, G6, G9, H9, I4, X1, D3,
+2027-01-01, with the changes after f12d90a3, builds 555 of them and 490 pass the limited
+comparison. The other 65 are these 30 and 35 under streams B (F9, G2, G6, G9, H9, I4, X1, D3,
 D5), C (A2) and G. The five failures are the tied corners in stream A.
 
 OCCT's classifier can keep a sample that lies off the trimmed face when it falls exactly on
 the edge of the chart. Check a failing sample against the actual trim first. The shell
 `chamfer/equal_dist/A1` fails only by such a sample, 0.0138 outside the trim of its face. Inside
 the trim, 10,830 separate samples each way differ by at most 2.4e-4. It counts among the 96
-shells of stream D, not among these 35, and stays failed.
+shells of stream D, not among these 30, and stays failed.
 
-The limit of the comparison is absolute, so a pass says little about a small blend. In
-`chamfer/dist_dist_sequence/C1/002`, with sizes of 0.008 and 0.006, a chamfer 10% too wide
-still passes. At least 12 of the 490 passes have no size above 0.011.
+The limit of the comparison is absolute, so a pass says little about a small blend. For chamfers
+the [size check](audits/fillet-chamfer/capture/README.md#chamfer-sizes) measures both results
+against the request. Of the 396 chamfers that Truck builds, 395 fit it. One is partly measured:
+`chamfer/dist_angle_complex/C2` has no clear section on 2 of its 14 edges. OCCT misses the
+request in 34. Two of these pass the limited comparison, `chamfer/dist_angle_sequence/C1/005` and
+`007`, and 32 fail it: the ten below and 22 under stream G. Solid fillets have no such check.
 
-- Resolve seven multi-span C1 differences. Check `chamfer/dist_angle_sequence/C1/003`
-  and `chamfer/{dist_dist,equal_dist}_sequence/C1` captures 003, 005 and 007.
-  Compare each native fitted bevel with the normal sections on the original
-  supports. Use `multi_span_rim_preserves_the_projected_setback_across_knots`
-  as a witness for equal 003. At 88% of the edge, compare the two disputed
-  STEP classifications with the winding number of the tessellated boundary.
-  Keep the distance and angle contracts intact.
-- The other eight chamfer cases are `chamfer/dist_angle/A2`,
-  `chamfer/{dist_angle,dist_dist,equal_dist}_sequence/C1/001` and
-  `chamfer/dist_angle_sequence/{A6,A8}` captures 005 and 006.
+- Finish the ten C1 chamfers on a rim of several spline spans,
+  `chamfer/dist_angle_sequence/C1/{001,003}` and
+  `chamfer/{dist_dist,equal_dist}_sequence/C1/{001,003,005,007}`. OCCT's contacts follow a
+  smoothed guide, up to 0.0054 from where the request puts them. Truck's chamfers are right in
+  all 15 sections of each edge, and also from 1/64 to 127/128 of it with 127 `stations`. What
+  lies closer to the ends has no independent check yet, and neither has the volume. Do not use
+  OCCT's solid classifier for that. At 88% of the edge in equal 003 it puts points outside that
+  are 1e-4 inside, where the winding number of the tessellated STEP boundary is 1.
 - The 20 blend cases are `blend/simple/{C2,C6,C8,D1,D9,E4,E6,E8,F3,F5,G1,G5,H4,H7,J6,J8,K2,K3,K4}`
   and `blend/tolblend_simple/A1`.
 
@@ -257,7 +297,13 @@ still passes. At least 12 of the 490 passes have no size above 0.011.
   OCCT disagrees. These include F5, the [local H1 checks](audits/fillet-chamfer/oracles/h1_local_witness.sh),
   the [14 cone chamfers](truck-shapeops/tests/fixtures/chamfer-cone-setbacks/)
   and the [cylinder corner tests](truck-shapeops/tests/chamfer_curved_network.rs)
-  for `chamfer/dist_angle_complex/{A6,A8}`. They also include
+  for `chamfer/dist_angle_complex/{A6,A8}`. They include `chamfer/dist_angle/A2` and
+  `chamfer/dist_angle_sequence/{A6,A8}` captures 005 and 006, where OCCT's shortcut for a plane
+  and a cylinder misses the angle (41.5 degrees for 30 in A6 and A8). In these seven cases and
+  eight of the cone chamfers OCCT's general path fits the request, and its solids are within
+  4.2e-5 of Truck's (see [Chamfer sizes](audits/fillet-chamfer/capture/README.md#chamfer-sizes)).
+  In the other six, `chamfer/dist_dist/{B3,B4,C1,C2,C3,C4}`, it misses the request as well.
+  They also include
   `chamfer/equal_dist_complex/C1` (0.00585 from OCCT, which misses the setbacks on multi-span
   edges; see the [volume oracle](audits/fillet-chamfer/oracles/spline_network_volume.py))
   and `bugs/modalg_4/bug828` (0.168, on two OCCT corner patches that leave the
@@ -299,12 +345,12 @@ Each row gives a remaining case from the capability inventory.
 | G05 | Curved and closed spline spines | partial | Resolve G1 in stream F, check the closed shell in `bug30940_1` |
 | T01 | Tangent propagation across support changes | partial | Open contours; several neighboring supports within one original edge |
 | T02 | Closed chains and periodic seams | partial | Toroidal seams through terminations; closed single-edge spline contours |
-| T04 | Open shells and free-boundary terminations | partial | Self-crossing contacts, ends whose contact misses the next edge and corners of a shell (stream D) |
+| T04 | Open shells and free-boundary terminations | partial | Self-crossing contacts, the shell corners that are still refused, and rounds at re-entrant corners (stream D) |
 | J02 | Single blend ending across several faces | partial | Nonplanar multi-face caps, moved seams |
 | J04 | Two-edge junction, nonorthogonal supports | partial | Nearly parallel or edge-consuming unequal radii (stream C), equal radii on unequal draft angles, multi-blend configurations |
 | J05 | Mixed convex/concave corners | partial | Each concavity pattern, selected subset and oblique angle; the opposite mixed-pair fillet |
 | J06 | Four or more blends at a vertex | partial | Fillets without a common spherical center on every edge, and one pyramid ridge alone (stream B) |
-| J07 | General curved multi-blend corners | partial | Fillets where more than three faces of different surfaces meet at a curved support (stream B); chamfers of all three edges at a corner of spline supports (stream A) |
+| J07 | General curved multi-blend corners | partial | Fillets where more than three faces of different surfaces meet at a curved support (stream B); chamfers of all three edges at a corner of a solid with spline supports (stream A) |
 | D01 | Contact collapse and singular tips | partial | Non-tangent junctions, very short contacts on curved supports |
 | D02 | Disappearing support faces | partial | A third selected edge at the vanishing face, drafted faces, solids with cavities, and a fourth sequential round that closes the ring |
 | D04 | Folded offsets and overlapping patches | partial | Folds beside curved or conical walls and at open ends (stream B); radius growing through curvature and overlap limits: valid result or clear rejection |

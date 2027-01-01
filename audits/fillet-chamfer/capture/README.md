@@ -198,6 +198,71 @@ not apply to a ball larger than a rounded corner that it follows, as in
 Distances are samples and no bounds. The import may move a vertex or an edge by
 1e-4, and refuses inputs that need more or whose faces do not determine an edge.
 
+## Chamfer sizes
+
+The comparison has one limit, 0.001, for every size, so a pass says little about a small
+chamfer. In `chamfer/dist_dist_sequence/C1/002`, with distances of 0.008 and 0.006, a chamfer
+that is 10% too wide still passes. This check measures the chamfers of a finished replay
+against what was requested:
+
+```sh
+bash audits/fillet-chamfer/capture/build.sh target/occt-sdk target/occt-size-tools
+python3 audits/fillet-chamfer/capture/check_chamfer_sizes.py REPLAYED OUTPUT [CASE_GLOB]
+bash audits/fillet-chamfer/capture/test_measure_chamfers.sh target/occt-sdk TEST_OUTPUT
+```
+
+`REPLAYED` is an output of `replay_chamfers.py`, the folder with its `summary.json` and the STEP
+files. It is only read, and `OUTPUT` has to be a folder apart from it and from the captures. If a
+replay was split, check each part by itself. The variables `TOOLS` and `CAPTURES` name other
+folders for the programs and the captures, and `WORKERS` is the number of cases at a time.
+
+The verdict of the comparison stays as it was. `OUTPUT/summary.json` repeats it as `comparison`
+beside the new ones, or says `missing` if the replay does not have both distances.
+`OUTPUT/CASE.sizes.json` holds every measurement. Every chamfer of the replay is listed, also if
+it was not constructed or compared, or if files are missing. The request always comes from the
+capture, also when the replay was given another one on purpose.
+
+`measure_chamfers` cuts each selected edge with 15 planes normal to it. In such a section the
+request has one meaning, which is also that of OCCT's `BlendFunc_Chamfer` and
+`BlendFunc_ChAsym`:
+
+- A distance is the straight length from the edge to the contact on a face beside it.
+- An angle lies in the section, between the chamfer and the tangent of the curve in which the
+  section cuts the reference face, at the contact there. The normal of a curved face can lean out
+  of the section, and only its part inside counts. The angle is checked as the distance to the
+  other contact, where the ray from the first one meets the other face.
+
+The contacts that belong to the request are solved on the faces of the captured input. Neither
+result takes part in that. The measured contacts are the nearest points where edges of the
+result cross the section on those faces. The face between them has to follow the straight line
+that joins them, which is tested at three points.
+
+Each value may be off by 1% of the requested distance, and never by more than 0.001.
+
+A section counts only if it is clear. Both faces have to continue for 1.1 times the distance,
+and no other chamfer and no other part of the same one may come as near. This follows from the
+input and the request, so a wrong result cannot make a section unclear. Results are:
+
+- `passed`: every selected edge has a clear section, and all clear sections fit.
+- `failed`: a clear section does not fit. A contact that is missing also fails.
+- `partly measured`: what is clear fits, but an edge has no clear section.
+- `not measured`: nothing is clear, the reference face is ambiguous, a program failed, or a file
+  or a value is missing. `error` says which.
+
+`size` is the result for Truck, and `reference` is the same check of the native result. A
+`reference` that failed means that OCCT misses the request there. Its shortcuts for a plane with
+a cone and for a plane with a cylinder do so, and its guide along an edge of several spline spans
+is smoothed.
+
+For such a case `general_chamfer` builds the request again with OCCT's general path, from a copy
+of the input in NURBS form. `general` in the summary has the size check of that solid, its
+distances to the whole Truck solid and both volumes. This is evidence only if its `size` passed.
+It changes no verdict.
+
+This is no check of the whole solid. It says nothing about corners, ends of chamfers or faces
+further away, so a result needs the comparison as well. It covers solids with the three chamfer
+modes above, and no shells, fillets or chamfers of constant throat.
+
 ## Stored shape tolerances
 
 Input and native result metadata include `stored_tolerances`, the maximum stored

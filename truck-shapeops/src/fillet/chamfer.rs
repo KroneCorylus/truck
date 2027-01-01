@@ -238,6 +238,26 @@ where
     }))
 }
 
+/// Distances from the edge at `t` to its contacts on both supports.
+pub(super) fn setbacks<C, S>(
+    edge: &C,
+    surfaces: [&S; 2],
+    t: f64,
+    distances: (f64, f64),
+    mode: DistanceMode,
+) -> Option<[f64; 2]>
+where
+    C: ParametricCurve3D + BoundedCurve,
+    S: ParametricSurface3D
+        + SearchParameter<D2, Point = Point3>
+        + SearchNearestParameter<D2, Point = Point3>,
+{
+    let section = (edge.subs(t), edge.der(t).normalize());
+    let extent = ContactExtent::Bounded;
+    let contacts = contact_pair(surfaces, section, distances, &mut [None; 2], extent, mode)?;
+    Some(contacts.map(|(_, point)| point.distance(section.0)))
+}
+
 /// Knots where the edge, and each support in either direction, is at most C1.
 #[derive(PartialEq)]
 pub(super) struct Joints {

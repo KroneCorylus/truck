@@ -6,6 +6,25 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Keep the radius of `try_line_arc_line` between nearly parallel lines. It was off by
+  more than the tolerance for lines a few millionths of a radian from parallel.
+- Add `try_chamfer_shell_edges` and `try_fillet_shell_edges` for edges of a shell
+  that meet at corners, each with its own size. Two bevels meet in a miter, and
+  three are joined by a face with four sides or a triangle, as on planar solids.
+  Two rounds meet in a crease, and with three a ball rolls round the end of the
+  first round. One of three edges may bend the other way. Bevels that reach equally
+  far, where either could keep its width, are refused as `UnsupportedGeometry` at
+  `select_corner`, and so are rounds of which none comes first. The functions along
+  a wire still refuse such turns at `validate_wire`.
+- `try_fillet_shell_along_wire` returns a diagnostic instead of panicking when a
+  contact misses an intersection curve at the end of the wire.
+- Repair STEP shells and solids whose faces touch without crossing. The imported
+  curve then places the edge and its vertices, if it lies on both faces within the
+  tolerance. A curve that ends short of its vertex is continued within the edge
+  budget. Such edges were refused as `Ambiguous`, or a shell vertex was left beside
+  the contact. This imports `chamfer/*/{E6,E9}` and `blend/simple/{R5,R6}`. A vertex
+  too far from the curve of its edge is now `ExceedsBudget` with the distance
+  instead of `Ambiguous`.
 - Refuse to blend a solid or shell with a hole on the wrong side of its boundary,
   such as one that runs the same way round as the outer loop. Fillets and
   chamfers of solids and along wires of shells return `InvalidInputTopology` at
@@ -54,6 +73,10 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 - Mesh planar faces faster. A mesh searched the nominal domain of the plane for
   every sample outside it. Plates with 100 and 400 round holes take about 10%
   less time.
+- Measure the chamfers of the audit against the requested distances and angles. The
+  comparison with OCCT has one limit for every size, and passed a chamfer of 0.008 by
+  0.006 that was 10% too wide. `check_chamfer_sizes.py` is a separate report, and the
+  results of the comparison stay as they were.
 - Breaking: the closure of `algo::surface::presearch_rulings` returns
   `Option<[P; 2]>`. Wrap the two ends in `Some`, or return `None` to leave a
   ruling out.

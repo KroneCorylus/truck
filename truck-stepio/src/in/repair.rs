@@ -1,4 +1,5 @@
-//! Opt-in reconstruction of imported solids whose vertices or edges miss their supports.
+//! Opt-in reconstruction of imported solids and shells whose vertices or edges miss their
+//! supports.
 //!
 //! STEP files may carry vertices and edges that are only accurate to a tolerance the file does
 //! not record per entity. Strict conversion rejects or preserves them. This module instead solves
@@ -6,6 +7,11 @@
 //! rebuilds edges that leave their surfaces as the intersection of those two surfaces.
 //! The equations of the supports never change. Finite spline patches may be continued by their
 //! own boundary polynomial, and never farther than the budget.
+//!
+//! Supports that touch without crossing determine neither the edge between them nor its vertices.
+//! The imported curve then takes their place, if it lies on both within [`TOLERANCE`]. A spline
+//! that ends short of its vertex is continued like the patches. An edge whose supports touch
+//! along only a part of it cannot be rebuilt.
 //!
 //! The result passes the same checks as a consistent strict import; anything else is an error.
 
@@ -25,13 +31,17 @@ const RESIDUAL: f64 = TOLERANCE * 1e-2;
 /// Smallest singular value of the unit normals that still determines a point. A smaller one
 /// would amplify the uncertainty of the supports more than twentyfold.
 const TRANSVERSALITY: f64 = 0.05;
+/// Largest sine of the angle between two supports that touch. They cross at any larger angle,
+/// even if too flat to determine a point.
+const CONTACT: f64 = 1e-3;
 
 /// How far a repair may move imported geometry, in the length unit of the file.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RepairBudget {
     /// Largest distance between an imported vertex and its reconstruction.
     pub vertex: f64,
-    /// Largest distance between a reconstructed edge and the imported curve.
+    /// Largest distance between a reconstructed edge and the imported curve, whose continuation
+    /// counts where the supports only touch.
     pub edge: f64,
 }
 
@@ -113,7 +123,8 @@ impl Table {
     /// Geometry that is already consistent is converted exactly as by
     /// [`Self::to_compressed_solid`], and [`Self::edge_tolerance`] is ignored. The repair is
     /// refused when a displacement exceeds the budget, when the supports do not determine one
-    /// reconstruction, or when the result is still inconsistent.
+    /// reconstruction, or when the result is still inconsistent. Between two supports that touch
+    /// without crossing, only an imported curve that lies on both determines the edge.
     pub fn to_repaired_solid(
         &self,
         solid: &ManifoldSolidBrepHolder,
@@ -248,8 +259,10 @@ fn span_samples(curve: &Curve3D) -> usize {
 }
 
 /// Parameters that resolve every polynomial span of `curve`.
-fn samples(curve: &Curve3D) -> Vec<f64> {
-    let (a, b) = curve.range_tuple();
+fn samples(curve: &Curve3D) -> Vec<f64> { samples_within(curve, curve.range_tuple()) }
+
+/// As [`samples`], for a range that may leave that of `curve`.
+fn samples_within(curve: &Curve3D, (a, b): (f64, f64)) -> Vec<f64> {
     let mut breaks = spline_knots(curve).map_or(Vec::new(), |(knots, _)| knots.to_single_multi().0);
     breaks.retain(|&t| t > a && t < b);
     breaks.insert(0, a);
@@ -483,6 +496,41 @@ impl<'a> ShellRepair<'a> {
             })
     }
 
+    /// Whether the two supports of an edge touch at every one of these `points` of its curve
+    /// instead of crossing there. Only the imported curve tells where such an edge runs, and only
+    /// if it lies on both.
+    fn touch(&self, edge: &EdgeSource, points: impl IntoIterator<Item = Point3>) -> bool {
+        let &[a, b] = &edge.faces[..] else {
+            return false;
+        };
+        let foot = |face: usize, point, hint: &mut Option<Uv>| {
+            let support = &self.supports[face];
+            let (u, v) = nearest(support, point, *hint)?;
+            *hint = Some((u, v));
+            Some((support.subs(u, v), support.normal(u, v)))
+        };
+        let (mut first, mut second) = (None, None);
+        points.into_iter().all(|point| {
+            let feet = foot(a, point, &mut first).zip(foot(b, point, &mut second));
+            feet.is_some_and(|((p, n), (q, m))| {
+                n.cross(m).magnitude() <= CONTACT && p.near(&point) && q.near(&point)
+            })
+        })
+    }
+
+    /// The edges at a vertex whose supports touch there.
+    fn contacts(&self, vertex: usize) -> Vec<&EdgeSource> {
+        let point = self.vertices[vertex];
+        self.edges
+            .iter()
+            .filter(|edge| edge.touches(vertex))
+            .filter(|edge| {
+                let foot = Locus::Contact(&edge.guide).foot(point, &mut None);
+                foot.is_some_and(|foot| self.touch(edge, [foot]))
+            })
+            .collect()
+    }
+
     /// The reconstruction of a vertex, or `None` when it already lies on its supports.
     fn solve_vertex(&self, index: usize) -> Result<Option<Point3>, RepairError> {
         let (id, point, budget) = (
@@ -498,11 +546,32 @@ impl<'a> ShellRepair<'a> {
             .collect();
         faces.sort_unstable();
         faces.dedup();
-        let supports: Vec<_> = faces.iter().map(|&face| &self.supports[face]).collect();
-        if supports.iter().all(|support| {
-            nearest(support, point, None)
-                .is_some_and(|(u, v)| support.subs(u, v).distance(point) <= RESIDUAL)
-        }) {
+        let supports = |faces: &[usize]| -> Vec<_> {
+            let support = |&face: &usize| Locus::Support(&self.supports[face]);
+            faces.iter().map(support).collect()
+        };
+        let meet = |loci: &[Locus<'_>], plane, start| {
+            meet(loci, &mut vec![None; loci.len()], plane, start)
+        };
+        let mut loci = supports(&faces);
+        let mut met = meet(&loci, None, point);
+        // Two supports leave a vertex of a solid open, whatever curves end there.
+        if met.is_none() && (self.nearest || faces.len() >= 3) {
+            let contacts = self.contacts(index);
+            if !contacts.is_empty() {
+                let mut others = faces.clone();
+                others.retain(|face| !contacts.iter().any(|edge| edge.faces.contains(face)));
+                loci = supports(&others);
+                loci.extend(contacts.iter().map(|edge| Locus::Contact(&edge.guide)));
+                met = meet(&loci, None, point);
+            }
+        }
+        // A point within the tolerance of a contact can be twice as far from the supports.
+        let near = |support: Locus<'_>| {
+            let foot = support.foot(point, &mut None);
+            foot.is_some_and(|foot| foot.near(&point))
+        };
+        if loci.iter().all(|locus| locus.holds(point)) && supports(&faces).into_iter().all(near) {
             return Ok(None);
         }
         let ambiguous = |reason| RepairError::Ambiguous {
@@ -510,19 +579,17 @@ impl<'a> ShellRepair<'a> {
             entity: "VERTEX_POINT",
             reason,
         };
-        let meet = |plane, start| meet(&supports, &mut vec![None; supports.len()], plane, start);
-        if supports.len() < 3 && !self.nearest {
+        if faces.len() < 3 && !self.nearest {
             return Err(ambiguous("fewer than three supports meet at the vertex"));
         }
-        let met = meet(None, point);
         let open = match met {
-            None if self.nearest => undetermined(&supports, point),
+            None if self.nearest => undetermined(&loci, point),
             _ => None,
         };
         let solve = |start| match open {
-            None => meet(None, start),
-            Some(Undetermined::Direction(axis)) => meet(Some((point, axis)), start),
-            Some(Undetermined::Plane) => common_foot(&supports, point),
+            None => meet(&loci, None, start),
+            Some(Undetermined::Direction(axis)) => meet(&loci, Some((point, axis)), start),
+            Some(Undetermined::Plane) => common_foot(&loci, point),
         };
         let solved = open
             .map_or(met, |_| solve(point))
@@ -608,8 +675,9 @@ impl<'a> ShellRepair<'a> {
         Ok(curve)
     }
 
-    /// The intersection of the two supports of `edge` that follows the imported curve, or the
-    /// projection of that curve onto the only support, and its largest distance to that curve.
+    /// The intersection of the two supports of `edge` that follows the imported curve, the
+    /// projection of that curve onto the only support, or the curve itself where two supports
+    /// touch along it, and its largest distance to the imported curve.
     fn rebuild_edge(&self, edge: &EdgeSource) -> Result<(Curve3D, f64), RepairError> {
         let ends = self.ends(edge);
         let ambiguous = |reason| RepairError::Ambiguous {
@@ -617,19 +685,36 @@ impl<'a> ShellRepair<'a> {
             entity: "EDGE_CURVE",
             reason,
         };
-        let supports = match edge.faces[..] {
-            [a, b] if a != b => vec![&self.supports[a], &self.supports[b]],
-            [a] => vec![&self.supports[a]],
-            _ => return Err(ambiguous("the edge does not separate two faces")),
-        };
+        let radius = self.budget.vertex.max(self.budget.edge).max(TOLERANCE);
         let locate = |point| {
-            locate(&edge.guide, point, self.budget.vertex.max(TOLERANCE))
+            let feet = feet(&edge.guide, point);
+            let distances = feet.iter().map(|(_, distance)| *distance);
+            let displacement = distances.fold(f64::INFINITY, f64::min);
+            if displacement > radius && displacement.is_finite() {
+                return Err(RepairError::ExceedsBudget {
+                    required: Repaired {
+                        id: edge.id,
+                        entity: "EDGE_CURVE",
+                        displacement,
+                    },
+                    budget: self.budget.edge,
+                });
+            }
+            unique(&edge.guide, feet, radius)
                 .ok_or_else(|| ambiguous("a vertex has no unique place on the imported curve"))
         };
         let range = (locate(ends.0)?, locate(ends.1)?);
         if range.0 >= range.1 {
             return Err(ambiguous("the vertices do not follow the imported curve"));
         }
+        let points = samples_within(&edge.guide, range).into_iter();
+        let touch = self.touch(edge, points.map(|t| edge.guide.subs(t)));
+        let supports = match edge.faces[..] {
+            _ if touch => Vec::new(),
+            [a, b] if a != b => vec![&self.supports[a], &self.supports[b]],
+            [a] => vec![&self.supports[a]],
+            _ => return Err(ambiguous("the edge does not separate two faces")),
+        };
         let mut crossing = Crossing {
             guide: &edge.guide,
             hints: vec![None; supports.len()],
@@ -641,7 +726,12 @@ impl<'a> ShellRepair<'a> {
             ],
             displacement: 0.,
         };
-        let failed = || ambiguous("the two supports do not cross transversally along the edge");
+        let failed = || {
+            ambiguous(match touch {
+                true => "the curve along which the two supports touch has no tangent",
+                false => "the two supports do not cross transversally along the edge",
+            })
+        };
         let (mut front, mut back) = (
             crossing.station(range.0).ok_or_else(failed)?,
             crossing.station(range.1).ok_or_else(failed)?,
@@ -653,7 +743,11 @@ impl<'a> ShellRepair<'a> {
                 reason: "the supports do not cross at the vertices of the edge",
             });
         }
-        (front.point, back.point) = ends;
+        // Where a third support touches one of the two, a vertex only lies on the crossing within
+        // the tolerance, like the vertices of an edge that needs no repair.
+        if front.point.distance(ends.0) <= RESIDUAL && back.point.distance(ends.1) <= RESIDUAL {
+            (front.point, back.point) = (ends.0, ends.1);
+        }
         let curve = crossing.trace(front, back).ok_or_else(failed)?;
         Ok((curve, crossing.displacement))
     }
@@ -773,15 +867,17 @@ fn feet(curve: &Curve3D, point: Point3) -> Vec<(f64, f64)> {
         .filter_map(|i| {
             let hint = stations[i].0;
             truck_geotrait::algo::curve::search_nearest_parameter(curve, point, hint, 100)
+                // The search cannot start where the curve stops, but the distance is stationary.
+                .or_else(|| tangent(curve, hint).is_none().then_some(hint))
         })
         .map(|t| (t, curve.subs(t).distance(point)))
         .filter(|(t, distance)| t.is_finite() && distance.is_finite())
         .collect()
 }
 
-/// The only parameter of `curve`, or of its continuation, within `radius` of `point`.
-fn locate(curve: &Curve3D, point: Point3, radius: f64) -> Option<f64> {
-    let mut found = feet(curve, point)
+/// The only one of the `feet` of a point on `curve` within `radius`.
+fn unique(curve: &Curve3D, feet: Vec<(f64, f64)>, radius: f64) -> Option<f64> {
+    let mut found = feet
         .into_iter()
         .filter(|(_, distance)| *distance <= radius)
         .map(|(t, _)| t);
@@ -792,10 +888,79 @@ fn locate(curve: &Curve3D, point: Point3, radius: f64) -> Option<f64> {
         .then_some(first)
 }
 
-/// The point nearest `start` where all `supports`, and `plane` when given, meet.
+/// What a vertex has to lie on.
+#[derive(Clone, Copy)]
+enum Locus<'a> {
+    Support(&'a ModelingSurface),
+    /// The imported curve along which two supports touch.
+    Contact(&'a Curve3D),
+}
+
+impl Locus<'_> {
+    /// The nearest point. Its parameters replace the hint.
+    fn foot(&self, point: Point3, hint: &mut Option<Uv>) -> Option<Point3> {
+        match self {
+            Self::Support(surface) => {
+                let (u, v) = nearest(surface, point, *hint)?;
+                *hint = Some((u, v));
+                Some(surface.subs(u, v))
+            }
+            Self::Contact(curve) => {
+                let t = match hint {
+                    Some((t, _)) => {
+                        truck_geotrait::algo::curve::search_nearest_parameter(curve, point, *t, 100)
+                    }
+                    None => feet(curve, point)
+                        .into_iter()
+                        .min_by(|(_, a), (_, b)| a.total_cmp(b))
+                        .map(|(t, _)| t),
+                }?;
+                *hint = Some((t, 0.));
+                Some(curve.subs(t))
+            }
+        }
+    }
+
+    /// The unit normals at the parameters of a foot. A surface has one, and zero in place of the
+    /// second. A curve has none where it has no tangent.
+    fn normals(&self, (u, v): Uv) -> Option<[Vector3; 2]> {
+        match self {
+            Self::Support(surface) => Some([surface.normal(u, v), Vector3::zero()]),
+            Self::Contact(curve) => {
+                let tangent = tangent(curve, u)?;
+                let least =
+                    (0..3).min_by(|&i, &j| tangent[i].abs().total_cmp(&tangent[j].abs()))?;
+                let mut axis = Vector3::zero();
+                axis[least] = 1.;
+                let normal = tangent.cross(axis).normalize();
+                Some([normal, tangent.cross(normal)])
+            }
+        }
+    }
+
+    /// Whether `point` needs no repair. An edge only has to end within the tolerance of its
+    /// vertices.
+    fn holds(&self, point: Point3) -> bool {
+        let tolerance = match self {
+            Self::Support(_) => RESIDUAL,
+            Self::Contact(_) => TOLERANCE,
+        };
+        self.foot(point, &mut None)
+            .is_some_and(|foot| foot.distance(point) <= tolerance)
+    }
+}
+
+/// The unit tangent of `curve`, unless the curve is so slow there that its whole range would not
+/// take it farther than the tolerance.
+fn tangent(curve: &Curve3D, t: f64) -> Option<Vector3> {
+    let ((a, b), der) = (curve.range_tuple(), curve.der(t));
+    (der.magnitude() * (b - a) > TOLERANCE).then(|| der.normalize())
+}
+
+/// The point nearest `start` where all `loci`, and `plane` when given, meet.
 /// `None` unless their normals determine it.
 fn meet(
-    supports: &[&ModelingSurface],
+    loci: &[Locus<'_>],
     hints: &mut [Option<Uv>],
     plane: Option<(Point3, Vector3)>,
     start: Point3,
@@ -803,19 +968,20 @@ fn meet(
     let mut point = start;
     for _ in 0..32 {
         let (mut matrix, mut rhs, mut residual) = (Matrix3::zero(), Vector3::zero(), 0_f64);
-        let mut constrain = |foot: Point3, normal: Vector3| {
-            let distance = normal.dot(foot - point);
-            matrix += Matrix3::from_cols(normal * normal.x, normal * normal.y, normal * normal.z);
-            rhs += normal * distance;
-            residual = residual.max(distance.abs());
+        let mut constrain = |foot: Point3, normals: [Vector3; 2]| {
+            let distances = normals.map(|normal| normal.dot(foot - point));
+            for (n, distance) in normals.into_iter().zip(distances) {
+                matrix += Matrix3::from_cols(n * n.x, n * n.y, n * n.z);
+                rhs += n * distance;
+            }
+            residual = residual.max(distances[0].hypot(distances[1]));
         };
-        for (support, hint) in supports.iter().zip(&mut *hints) {
-            let (u, v) = nearest(support, point, *hint)?;
-            *hint = Some((u, v));
-            constrain(support.subs(u, v), support.normal(u, v));
+        for (locus, hint) in loci.iter().zip(&mut *hints) {
+            let foot = locus.foot(point, hint)?;
+            constrain(foot, locus.normals((*hint)?)?);
         }
         if let Some((origin, normal)) = plane {
-            constrain(origin, normal.normalize());
+            constrain(origin, [normal.normalize(), Vector3::zero()]);
         }
         // For eigenvalues a <= b <= c of the normal matrix, abc / ((b + c) / 2)^2 <= a.
         let trace = matrix.x.x + matrix.y.y + matrix.z.z;
@@ -830,7 +996,13 @@ fn meet(
         let step = matrix.invert()? * rhs;
         point += step;
         if step.magnitude() <= RESIDUAL * 1e-2 {
-            return (residual <= RESIDUAL).then_some(point);
+            // A contact only lies on its supports within the tolerance, so it is no more exact.
+            let contact = |locus: &Locus<'_>| matches!(locus, Locus::Contact(_));
+            let accepted = match loci.iter().any(contact) {
+                true => TOLERANCE,
+                false => RESIDUAL,
+            };
+            return (residual <= accepted).then_some(point);
         }
     }
     None
@@ -865,11 +1037,16 @@ enum Undetermined {
     Plane,
 }
 
-fn undetermined(supports: &[&ModelingSurface], point: Point3) -> Option<Undetermined> {
-    let normals: Vec<_> = supports
+fn undetermined(loci: &[Locus<'_>], point: Point3) -> Option<Undetermined> {
+    let normals = loci
         .iter()
-        .map(|support| nearest(support, point, None).map(|(u, v)| support.normal(u, v)))
-        .collect::<Option<_>>()?;
+        .map(|locus| {
+            let mut parameters = None;
+            locus.foot(point, &mut parameters)?;
+            locus.normals(parameters?)
+        })
+        .collect::<Option<Vec<_>>>()?
+        .concat();
     let pairs = (1..normals.len()).flat_map(|i| (0..i).map(move |j| (i, j)));
     let axis = pairs
         .map(|(i, j)| normals[i].cross(normals[j]))
@@ -884,16 +1061,11 @@ fn undetermined(supports: &[&ModelingSurface], point: Point3) -> Option<Undeterm
         .then_some(Undetermined::Direction(axis))
 }
 
-/// The point of the first support nearest `point`, if it lies on all `supports`.
-fn common_foot(supports: &[&ModelingSurface], point: Point3) -> Option<Point3> {
-    let foot = |support: &ModelingSurface, point| {
-        let (u, v) = nearest(support, point, None)?;
-        Some(support.subs(u, v))
-    };
-    let common = foot(supports.first()?, point)?;
-    supports
-        .iter()
-        .all(|support| foot(support, common).is_some_and(|p| p.distance(common) <= RESIDUAL))
+/// The point of the first locus nearest `point`, if it lies on all `loci`.
+fn common_foot(loci: &[Locus<'_>], point: Point3) -> Option<Point3> {
+    let common = loci.first()?.foot(point, &mut None)?;
+    loci.iter()
+        .all(|locus| locus.holds(common))
         .then_some(common)
 }
 
@@ -933,7 +1105,8 @@ pub(super) fn on_supports(
         .ok_or("the curve misses its surfaces, which do not cross transversally along it")
 }
 
-/// Two supports crossed by the normal planes of a guide curve, or one support below the guide.
+/// Two supports crossed by the normal planes of a guide curve, one support below the guide, or
+/// only the guide, continued to its vertices, when the supports touch along it.
 struct Crossing<'a> {
     guide: &'a Curve3D,
     supports: Vec<&'a ModelingSurface>,
@@ -947,8 +1120,8 @@ struct Crossing<'a> {
 impl Crossing<'_> {
     /// The foot on a single support. Nothing but the vertices tells where a free edge runs on it,
     /// so the guide is shifted to end there.
-    fn foot(&mut self, t: f64) -> Option<Station> {
-        let (support, (a, b), [front, back]) = (self.supports[0], self.range, self.shifts);
+    fn foot(&mut self, support: &ModelingSurface, t: f64) -> Option<Station> {
+        let ((a, b), [front, back]) = (self.range, self.shifts);
         let s = (t - a) / (b - a);
         let origin = self.guide.subs(t);
         let target = origin + front * (1. - s) + back * s;
@@ -973,12 +1146,30 @@ impl Crossing<'_> {
         })
     }
 
-    fn station(&mut self, t: f64) -> Option<Station> {
-        if self.supports.len() == 1 {
-            return self.foot(t);
+    /// A point of the guide itself. Lines and conics go on past their range.
+    fn contact(&mut self, t: f64) -> Option<Station> {
+        tangent(self.guide, t)?;
+        let point = self.guide.subs(t);
+        if !matches!(self.guide, Curve3D::Line(_) | Curve3D::Conic(_)) {
+            let (a, b) = self.guide.range_tuple();
+            let end = self.guide.subs(t.clamp(a, b));
+            self.displacement = self.displacement.max(point.distance(end));
         }
+        Some(Station {
+            t,
+            point,
+            derivative: self.guide.der(t),
+        })
+    }
+
+    fn station(&mut self, t: f64) -> Option<Station> {
+        let supports = match self.supports[..] {
+            [] => return self.contact(t),
+            [support] => return self.foot(support, t),
+            [a, b, ..] => [a, b].map(Locus::Support),
+        };
         let (origin, der, der2) = (self.guide.subs(t), self.guide.der(t), self.guide.der2(t));
-        let point = meet(&self.supports, &mut self.hints, Some((origin, der)), origin)?;
+        let point = meet(&supports, &mut self.hints, Some((origin, der)), origin)?;
         self.displacement = self.displacement.max(point.distance(origin));
         let normal = |i: usize| {
             let (u, v) = self.hints[i]?;
@@ -1239,6 +1430,28 @@ mod tests {
     }
 
     #[test]
+    fn only_contacts_with_ends_are_continued() {
+        let [p, q] = [0., 1.].map(|y| Point3::new(0., y, 0.));
+        let spline = BSplineCurve::new(KnotVec::bezier_knot(1), vec![p, q]);
+        for (guide, continued) in [
+            (Curve3D::Line(Line(p, q)), 0.),
+            (Curve3D::BSplineCurve(spline), 2.),
+        ] {
+            let mut crossing = Crossing {
+                guide: &guide,
+                supports: Vec::new(),
+                hints: Vec::new(),
+                range: (0., 3.),
+                shifts: [Vector3::zero(); 2],
+                displacement: 0.,
+            };
+            let station = crossing.station(3.).unwrap();
+            assert!(station.point.distance(Point3::new(0., 3., 0.)) < 1e-12);
+            assert!((crossing.displacement - continued).abs() < 1e-12);
+        }
+    }
+
+    #[test]
     fn crossings_need_transversal_supports() {
         let plane = |normal: Vector3| {
             let u = normal.cross(Vector3::new(0.3, 0.5, 0.7)).normalize();
@@ -1251,7 +1464,8 @@ mod tests {
         for (degrees, crosses) in [(90_f64, true), (10., true), (1., false), (0., false)] {
             let (sin, cos) = degrees.to_radians().sin_cos();
             let other = plane(Vector3::new(cos, sin, 0.));
-            let point = meet(&[&floor, &wall, &other], &mut [None; 3], None, start);
+            let planes = [&floor, &wall, &other].map(Locus::Support);
+            let point = meet(&planes, &mut [None; 3], None, start);
             assert_eq!(point.is_some(), crosses, "{degrees}");
             assert!(point.is_none_or(|p| p.distance(ORIGIN) < 1e-10));
         }

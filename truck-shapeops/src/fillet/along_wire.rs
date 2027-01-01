@@ -2163,8 +2163,8 @@ where
         range,
         bounds,
         (hint, near),
-        |t| Some(curve.subs(t)),
-        |s| Some(adjacent.subs(s)),
+        |t| curve.try_subs(t),
+        |s| adjacent.try_subs(s),
         |t| Some(curve.der(t)),
         |s| Some(adjacent.der(s)),
     )?;
@@ -2316,7 +2316,8 @@ where
 /// The arc of `curve` from `a` to `b`, less than half a turn, for a line or a conic evaluated at
 /// an affine image of its angle. Other curves give an arc that leaves them.
 fn conic_arc(curve: &impl ParametricCurve3D, a: f64, b: f64) -> Option<NurbsCurve<Vector4>> {
-    let [p, middle, q] = [a, (a + b) / 2., b].map(|t| curve.subs(t));
+    let [p, middle, q] = [a, (a + b) / 2., b].map(|t| curve.try_subs(t));
+    let (p, middle, q) = (p?, middle?, q?);
     let (u, v) = (curve.der(a), curve.der(b));
     let (chord, turn) = (q - p, u.cross(v));
     let points = if turn.magnitude() <= TOLERANCE * u.magnitude() * v.magnitude() {

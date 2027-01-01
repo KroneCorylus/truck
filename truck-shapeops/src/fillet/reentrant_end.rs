@@ -63,26 +63,29 @@ fn end_face(shell: &Shell, wire: &Wire, vertex: &truck_modeling::Vertex) -> Opti
     ends.next().is_none().then_some(index)
 }
 
-/// `face` with a surface that goes on past its domain for about the length `reach`.
 fn continue_face(face: &Face, point: Point3, reach: f64) -> Option<Face> {
-    let surface = face.surface();
+    let surface = continue_support(&face.surface(), point, reach)?;
+    let mut wider = Face::try_new(face.absolute_boundaries().clone(), surface).ok()?;
+    if !face.orientation() {
+        wider.invert();
+    }
+    Some(wider)
+}
+
+/// `surface`, which passes through `point`, with a domain that goes on for about the length `reach`.
+pub(super) fn continue_support(surface: &Surface, point: Point3, reach: f64) -> Option<Surface> {
     let (u, v) = surface.search_parameter(point, None, 100)?;
     let speeds = [surface.uder(u, v), surface.vder(u, v)].map(|der| der.magnitude());
     let (urange, vrange) = surface.try_range_tuple();
     let (Some(urange), Some(vrange)) = (urange, vrange) else {
-        return Some(face.clone());
+        return Some(surface.clone());
     };
     let wider = |(a, b): (f64, f64), speed: f64| {
         let step = reach / speed;
         step.is_finite().then_some((a - step, b + step))
     };
     let ranges = [wider(urange, speeds[0])?, wider(vrange, speeds[1])?];
-    let surface = modeling::spline_clearance::continue_surface(&surface, ranges)?;
-    let mut wider = Face::try_new(face.absolute_boundaries().clone(), surface).ok()?;
-    if !face.orientation() {
-        wider.invert();
-    }
-    Some(wider)
+    modeling::spline_clearance::continue_surface(surface, ranges)
 }
 
 /// Continues `edge`, which leaves the chain between a face beside it and its end face, past the

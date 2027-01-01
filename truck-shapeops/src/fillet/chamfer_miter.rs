@@ -5,7 +5,7 @@ use truck_base::diagnostics::{Code, Diagnostic};
 use truck_modeling::*;
 
 #[path = "chamfer_spline_network.rs"]
-mod chamfer_spline_network;
+pub(super) mod chamfer_spline_network;
 
 /// A blended shell, and the selected edge behind each face it adds after the original ones.
 /// Faces that only fill a junction have no edge.

@@ -1,7 +1,9 @@
 //! Blends on shells that need not be closed.
 use super::chain_guide::{ChainGuide, GuideEdge, GuideEnd, Supports};
 use super::chamfer::{interpolate, ContactExtent, DistanceMode};
+use super::chamfer_miter::chamfer_spline_network::{self, Size};
 use super::*;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::ops::Bound;
 use std::result::Result;
 use truck_base::diagnostics::{validate_tolerance, Code, Diagnostic};
@@ -248,6 +250,51 @@ pub fn try_fillet_shell_along_wire<R: ScalarFunctionD1>(
         .map_err(|error| error.operation(operation))
 }
 
+/// Rounds edges of an oriented shell, open or closed, each with a constant radius. They may meet at
+/// corners of three edges.
+///
+/// Each edge ends like a wire of its own in [`try_fillet_shell_along_wire`]. Faces keep their
+/// order. The rounds follow in the order of `edges`, and then those that only pass through corners.
+///
+/// - Two edges that bend the same way meet in a crease. Some are refused where the shell goes round
+///   the outside of the corner.
+/// - Three edges are rounded as if the one that bends the other way came first, or else the one with
+///   the largest radius. The ball of the other two then rolls round its end. Those two need the same
+///   radius, and three equal radii where all edges bend the same way are refused.
+///
+/// Edges that run on smoothly into each other are refused. Pass them as one wire to
+/// [`try_fillet_shell_along_wire`]. So are two edges that bend opposite ways without the third.
+pub fn try_fillet_shell_edges(
+    shell: &Shell,
+    edges: &[(truck_modeling::Edge, f64)],
+    tol: f64,
+) -> Result<Shell, Diagnostic> {
+    let operation = "fillet_shell_edges";
+    let wire: Wire = edges.iter().map(|(edge, _)| edge.clone()).collect();
+    validate(shell, &wire, tol, operation)?;
+    let mut seen = HashSet::default();
+    for (i, (edge, radius)) in edges.iter().enumerate() {
+        modeling::positive(*radius, "radius", operation).map_err(|error| error.selection(i))?;
+        if !seen.insert(edge.id()) {
+            let error = Diagnostic::new(Code::DuplicateSelection, operation, "validate_input");
+            return Err(error.selection(i));
+        }
+    }
+    shell_rounds::blend(shell, edges, tol, operation, |shell, wire, radius| {
+        try_fillet_shell_along_wire(shell, wire, radius, tol)
+    })
+    .map(|(blended, places)| in_order(shell, blended, places.into_iter()))
+    .map_err(|error| error.operation(operation))
+}
+
+/// `blended` with the faces after those of `original` sorted by their `places`.
+fn in_order(original: &Shell, mut blended: Shell, places: impl Iterator<Item = usize>) -> Shell {
+    let mut new: Vec<_> = places.zip(blended.split_off(original.len())).collect();
+    new.sort_by_key(|(place, _)| *place);
+    blended.extend(new.into_iter().map(|(_, face)| face));
+    blended
+}
+
 /// Chamfers a tangent-continuous wire of an oriented shell, open or closed.
 ///
 /// The ends and the result are those of [`try_fillet_shell_along_wire`], but a contact may also
@@ -268,32 +315,8 @@ pub fn try_chamfer_shell_along_wire(
 ) -> Result<Shell, Diagnostic> {
     let operation = "chamfer_shell_along_wire";
     validate(shell, wire, tol, operation)?;
-    let (distances, mode) = match size {
-        ChamferSize::Chords(d0, d1) => ((d0, d1), DistanceMode::NormalSection),
-        ChamferSize::Projected(d0, d1) => ((d0, d1), DistanceMode::TangentProjection),
-        ChamferSize::Angle {
-            reference,
-            distance,
-            angle: Rad(radians),
-        } => {
-            if !radians.is_finite() || radians <= 0. || radians >= std::f64::consts::FRAC_PI_2 {
-                let error = Diagnostic::new(Code::InvalidParameter, operation, "validate_input");
-                return Err(error.parameter("angle", radians));
-            }
-            let reference_side = side_of(shell, wire, reference).ok_or_else(|| {
-                Diagnostic::new(Code::UnsupportedTopology, operation, "validate_reference")
-            })?;
-            let mode = DistanceMode::NormalSectionAngle {
-                reference_side,
-                radians,
-            };
-            ((distance, distance), mode)
-        }
-    };
-    let widest = match size {
-        ChamferSize::Angle { angle, .. } => distances.0 * angle.0.tan().max(1.),
-        _ => distances.0.max(distances.1),
-    };
+    let (distances, mode) = lengths(shell, wire, size, operation)?;
+    let widest = widest(distances, mode);
     let guide = |passes_corners: bool| {
         let mut guide = chain_guide(shell, wire, widest, passes_corners, tol, operation)?;
         let supports = wire.iter().map(|edge| supports(shell, edge));
@@ -328,6 +351,128 @@ pub fn try_chamfer_shell_along_wire(
     })
     .and_then(|(blended, continued)| check(shell, blended, &continued, tol))
     .map_err(|error| error.operation(operation))
+}
+
+/// Chamfers edges of an oriented shell, open or closed, each with its own size. They may meet at
+/// corners of three edges.
+///
+/// The sides of a size follow the direction in which its edge is given, as for a wire of that edge
+/// in [`try_chamfer_shell_along_wire`]. Faces keep their order. The bevels follow in the order of
+/// `edges`, and then the faces that fill corners.
+///
+/// - An edge may end alone on the free boundary, where the boundary continues across the bevel as
+///   in [`try_chamfer_shell_along_wire`], or on a third face that both contacts reach. Unlike there,
+///   a contact that passes a re-entrant corner of its face is refused.
+/// - Two edges that bend the same way meet in a miter. If they are not equally deep on the third
+///   edge, the deeper bevel goes on across the other one's face, or across the continuation of that
+///   face if the shell goes round the corner there.
+/// - Three edges are joined by a face with four sides: one bevel keeps its width, and the others end
+///   at their normal sections through its contacts. That bevel is the one of the edge that bends the
+///   other way, and otherwise the one that reaches furthest along the other edges. If the sections
+///   nearly meet, a triangle takes their place.
+///
+/// Edges that run on smoothly into each other are refused. Pass them as one wire to
+/// [`try_chamfer_shell_along_wire`]. So are two edges that bend opposite ways without the third,
+/// and three edges where two bevels reach equally far but not all three, since either could keep its
+/// width. Bevels that leave the faces beside them or cut into others are rejected.
+pub fn try_chamfer_shell_edges(
+    shell: &Shell,
+    edges: &[(truck_modeling::Edge, ChamferSize)],
+    tol: f64,
+) -> Result<Shell, Diagnostic> {
+    let operation = "chamfer_shell_edges";
+    let wire: Wire = edges.iter().map(|(edge, _)| edge.clone()).collect();
+    validate(shell, &wire, tol, operation)?;
+    let selected: HashSet<_> = wire.iter().map(|edge| edge.id()).collect();
+    let data = planar::collect_open_neighborhood(shell, &selected, operation)?;
+    let mut sizes = HashMap::default();
+    for (i, (edge, size)) in edges.iter().enumerate() {
+        let error = |code, stage| Diagnostic::new(code, operation, stage).selection(i);
+        // The sides of the network follow the edge itself.
+        let alone = Wire::from(vec![edge.absolute_clone()]);
+        let size = match *size {
+            ChamferSize::Chords(d0, d1) if !edge.orientation() => ChamferSize::Chords(d1, d0),
+            ChamferSize::Projected(d0, d1) if !edge.orientation() => ChamferSize::Projected(d1, d0),
+            size => size,
+        };
+        let (distances, mode) =
+            lengths(shell, &alone, size, operation).map_err(|error| error.selection(i))?;
+        for (name, distance) in [("d0", distances.0), ("d1", distances.1)] {
+            modeling::positive(distance, name, operation).map_err(|error| error.selection(i))?;
+        }
+        let curve = edge.curve();
+        let (a, b) = curve.range_tuple();
+        let supports = data.sides[data.edge_index[&edge.id()]].map(|f| shell[f].oriented_surface());
+        let at = |t| chamfer::setbacks(&curve, supports.each_ref(), t, distances, mode);
+        let (front, back) = at(a)
+            .zip(at(b))
+            .ok_or_else(|| error(Code::BlendConstructionFailed, "find_contact"))?;
+        let size = Size {
+            distances,
+            mode,
+            setbacks: [front[0].max(back[0]), front[1].max(back[1])],
+            guide: Some(chain_guide(
+                shell,
+                &alone,
+                widest(distances, mode),
+                false,
+                tol,
+                operation,
+            )?),
+        };
+        if sizes.insert(edge.id(), size).is_some() {
+            return Err(error(Code::DuplicateSelection, "validate_input"));
+        }
+    }
+    chamfer_spline_network::construct_on_shell(shell, &sizes, &data, tol)
+        .map(|(blended, sources)| {
+            let place = |source: Option<_>| edges.iter().position(|(e, _)| Some(e.id()) == source);
+            let places = sources
+                .into_iter()
+                .map(|source| place(source).unwrap_or(edges.len()));
+            in_order(shell, blended, places)
+        })
+        .and_then(|blended| check(shell, blended, &[], tol))
+        .map_err(|error| error.operation(operation))
+}
+
+/// The distances of `size` on the sides of `wire`, and how they are measured.
+fn lengths(
+    shell: &Shell,
+    wire: &Wire,
+    size: ChamferSize,
+    operation: &'static str,
+) -> Result<((f64, f64), DistanceMode), Diagnostic> {
+    let error = |code, stage| Diagnostic::new(code, operation, stage);
+    Ok(match size {
+        ChamferSize::Chords(d0, d1) => ((d0, d1), DistanceMode::NormalSection),
+        ChamferSize::Projected(d0, d1) => ((d0, d1), DistanceMode::TangentProjection),
+        ChamferSize::Angle {
+            reference,
+            distance,
+            angle: Rad(radians),
+        } => {
+            if !radians.is_finite() || radians <= 0. || radians >= std::f64::consts::FRAC_PI_2 {
+                let error = error(Code::InvalidParameter, "validate_input");
+                return Err(error.parameter("angle", radians));
+            }
+            let reference_side = side_of(shell, wire, reference)
+                .ok_or_else(|| error(Code::UnsupportedTopology, "validate_reference"))?;
+            let mode = DistanceMode::NormalSectionAngle {
+                reference_side,
+                radians,
+            };
+            ((distance, distance), mode)
+        }
+    })
+}
+
+/// A distance that no contact is further from the wire than, roughly.
+fn widest(distances: (f64, f64), mode: DistanceMode) -> f64 {
+    match mode {
+        DistanceMode::NormalSectionAngle { radians, .. } => distances.0 * radians.tan().max(1.),
+        _ => distances.0.max(distances.1),
+    }
 }
 
 /// The guide of a chamfer that reaches `distance` from `wire`, unless a turn between two edges

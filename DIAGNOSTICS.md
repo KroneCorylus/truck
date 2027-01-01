@@ -84,7 +84,7 @@ computations with extreme control point values.
 | Shell partitions | `try_split_shell`, `try_split_shell_by_plane`, `try_trim_shell` |
 | Booleans | `try_and`, `try_or`, `try_subtract`, `try_subtract_with_effect`, `try_solid_components` |
 | Modeling blends | `try_fillet_solid_edges`, `try_fillet_solid_edges_with_history`, `try_fillet_solid_edges_with_sources`, `try_fillet_solid_edges_with_radii`, `try_fillet_solid_along_wire`, `try_chamfer_solid_edge`, `try_chamfer_solid_edges`, `try_chamfer_solid_edges_with_distances`, `try_chamfer_solid_edges_with_history`, `try_chamfer_solid_along_wire`, `try_chamfer_solid_along_wire_chord`, `try_chamfer_solid_along_wire_angle` |
-| Shell blends | `try_fillet_edges`, `try_fillet_shell_along_wire`, `try_chamfer_shell_along_wire` |
+| Shell blends | `try_fillet_edges`, `try_fillet_shell_along_wire`, `try_fillet_shell_edges`, `try_chamfer_shell_along_wire`, `try_chamfer_shell_edges` |
 | Local operations | `try_move_faces`, `try_offset_faces`, `try_replace_surfaces`, `try_delete_face`, `try_draft`, `try_shell`, `try_thicken`, `try_thicken_between`, `try_intersect_surfaces` |
 | Meshing | `triangulation_with_diagnostics`, `robust_triangulation_with_diagnostics`, `try_triangulation` |
 | STEP | `Table::from_step_with_diagnostics`, `record_diagnostics`, `to_compressed_shell_with_diagnostics`, `to_compressed_solid_with_diagnostics` |
@@ -206,22 +206,32 @@ an island inside one. The check compares meshes at the requested tolerance. A fa
 mesh is replaced by its whole surface. If the new face comes within a few tolerances of that,
 the result is `TRUCK_PROJECTION_FAILED` at `sample_boundary` where a boundary could not be
 sampled, and `TRUCK_TESSELLATION_FAILED` at `validate_clearance` otherwise. Faces that share a
-vertex with the new one are not covered. `try_fillet_shell_along_wire` and
-`try_chamfer_shell_along_wire` make the same comparison within their shell. `try_fillet_edges`
-does not, and only accepts closed convex planar shells.
+vertex with the new one are not covered. `try_fillet_shell_along_wire`,
+`try_fillet_shell_edges`, `try_chamfer_shell_along_wire` and `try_chamfer_shell_edges` make the
+same comparison within their shell. `try_fillet_edges` does not, and only accepts closed convex
+planar shells.
+
+`try_fillet_shell_edges` and `try_chamfer_shell_edges` refuse a corner at one of these stages:
+
+| Stage | Meaning |
+| --- | --- |
+| `validate_corner` | The edges at a vertex do not form a corner of three, run on smoothly, or are two that bend opposite ways. A chamfer also stops here if the face that fills the corner folds or leaves its boundary. |
+| `select_corner` | No edge comes first: two bevels reach equally far, or the radii leave no order of the rounds. |
+| `trim_corner` | A contact misses the edge or the other contact that should end it. |
 
 A blend that trims a planar or curved face past one of its holes returns
 `TRUCK_OUTSIDE_NEIGHBOUR` at `validate_trims`. On curved faces this needs an outer loop that
 closes in the parameters of the surface, unlike the rims of an unsplit cylinder.
 
-Every fillet and chamfer of a solid, and of a wire of a shell, first checks the faces with several
-boundaries. If these disagree about the side of the face, for example because a hole runs the same
-way round as the outer loop, it returns `TRUCK_INVALID_INPUT_TOPOLOGY` at `validate_trims` with the
-index of the face. In a solid this covers every shell, including cavities that the blend does not
-touch, and the error has the index of the shell. Errors in the selection come first. Meshes of
-shells and of compressed shells leave such a face out. Two cases are not refused: boundaries that
-are inverted together on a periodic surface, such as both rims of a cylinder, which bound the rest
-of that surface, and faces with a boundary that cannot be followed on its surface.
+Every fillet and chamfer of a solid, and of a wire or edges of a shell, first checks the faces
+with several boundaries. If these disagree about the side of the face, for example because a hole
+runs the same way round as the outer loop, it returns `TRUCK_INVALID_INPUT_TOPOLOGY` at
+`validate_trims` with the index of the face. In a solid this covers every shell, including
+cavities that the blend does not touch, and the error has the index of the shell. Errors in the
+selection come first. Meshes of shells and of compressed shells leave such a face out. Two cases
+are not refused: boundaries that are inverted together on a periodic surface, such as both rims
+of a cylinder, which bound the rest of that surface, and faces with a boundary that cannot be
+followed on its surface.
 
 A chamfer that trims a planar face returns `TRUCK_PROJECTION_FAILED` at `sample_boundary` when
 an intersection curve in the boundary has no point at some parameter. So does

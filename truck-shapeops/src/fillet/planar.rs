@@ -281,6 +281,25 @@ pub(super) fn collect_neighborhood(
     operation: &'static str,
     curved_fillets: bool,
 ) -> Result<Neighborhood, Diagnostic> {
+    collect(shell, selected, operation, curved_fillets, false)
+}
+
+/// The same for a shell with a free boundary. An edge there has its only face on both sides.
+pub(super) fn collect_open_neighborhood(
+    shell: &Shell,
+    selected: &HashSet<EdgeID>,
+    operation: &'static str,
+) -> Result<Neighborhood, Diagnostic> {
+    collect(shell, selected, operation, false, true)
+}
+
+fn collect(
+    shell: &Shell,
+    selected: &HashSet<EdgeID>,
+    operation: &'static str,
+    curved_fillets: bool,
+    open: bool,
+) -> Result<Neighborhood, Diagnostic> {
     let error = |code| Diagnostic::new(code, operation, "validate_neighborhood");
     let mut vertices = Vec::new();
     let mut vertex_index = HashMap::default();
@@ -321,13 +340,11 @@ pub(super) fn collect_neighborhood(
     let mut incident = vec![Vec::new(); vertices.len()];
     let mut sides = Vec::new();
     for (k, edge) in original_edges.iter().enumerate() {
-        let [(a, forward), (b, backward)] = edge_faces[k][..] else {
-            return Err(error(Code::UnsupportedTopology));
-        };
-        if forward == backward {
-            return Err(error(Code::UnsupportedTopology));
-        }
-        sides.push(if forward { [a, b] } else { [b, a] });
+        sides.push(match edge_faces[k][..] {
+            [(a, true), (b, false)] | [(b, false), (a, true)] => [a, b],
+            [(a, _)] if open => [a, a],
+            _ => return Err(error(Code::UnsupportedTopology)),
+        });
         for v in [edge.front(), edge.back()] {
             incident[vertex_index[&v.id()]].push(k);
         }

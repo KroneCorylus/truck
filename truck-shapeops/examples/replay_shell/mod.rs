@@ -178,24 +178,27 @@ fn blend_open(
             Err(report) => return Ok(Err(report)),
         };
         let edges: Vec<_> = selected.iter().map(|(edge, _)| edge.clone()).collect();
-        let Some(wire) = as_wire(&edges) else {
+        let wire = as_wire(&edges);
+        let along = wire.and_then(|wire| Some((chamfer_size(input, &selected, &wire)?, wire)));
+        stage.set("blend");
+        if let Some((size, wire)) = along {
+            let blended = try_chamfer_shell_along_wire(input, &wire, size, TOL);
+            // Where the wire turns, its edges meet at a corner.
+            if !matches!(&blended, Err(error) if error.stage == "validate_wire") {
+                return Ok(Ok(blended));
+            }
+        }
+        let sizes = selected.iter().map(|one| {
+            let wire = Wire::from(vec![one.0.clone()]);
+            Some((
+                one.0.clone(),
+                chamfer_size(input, std::slice::from_ref(one), &wire)?,
+            ))
+        });
+        let Some(sizes) = sizes.collect::<Option<Vec<_>>>() else {
             return corner();
         };
-        let size =
-            if let Some((reference, distance, angle)) = angle_request(input, &selected, &wire) {
-                ChamferSize::Angle {
-                    reference,
-                    distance,
-                    angle: Rad(angle),
-                }
-            } else {
-                let Some([d0, d1]) = wire_distances(input, &wire, &assignments(&selected)) else {
-                    return corner();
-                };
-                ChamferSize::Chords(d0, d1)
-            };
-        stage.set("blend");
-        return Ok(Ok(try_chamfer_shell_along_wire(input, &wire, size, TOL)));
+        return Ok(Ok(try_chamfer_shell_edges(input, &sizes, TOL)));
     }
     if schema != 3 {
         return Err("Shell replay requires native fillet contours".into());
@@ -206,9 +209,26 @@ fn blend_open(
     };
     let edges: Vec<_> = selected.iter().map(|(edge, _)| edge.clone()).collect();
     let radius = selected[0].1;
-    let (Some(wire), true) = (as_wire(&edges), selected.iter().all(|(_, r)| *r == radius)) else {
-        return corner();
-    };
     stage.set("blend");
+    let (Some(wire), true) = (as_wire(&edges), selected.iter().all(|(_, r)| *r == radius)) else {
+        return Ok(Ok(try_fillet_shell_edges(input, &selected, TOL)));
+    };
     Ok(Ok(try_fillet_shell_along_wire(input, &wire, radius, TOL)))
+}
+
+/// The one size of a chamfer along `wire`, if it has only one.
+fn chamfer_size(
+    input: &Shell,
+    selected: &[(Edge, ChamferParameters)],
+    wire: &Wire,
+) -> Option<ChamferSize> {
+    if let Some((reference, distance, angle)) = angle_request(input, selected, wire) {
+        return Some(ChamferSize::Angle {
+            reference,
+            distance,
+            angle: Rad(angle),
+        });
+    }
+    let [d0, d1] = wire_distances(input, wire, &assignments(selected))?;
+    Some(ChamferSize::Chords(d0, d1))
 }

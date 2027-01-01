@@ -2195,7 +2195,7 @@
         "fillet"
       ],
       "occt_scope": "Shell input and explicit free-boundary endpoint state.",
-      "truck_scope": "Fillets of one radius and chamfers by two chords, by two lengths along the tangent planes or by a length and an angle follow a tangent chain of an open shell that is closed or ends on the free boundary. Tests compare areas, contacts and end curves with values derived apart from the construction. The new faces are compared with the faces that share no vertex with them, and trimmed holes and the boundary of the result are checked. Shells and solids with a hole on the wrong side of its boundary are refused, except where all loops of a periodic face are turned together. Two bevels meet in the section where a contact crosses a seam that leaves the chain obliquely. Seams on both sides of a vertex that cross the contacts in different sections, contacts that cross themselves, and corners of several selected edges are not supported. At an end inside the shell a chamfer continues behind the edges it consumes, but not out of the shell across a second free boundary there. A chamfer that ends at a re-entrant corner, where its contact misses the edge that leaves the chain, continues the face at the end past the corner. Rounds only continue lines and conics there. The app uses the functions for solids, which require closed output. The 96 shell captures are in scope and counted apart from the solids. They use 44 distinct input shapes: 94 captures start from 42 open shells and two from one closed shell each.",
+      "truck_scope": "Fillets of one radius and chamfers by two chords, by two lengths along the tangent planes or by a length and an angle follow a tangent chain of an open shell that is closed or ends on the free boundary. Tests compare areas, contacts and end curves with values derived apart from the construction. The new faces are compared with the faces that share no vertex with them, and trimmed holes and the boundary of the result are checked. Shells and solids with a hole on the wrong side of its boundary are refused, except where all loops of a periodic face are turned together. Two bevels meet in the section where a contact crosses a seam that leaves the chain obliquely. Seams on both sides of a vertex that cross the contacts in different sections and contacts that cross themselves are not supported. Two or three selected edges also meet at a corner inside the shell, each with its own size. Two bevels meet in a miter, and a face with four sides or a triangle joins three. Two rounds meet in a crease, and with three a ball rolls round the end of the first round. One of three edges may bend the other way. Chains that run on smoothly into a corner, more than three edges at a vertex, two edges of opposite bend without the third, three equal rounds of one bend, and ties between bevels or rounds are refused. At an end inside the shell a chamfer continues behind the edges it consumes, but not out of the shell across a second free boundary there. A chamfer that ends at a re-entrant corner, where its contact misses the edge that leaves the chain, continues the face at the end past the corner. Rounds only continue lines and conics there. The app uses the functions for solids, which require closed output. The 96 shell captures are in scope and counted apart from the solids. They use 44 distinct input shapes: 94 captures start from 42 open shells and two from one closed shell each.",
       "evidence": [
         {
           "repo": "occt",
@@ -2226,6 +2226,72 @@
           "path": "truck-shapeops/src/fillet/open_shell.rs",
           "find": "pub fn try_chamfer_shell_along_wire",
           "role": "implementation"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/src/fillet/open_shell.rs",
+          "find": "pub fn try_chamfer_shell_edges",
+          "role": "implementation"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/src/fillet/open_shell.rs",
+          "find": "pub fn try_fillet_shell_edges",
+          "role": "implementation"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/shell_corners.rs",
+          "find": "fn two_bevels_meet_in_a_miter",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/shell_corners.rs",
+          "find": "fn the_widest_of_three_bevels_keeps_its_width",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/shell_corners.rs",
+          "find": "fn a_bevel_that_bends_the_other_way_keeps_its_width",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/shell_corners.rs",
+          "find": "fn a_tie_between_two_bevels_is_refused",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/shell_corners.rs",
+          "find": "fn unsupported_selections_are_refused",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/bent_shell_corners.rs",
+          "find": "fn bevels_along_a_bent_wall_keep_their_size_up_to_the_corner",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/shell_corner_rounds.rs",
+          "find": "fn a_ball_rolls_round_the_end_of_the_first_round",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/shell_corner_rounds.rs",
+          "find": "fn two_rounds_meet_in_a_crease",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/shell_corner_rounds.rs",
+          "find": "fn unsupported_rounds_are_refused",
+          "role": "test"
         },
         {
           "repo": "truck",
@@ -2427,6 +2493,18 @@
         },
         {
           "repo": "truck",
+          "path": "truck-stepio/tests/contact_repair.rs",
+          "find": "fn e6_is_repaired",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-stepio/tests/contact_repair.rs",
+          "find": "fn captures_that_miss_their_geometry_by_more_than_the_budget_are_refused",
+          "role": "test"
+        },
+        {
+          "repo": "truck",
           "path": "audits/fillet-chamfer/capture/README.md",
           "find": "## Shells",
           "role": "replay-report"
@@ -2449,7 +2527,8 @@
         "The shell replay of 2026-12-31, with the changes after 29007836, covers all 96 shell captures apart from the 560 solids. 32 build and 15 pass the shell comparison: valid shells with equal boundary loops, areas within 0.001 times the edge length, and sampled two-way distances of surfaces and free boundaries within 0.001. The kernel refuses 36, the replay refuses the selections of 18, and 10 inputs are not imported. Of the 17 that build and do not pass, 11 differ by 1.1e-3 to 2.1e-2 only along the curve across a free end. The other six are A7 (3), whose OCCT chords vary from 0.055 to 0.108 for a requested 0.08, blend/simple J7, whose STEP input is 180 away from the native one, and R2 and U9. There sampled points of OCCT's rounds miss the rolling ball by up to 0.084 and 4.4, and Truck's by up to 2.7e-4 and 4e-6. The distances are samples and no bounds, and chamfers have no such check. No parity upgrade.",
         "A second shell replay on 2026-12-31, with the changes after 4052e4a7, builds 39 of the 96 and 19 pass. The seven new builds are chamfer/{dist_angle,dist_dist,equal_dist}/E7 and {dist_dist,equal_dist}/{A1,F1}; the three E7 and dist_dist/A1 pass. The other 89 have the same results, and the 32 that built before have the same STEP data apart from the file header. Both F1 differ, by 0.011 and 0.024, only along the curve across a free end, which makes 13 such captures. equal_dist/A1 fails by 0.0103 at one sample that lies 0.0138 outside the trim of its face; separate samples inside the trim differ by at most 2.4e-4. The kernel refuses 29, among them dist_angle/F1, whose contact crosses itself at a bend. At nine sampled sections there OCCT's bevel leans by up to 33.2 degrees where 30 is requested. No parity upgrade.",
         "A third shell replay on 2027-01-01, with the changes after 9fa84638, builds 50 of the 96 and 23 pass. The kernel refuses 18, the replay refuses the selections of 18, and 10 inputs are not imported. The 11 new builds are the sequence steps in which a bevel consumes an edge at one end and reaches the free boundary at the other. The other 85 have the same results, and the 39 that built before have the same STEP data apart from the file header. dist_dist_sequence/{B3/002,B4/002} and equal_dist_sequence/{B1/002,B3/003} pass. Six differ by 1.03e-3 to 1.87e-2 only along the curve across a free end, which makes 19 such captures: dist_angle_sequence/{B2/002,B3/003,B4/003}, dist_dist_sequence/{B2/002,B3/003} and equal_dist_sequence/B2/002. dist_dist_sequence/B4/003 differs by 1.08e-3 at the consumed end. OCCT's sampled setbacks are off there by 7.9e-4 and 8.9e-4 from the requested 0.1 and 0.08, Truck's by at most 1.1e-9. 14 sequence steps are still refused at trim_faces because a contact misses the edge that leaves the chain. No parity upgrade.",
-        "A fourth shell replay on 2027-01-01, with the changes after 286a619f, builds 64 of the 96 and 31 pass. The kernel refuses 4, the replay refuses the selections of 18, and 10 inputs are not imported. The 14 new builds are the sequence steps that end at a re-entrant corner: dist_angle_sequence/{B5,B5/002,B7,B7/002,B8/002,B8/003}, dist_dist_sequence/{B5,B5/002,B6,B6/002} and equal_dist_sequence/{B6,B6/002,B8/002,B8/003}. The other 82 have the same results. Apart from the file header, 47 of the 50 that built before have the same STEP data. The numbers in the three A7 files differ by at most 1.1e-13 of their size, or of 1 if they are smaller, because STEP import now normalizes the directions of a placement. Eight pass. The first steps of dist_angle_sequence/{B5,B7}, dist_dist_sequence/{B5,B6} and equal_dist_sequence/B6 differ by 4.3e-3 to 5.2e-3, only on the face continued past the corner and where the bevel meets it. Truck continues the polynomials of that face. OCCT's face equals them inside the original domain within 4.4e-16 and leaves them outside, by 7.9e-4 at 1.05 and 6.7e-3 at 1.15 for a domain that ends at 1. Nothing in the input decides between the two. dist_angle_sequence/B7/002 differs by 4.2e-3 at 5.5e-3 from a vertex of OCCT's result with the stored tolerance 0.016, where OCCT's faces leave a gap. No parity upgrade."
+        "A fourth shell replay on 2027-01-01, with the changes after 286a619f, builds 64 of the 96 and 31 pass. The kernel refuses 4, the replay refuses the selections of 18, and 10 inputs are not imported. The 14 new builds are the sequence steps that end at a re-entrant corner: dist_angle_sequence/{B5,B5/002,B7,B7/002,B8/002,B8/003}, dist_dist_sequence/{B5,B5/002,B6,B6/002} and equal_dist_sequence/{B6,B6/002,B8/002,B8/003}. The other 82 have the same results. Apart from the file header, 47 of the 50 that built before have the same STEP data. The numbers in the three A7 files differ by at most 1.1e-13 of their size, or of 1 if they are smaller, because STEP import now normalizes the directions of a placement. Eight pass. The first steps of dist_angle_sequence/{B5,B7}, dist_dist_sequence/{B5,B6} and equal_dist_sequence/B6 differ by 4.3e-3 to 5.2e-3, only on the face continued past the corner and where the bevel meets it. Truck continues the polynomials of that face. OCCT's face equals them inside the original domain within 4.4e-16 and leaves them outside, by 7.9e-4 at 1.05 and 6.7e-3 at 1.15 for a domain that ends at 1. Nothing in the input decides between the two. dist_angle_sequence/B7/002 differs by 4.2e-3 at 5.5e-3 from a vertex of OCCT's result with the stored tolerance 0.016, where OCCT's faces leave a gap. No parity upgrade.",
+        "A fifth shell replay on 2027-01-01, with the changes after f12d90a3, builds 87 of the 96 and 41 pass. The kernel refuses seven and two inputs are not imported. 21 of the 23 new builds are the captures with a corner: chamfer/{dist_angle,dist_dist,equal_dist}_complex/B* and blend/simple/R1. Ten of them pass: dist_angle_complex/{B8,B9}, dist_dist_complex/{B5,B9}, equal_dist_complex/{B1,B3,B6,B8,B9} and R1. The other eleven differ by 1.3e-3 to 1.9e-2 at the curve across a free end, and in dist_dist_complex/B8 also by 0.01 on the bevel beside it. An independent measurement puts the contacts of the 20 chamfers within 7.9e-6 of the request, and it finds sizes 1% too large and angles 1 degree too wide. The other two, {equal_dist,dist_angle}/E6, build because the import now repairs faces that touch, and differ by 7.4e-3 and 5.2e-3. It also imports */E9, dist_dist/E6 and blend/simple/{R5,R6}, which the kernel refuses. The 64 that built before have the same results. Apart from the file header, 55 of them have the same STEP data. The nine others, {dist_angle,dist_dist,equal_dist}/{E7,E8}, {dist_dist,equal_dist}/F1 and blend/simple/R2, changed with the import repair, and no compared distance changes by more than 8.7e-11. The same kernel with the former import writes the nine as before. Inputs without the blend, other results and sizes 10% too large fail the comparison for the ten new passes and three earlier ones. No parity upgrade."
       ]
     },
     {
@@ -3006,7 +3085,7 @@
         "fillet"
       ],
       "occt_scope": "Constrained patch filling after intersection of blend strips.",
-      "truck_scope": "At corners of three edges the ball also rolls between cylinder walls, cones, an ellipsoid and a closed spline wall: two selected edges beside an unselected one meet in a crease, three of one sense close with part of a sphere, and a selected edge of the opposite sense is rounded first. Faces that a seam splits at a vertex of the wire are treated as one where they share a plane, cylinder, cone, sphere or torus, and are trimmed at their seams again. Other corners of more than three faces with a curved support are unsupported or unverified. Chamfers on smooth spline supports may meet at convex trivalent corners with at most two selected edges.",
+      "truck_scope": "At corners of three edges the ball also rolls between cylinder walls, cones, an ellipsoid and a closed spline wall: two selected edges beside an unselected one meet in a crease, three of one sense close with part of a sphere, and a selected edge of the opposite sense is rounded first. Faces that a seam splits at a vertex of the wire are treated as one where they share a plane, cylinder, cone, sphere or torus, and are trimmed at their seams again. Other corners of more than three faces with a curved support are unsupported or unverified. Chamfers of a solid on smooth spline supports may meet at convex trivalent corners with at most two selected edges. In a shell all three may be selected, and one of them may bend the other way.",
       "evidence": [
         {
           "repo": "occt",
@@ -3127,6 +3206,12 @@
           "path": "truck-shapeops/tests/split_supports.rs",
           "find": "fn a_straight_contact_meets_one_curved_seam_twice",
           "role": "test"
+        },
+        {
+          "repo": "truck",
+          "path": "truck-shapeops/tests/bent_shell_corners.rs",
+          "find": "fn bevels_along_a_bent_wall_keep_their_size_up_to_the_corner",
+          "role": "test"
         }
       ],
       "required_outcome": "Close multi-blend corners on general curved supports with valid contact and continuity, independent of patch construction method.",
@@ -3145,7 +3230,8 @@
         "A second release replay on 2026-12-31, with the changes after 29007836, covers all 648 exact-knot captures. Of the 560 solids, 555 build and 490 pass the limited comparison. The two new builds are blend/complex/G9 capture 002 and blend/simple/X1 capture 002; neither passes. The other 553 have the same results and, apart from the file header, the same STEP data as before. The five failures are the tied chamfer corners. The comparison samples both surfaces and does not bound the largest distance between them. The 88 captures without a solid are not in these counts. No parity upgrade.",
         "A third release replay on 2026-12-31, with the changes after 4052e4a7, covers all 648 exact-knot captures. All have the same result as in the second replay: 555 of the 560 solids build and 490 pass the limited comparison, with the same distances. Apart from the file header, the STEP data of all 555 is the same. No parity upgrade.",
         "A fourth release replay on 2027-01-01, with the changes after 9fa84638, covers all 648 exact-knot captures. All have the same result as in the third replay: 555 of the 560 solids build and 490 pass the limited comparison, and no compared distance changes by more than 1e-16. Apart from the file header, the STEP data of 544 is the same. In the other 11, steps of chamfer/*_sequence/C1 and dist_dist_sequence/C2 that continue a bevel behind a consumed edge, the edges lie within 2.6e-8 of the earlier ones at sampled points. No parity upgrade.",
-        "A fifth release replay on 2027-01-01, with the changes after 286a619f, covers all 648 exact-knot captures. All have the same result as in the fourth replay: 555 of the 560 solids build and 490 pass the limited comparison, and no compared distance changes by more than 3.6e-9. Apart from the file header, the STEP data of 298 is the same. The other 257 changed with the normalized placement directions of the STEP import: the same kernel without them wrote the same data as in the fourth replay for all 555. In 244 no number changes by more than 4.1e-12 of its size, or of 1 if it is smaller. In 13 a fitted curve or its knots changed. Their edges lie within 1.3e-5 of the earlier ones at sampled points, and their volumes change by at most 2.8e-9 of their size. The 13 are blend/simple/{F9,G2,G3,G5,G8,H1,I8,K4}, bug26244 and capture 003 of chamfer/equal_dist_sequence/{A6,A7,A8,A9}. Results made wrong on purpose fail the comparison, apart from one of the small blends: in dist_dist_sequence/C1/002, with sizes of 0.008 and 0.006, a chamfer 10% too wide stays within the absolute limit of 1e-3. No parity upgrade."
+        "A fifth release replay on 2027-01-01, with the changes after 286a619f, covers all 648 exact-knot captures. All have the same result as in the fourth replay: 555 of the 560 solids build and 490 pass the limited comparison, and no compared distance changes by more than 3.6e-9. Apart from the file header, the STEP data of 298 is the same. The other 257 changed with the normalized placement directions of the STEP import: the same kernel without them wrote the same data as in the fourth replay for all 555. In 244 no number changes by more than 4.1e-12 of its size, or of 1 if it is smaller. In 13 a fitted curve or its knots changed. Their edges lie within 1.3e-5 of the earlier ones at sampled points, and their volumes change by at most 2.8e-9 of their size. The 13 are blend/simple/{F9,G2,G3,G5,G8,H1,I8,K4}, bug26244 and capture 003 of chamfer/equal_dist_sequence/{A6,A7,A8,A9}. Results made wrong on purpose fail the comparison, apart from one of the small blends: in dist_dist_sequence/C1/002, with sizes of 0.008 and 0.006, a chamfer 10% too wide stays within the absolute limit of 1e-3. No parity upgrade.",
+        "A sixth release replay on 2027-01-01, with the changes after f12d90a3, covers all 648 exact-knot captures. All have the same result as in the fifth replay: 555 of the 560 solids build and 490 pass the limited comparison, with the same distances. Apart from the file header, the STEP data of 554 is the same. In the other, chamfer/equal_dist_sequence/C1/005, no number changes by more than 7.6e-9 of its size, or of 1 if it is smaller. It changed with the repair of touching faces in the STEP import: the same kernel with the former import writes the same data as before. Results made wrong on purpose behave as in the fifth replay. The separate size check, which measures chamfers against the request, finds 395 of the 396 built chamfers right and one partly measured, and OCCT off in 34. No parity upgrade."
       ]
     },
     {

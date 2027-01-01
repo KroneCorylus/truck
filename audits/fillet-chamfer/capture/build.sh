@@ -11,7 +11,7 @@ g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -fPIC -shared \
     -isystem "$capture_sdk/usr/include/opencascade" -isystem /usr/include/tcl9.0 \
     "$capture_source/blend_capture.cpp" -L"$capture_sdk/usr/lib64" -lTKDraw -lTKTopTest \
     "${capture_libraries[@]}" -o "$capture_output/libTKBlendAudit.so"
-for program in compare_shapes compare_shells; do
+for program in compare_shapes compare_shells measure_chamfers general_chamfer; do
     g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic \
         -isystem "$capture_sdk/usr/include/opencascade" "$capture_source/$program.cpp" \
         "${capture_libraries[@]}" -o "$capture_output/$program"

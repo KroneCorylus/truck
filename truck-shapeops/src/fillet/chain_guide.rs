@@ -3,11 +3,13 @@ use super::chamfer::{bevel_direction, contact_parameter, DistanceMode};
 use truck_modeling::*;
 
 /// The edges of a chain in order, directed along it.
+#[derive(Clone)]
 pub(super) struct ChainGuide {
     pub(super) edges: Vec<GuideEdge>,
     pub(super) closed: bool,
 }
 
+#[derive(Clone)]
 pub(super) struct GuideEdge {
     pub(super) curve: Curve,
     /// Of the curve at both ends.
