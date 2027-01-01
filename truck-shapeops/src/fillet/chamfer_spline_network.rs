@@ -4,7 +4,7 @@
 //! original supports. Where two selected edges meet, their contacts cross on the common face
 //! and the deeper bevel wraps across the other wall to the unselected edge. A selected edge
 //! without a selected neighbour ends on the third face of its vertex.
-use super::super::{along_wire, chamfer, planar};
+use super::super::{along_wire, chamfer, continued_support::unwrap_parameters, planar};
 use super::Sourced;
 use chamfer::{ContactExtent, DistanceMode, Joints};
 use planar::Neighborhood;
@@ -713,13 +713,15 @@ fn valid_loops(
 ) -> bool {
     let chart = |wire: &Wire| {
         let points = planar::try_sample_wire(wire, step)?;
-        let mut hint = None;
+        let mut hint: Option<(f64, f64)> = None;
         let chart = points
             .iter()
             .map(|&p| {
                 let uv = surface
                     .search_parameter(p, hint, 100)
                     .or_else(|| surface.search_parameter(p, None, 100))?;
+                let unwrap = |hint: (f64, f64)| unwrap_parameters(surface, uv.into(), hint.into());
+                let uv = hint.map_or(uv, |hint| unwrap(hint).into());
                 hint = Some(uv);
                 Some(Point3::new(uv.0, uv.1, 0.))
             })
@@ -742,6 +744,14 @@ fn valid_loops(
         .map(|p| (*p - polygon[0]).magnitude())
         .fold(0., f64::max);
     let epsilon = extent * 1e-9;
+    // The samples of a hole can start in any period of the surface.
+    let middle = BoundingBox::from_iter(polygon.iter().copied()).center();
+    let inside_outer = |hole: &[Point3]| {
+        let [from, to] = [hole[0], middle].map(|p| Point2::new(p.x, p.y));
+        let shift = (unwrap_parameters(surface, from, to) - from).extend(0.);
+        let hole: Vec<_> = hole.iter().map(|p| p + shift).collect();
+        planar::contained(&hole, polygon, normal, epsilon)
+    };
     planar::valid_polygon(polygon, normal, epsilon)
         && (0..loops.len()).filter(|&i| i != outer).all(|i| {
             let clear = loops[i].0.iter().all(|p| {
@@ -751,8 +761,6 @@ fn valid_loops(
                     p.distance(a + (b - a) * t) > 2. * tol
                 })
             });
-            original.get(i) == Some(&boundaries[i])
-                && clear
-                && planar::contained(&loops[i].1, polygon, normal, epsilon)
+            original.get(i) == Some(&boundaries[i]) && clear && inside_outer(&loops[i].1)
         })
 }

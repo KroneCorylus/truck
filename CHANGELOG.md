@@ -6,6 +6,54 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Refuse to blend a solid or shell with a hole on the wrong side of its boundary,
+  such as one that runs the same way round as the outer loop. Fillets and
+  chamfers of solids and along wires of shells return `InvalidInputTopology` at
+  `validate_trims`. They used to keep the hole, and a mesh then covered it.
+  Meshes of shells and compressed shells now leave such a face out.
+  `tessellation::boundaries_agree` is the check.
+- Mesh holes of cylinders, cones, tori and other periodic surfaces wherever they
+  lie. A hole across the seam, or beyond it as seen from the middle of the face,
+  was covered in part or as a whole. So was a hole in a band of a torus through
+  both seams. A face is now left out if its holes leave no straight way through
+  from rim to rim; the mesh used to cover some of them.
+- Chamfer edges that end on a holed face with the seam of its surface in it. They
+  were refused with `OutsideNeighbour` at `validate_trims`.
+- Chamfer a wire of a shell that ends at a re-entrant corner, where a contact
+  passes the corner without meeting the edge that leaves the wire. The face at the
+  end continues past the corner. These were refused at `trim_faces`.
+- Breaking: STEP import reads `INTERSECTION_CURVE`. `r#in::CurveAny` has the new
+  variant `IntersectionCurve`; add an arm to exhaustive matches. `r#in::Table` has
+  the new public field `intersection_curve`; add it to struct literals, or end them
+  with `..Default::default()`. Such edges used to be skipped with the faces beside
+  them. Their 3D curve is kept if it lies on both surfaces within the edge
+  tolerance, and is otherwise replaced by the intersection of the surfaces. The
+  edge is skipped if they do not cross along it or miss its vertices.
+- Write the second surface of an `IntersectionCurve` to STEP at its own id. It took
+  the ids of the first. The 3D curve in such a file is still only a guide, so pass
+  shapes from Booleans and blends through `out::prepare_for_step` before writing.
+- Report STEP curves and surfaces that contain themselves. They overflowed the
+  stack. A skipped edge or face names the unsupported record inside it.
+- Converting a STEP assembly placement to `Matrix3` or `Matrix4` returns an error
+  if it is degenerate or not finite. It could panic, or give a singular matrix.
+- Read STEP directions of any length, because only their ratios have a meaning. An
+  axis that was not a unit vector moved or stretched planes, cones, spheres, tori,
+  swept and trimmed curves and the components of an assembly. `Vector2` and
+  `Vector3` from a `r#in::Direction` are now unit vectors; `direction_ratios` has
+  the numbers of the file. A placement along x without a reference direction gets
+  the default of ISO 10303-42.
+- Skip STEP faces and edges whose placement has a zero direction or a reference
+  direction parallel to its axis, or whose line or sweep has no direction. They were
+  read with broken geometry. `Axis2Placement2d::frame` and `Axis2Placement3d::frame`
+  return the error; `Matrix3::from` and `Matrix4::from` give a matrix that is not
+  finite.
+- The example `shape-to-step` prepares shapes, within `--tolerance`. The example
+  `step-to-mesh` exits with 1, and writes no mesh, if a part of the shape is
+  skipped, cannot be placed or has no mesh, or if its file cannot be written. It
+  wrote what was left, or panicked. Small shapes no longer lose their faces.
+- Mesh planar faces faster. A mesh searched the nominal domain of the plane for
+  every sample outside it. Plates with 100 and 400 round holes take about 10%
+  less time.
 - Breaking: the closure of `algo::surface::presearch_rulings` returns
   `Option<[P; 2]>`. Wrap the two ends in `Some`, or return `None` to leave a
   ruling out.

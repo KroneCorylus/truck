@@ -397,11 +397,15 @@ fn blends_stay_on_their_faces() {
         let hole: Wire = (0..4)
             .map(|i| builder::line(&vertices[i], &vertices[(i + 1) % 4]))
             .collect();
+        // The outer loop goes up at x = 0, and so does this one at its smaller x.
+        let mut wrong = shell.clone();
+        wrong[0].try_add_boundary(hole.clone()).unwrap();
+        assert_eq!(
+            refuses(&wrong, &wire, 0.05),
+            [Code::InvalidInputTopology; 2]
+        );
         let mut shell = shell.clone();
-        if shell[0].try_add_boundary(hole.clone()).is_err() || !shell[0].is_geometric_consistent() {
-            shell[0] = folded(legs, Vector3::new(0., 0., 5.)).0[0].clone();
-            shell[0].try_add_boundary(hole.inverse()).unwrap();
-        }
+        shell[0].try_add_boundary(hole.inverse()).unwrap();
         assert_eq!(refuses(&shell, &wire, 0.5), [Code::OutsideNeighbour; 2]);
     }
 }

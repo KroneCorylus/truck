@@ -437,9 +437,15 @@ fn large_arcs_are_read_until_rounded_trims_move_them() {
         let sum: Vec<f64> = [lo, hi].iter().chain(unwrapped).copied().collect();
         let span = sum.iter().sum::<f64>() - 2. * lo;
         for (sense, edge_sense) in [(true, true), (true, false), (false, true), (false, false)] {
-            // The vertices keep the whole arc, or cut it at both ends.
-            for margin in [0., 0.1] {
-                let mut edge = edge(lo, hi, radius, "(0.,0.,1.)", sense, edge_sense);
+            // The vertices keep the whole arc, or cut it at both ends. The length of the axis
+            // does not change the arc.
+            for (margin, axis) in [
+                (0., "(0.,0.,1.)"),
+                (0.1, "(0.,0.,1.)"),
+                (0., "(0.,0.,1.5)"),
+                (0.1, "(0.,0.,1.5)"),
+            ] {
+                let mut edge = edge(lo, hi, radius, axis, sense, edge_sense);
                 let first = circle_point(radius, &[lo, margin * span]);
                 let last = circle_point(radius, &[lo, (1. - margin) * span]);
                 let (start, end) = match sense == edge_sense {
@@ -462,14 +468,9 @@ fn large_arcs_are_read_until_rounded_trims_move_them() {
                     assert!(error <= 1e-8 + 4. * f64::EPSILON * radius, "{error:e}");
                 }
             }
-            let rejects = |radius: f64, axis: &str| {
-                let edge = edge(lo, hi, radius, axis, sense, edge_sense);
-                let error = edge.parse_curve3d().unwrap_err().to_string();
-                assert!(error.contains("finite nonsingular placement"), "{error}");
-            };
-            rejects(1.5 * radius, "(0.,0.,1.)");
-            // This direction is not a unit vector and stretches an axis of the circle.
-            rejects(radius, "(0.,0.,1.5)");
+            let edge = edge(lo, hi, 1.5 * radius, "(0.,0.,1.)", sense, edge_sense);
+            let error = edge.parse_curve3d().unwrap_err().to_string();
+            assert!(error.contains("finite nonsingular placement"), "{error}");
         }
     }
 }

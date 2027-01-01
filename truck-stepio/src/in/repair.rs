@@ -290,7 +290,10 @@ impl<'a> ShellRepair<'a> {
             };
             let guide = table.edge_curve_owned(&holder).and_then(|source| {
                 let strict = source.parse_curve3d().ok();
-                let mut guide = Curve3D::try_from(&source.edge_geometry);
+                let mut guide = match &source.edge_geometry {
+                    CurveAny::IntersectionCurve(curve) => (&curve.surface_curve).try_into(),
+                    curve => Curve3D::try_from(curve),
+                };
                 if let (Ok(curve), false) = (&mut guide, source.same_sense) {
                     curve.invert();
                 }
@@ -651,24 +654,8 @@ impl<'a> ShellRepair<'a> {
             });
         }
         (front.point, back.point) = ends;
-        let mut stations = vec![front];
-        let mut from = range.0;
-        // The guide may only be once differentiable at its knots.
-        for t in interior_knots(&edge.guide, range)
-            .into_iter()
-            .chain([range.1])
-        {
-            let to = match t == range.1 {
-                true => back,
-                false => crossing.station(t).ok_or_else(failed)?,
-            };
-            let spacing = (t - from) / span_samples(&edge.guide) as f64;
-            crossing
-                .refine(&mut stations, to, spacing, 12)
-                .ok_or_else(failed)?;
-            from = t;
-        }
-        Ok((hermite_spline(&stations), crossing.displacement))
+        let curve = crossing.trace(front, back).ok_or_else(failed)?;
+        Ok((curve, crossing.displacement))
     }
 
     /// Accepts a face whose surface strictly includes its edges, continuing a finite spline
@@ -910,6 +897,42 @@ fn common_foot(supports: &[&ModelingSurface], point: Point3) -> Option<Point3> {
         .then_some(common)
 }
 
+/// `curve` if it lies on all `supports` within `tolerance`, and otherwise the intersection of two
+/// supports that follows it.
+pub(super) fn on_supports(
+    curve: Curve3D,
+    supports: &[ModelingSurface],
+    tolerance: f64,
+) -> Result<Curve3D, &'static str> {
+    let reaches = |support| {
+        follow(support, &curve).is_some_and(|points| {
+            points
+                .iter()
+                .all(|(p, foot, _)| p.distance(*foot) <= tolerance)
+        })
+    };
+    if supports.iter().all(reaches) {
+        return Ok(curve);
+    }
+    let [a, b] = supports else {
+        return Err("the curve misses its only readable surface");
+    };
+    let range = curve.range_tuple();
+    let mut crossing = Crossing {
+        guide: &curve,
+        supports: vec![a, b],
+        hints: vec![None; 2],
+        range,
+        shifts: [Vector3::zero(); 2],
+        displacement: 0.,
+    };
+    crossing
+        .station(range.0)
+        .zip(crossing.station(range.1))
+        .and_then(|(front, back)| crossing.trace(front, back))
+        .ok_or("the curve misses its surfaces, which do not cross transversally along it")
+}
+
 /// Two supports crossed by the normal planes of a guide curve, or one support below the guide.
 struct Crossing<'a> {
     guide: &'a Curve3D,
@@ -969,6 +992,22 @@ impl Crossing<'_> {
             point,
             derivative: tangent * speed,
         })
+    }
+
+    /// The crossing from `front` to `back`, the stations at the ends of the range.
+    fn trace(&mut self, front: Station, back: Station) -> Option<Curve3D> {
+        let mut stations = vec![front];
+        // The guide may only be once differentiable at its knots.
+        let knots = interior_knots(self.guide, self.range);
+        for t in knots.into_iter().chain([back.t]) {
+            let to = match t == back.t {
+                true => back,
+                false => self.station(t)?,
+            };
+            let spacing = (t - stations.last()?.t) / span_samples(self.guide) as f64;
+            self.refine(&mut stations, to, spacing, 12)?;
+        }
+        Some(hermite_spline(&stations))
     }
 
     /// Appends stations up to `to` until the cubics between them follow the crossing. The

@@ -3,6 +3,7 @@
 use super::chamfer_miter::Sourced;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use truck_base::diagnostics::{validate_tolerance, Code, Diagnostic};
+use truck_meshalgo::tessellation::boundaries_agree;
 use truck_modeling::{
     EdgeID, Face, FaceID, Rad, ScalarFunctionD1, Shell, Solid, Surface, VertexID, Wire,
 };
@@ -333,17 +334,31 @@ pub fn try_fillet_solid_along_wire<R: ScalarFunctionD1>(
     radius: R,
     tol: f64,
 ) -> Result<BlendResult, Diagnostic> {
-    let result = fillet_wire(solid, wire, radius, tol)?;
-    clear_of_faces(solid, result, tol, "fillet_solid_along_wire")
+    let operation = "fillet_solid_along_wire";
+    let index = validate_wire(solid, wire, operation, tol)?;
+    validate_holes(solid, operation, tol)?;
+    let result = roll_along(solid, index, wire, radius, tol)?;
+    clear_of_faces(solid, result, tol, operation)
 }
 
+/// Fillets a wire of a solid whose holes have been checked, without looking at distant faces.
 fn fillet_wire<R: ScalarFunctionD1>(
     solid: &Solid,
     wire: &Wire,
     radius: R,
     tol: f64,
 ) -> Result<BlendResult, Diagnostic> {
-    let operation = "fillet_solid_along_wire";
+    let index = validate_wire(solid, wire, "fillet_solid_along_wire", tol)?;
+    roll_along(solid, index, wire, radius, tol)
+}
+
+/// The index of the shell that holds `wire`, which has to be continuous and sampled.
+fn validate_wire(
+    solid: &Solid,
+    wire: &Wire,
+    operation: &'static str,
+    tol: f64,
+) -> Result<usize, Diagnostic> {
     validate_tolerance(tol, operation)?;
     Solid::try_new(solid.boundaries().clone()).map_err(|e| {
         Diagnostic::new(Code::InvalidInputTopology, operation, "validate_input")
@@ -361,6 +376,17 @@ fn fillet_wire<R: ScalarFunctionD1>(
     }
     validate_curves(&solid.boundaries()[index], wire, operation, tol)
         .map_err(|e| e.shell(index))?;
+    Ok(index)
+}
+
+fn roll_along<R: ScalarFunctionD1>(
+    solid: &Solid,
+    index: usize,
+    wire: &Wire,
+    radius: R,
+    tol: f64,
+) -> Result<BlendResult, Diagnostic> {
+    let operation = "fillet_solid_along_wire";
     let boundary = &solid.boundaries()[index];
     super::along_wire::try_fillet_along_wire_or(boundary, wire, radius.clone(), tol, || {
         super::collapsed_contacts::fillet(boundary, wire, radius.clone())
@@ -639,6 +665,7 @@ fn fillet_edges_with_sources(
     let (index, selected) = validate_selection(solid, edges, operation)?;
     validate_curves(&solid.boundaries()[index], &selected, operation, tol)
         .map_err(|e| e.shell(index))?;
+    validate_holes(solid, operation, tol)?;
     if allow_revolved {
         if let Some(result) = fillet_solid_revolved_junction(solid, edges, radius, tol, rounds) {
             return Ok(result);
@@ -789,6 +816,7 @@ fn fillet_edges_by_radii(
     let (index, selected) = validate_selection(solid, &ids, operation)?;
     validate_curves(&solid.boundaries()[index], &selected, operation, tol)
         .map_err(|e| e.shell(index))?;
+    validate_holes(solid, operation, tol)?;
     let shell = &solid.boundaries()[index];
     if let Some(result) = (solid.boundaries().len() == 1)
         .then(|| super::planar_edge::unequal_box(shell, edges, tol))
@@ -1055,6 +1083,7 @@ fn chamfer_edges_with_sources(
     let (index, selected) = validate_selection(solid, edges, operation)?;
     validate_curves(&solid.boundaries()[index], &selected, operation, tol)
         .map_err(|e| e.shell(index))?;
+    validate_holes(solid, operation, tol)?;
     let shell = super::chamfer_edges::chamfer_edges(
         &solid.boundaries()[index],
         solid.boundaries().len() == 1,
@@ -1248,6 +1277,7 @@ fn chamfer_edges_by_distances(
     let (index, selected) = validate_selection(solid, &ids, operation)?;
     validate_curves(&solid.boundaries()[index], &selected, operation, tol)
         .map_err(|e| e.shell(index))?;
+    validate_holes(solid, operation, tol)?;
     let distances = edges.iter().copied().collect();
     let selected = ids.into_iter().collect();
     if !preferences.is_empty() {
@@ -1806,6 +1836,7 @@ fn chamfer_solid_wire(
     }
     validate_curves(&solid.boundaries()[index], wire, operation, tol)
         .map_err(|e| e.shell(index))?;
+    validate_holes(solid, operation, tol)?;
     let trim = |curve: &mut truck_modeling::Curve, edge: &truck_modeling::Edge, start| {
         let open_end = !wire.is_cyclic()
             && [wire.front_vertex(), wire.back_vertex()]
@@ -2641,6 +2672,27 @@ pub(super) fn is_sampled(edge: &truck_modeling::Edge, tol: f64) -> bool {
         }
         _ => true,
     }
+}
+
+/// The first face in `shell` with a hole on the wrong side of its boundary, for example one that
+/// runs the same way round as the outer loop. A mesh of such a face would cover the hole.
+pub(super) fn misplaced_hole(
+    shell: &Shell,
+    operation: &'static str,
+    tol: f64,
+) -> Option<Diagnostic> {
+    let disagree = |face| boundaries_agree(face, tol) == Some(false);
+    let face = shell.iter().position(disagree)?;
+    let error = Diagnostic::new(Code::InvalidInputTopology, operation, "validate_trims");
+    Some(error.face(face))
+}
+
+/// Refuses a misplaced hole in any shell, because the result keeps the shells beside the blend.
+fn validate_holes(solid: &Solid, operation: &'static str, tol: f64) -> Result<(), Diagnostic> {
+    let mut shells = solid.boundaries().iter().enumerate();
+    shells
+        .find_map(|(i, shell)| Some(misplaced_hole(shell, operation, tol)?.shell(i)))
+        .map_or(Ok(()), Err)
 }
 
 /// Refuses unsampled curves among the selected edges and the edges that end on them, which every

@@ -231,7 +231,7 @@ pub(super) fn is_tangent_continuous<C: ParametricCurve3D + BoundedCurve + Invert
     pairs.chain(wrap).all(|(e0, e1)| is_tangent_joint(&e0, &e1))
 }
 
-fn trim_contact_parameter<C: BoundedCurve + Cut>(
+pub(super) fn trim_contact_parameter<C: BoundedCurve + Cut>(
     curve: &mut C,
     t: f64,
     at_start: bool,
@@ -1207,25 +1207,8 @@ where
         }
     }
 
-    for Extension { whole, pieces } in extensions.into_inner() {
-        for face in &mut faces {
-            if !face.edge_iter().any(|edge| edge.id() == whole.id()) {
-                continue;
-            }
-            let split = |edge: Edge<Point3, C>| {
-                let [a, b] = pieces.clone();
-                match edge.id() == whole.id() {
-                    false => vec![edge],
-                    true if edge.orientation() == whole.orientation() => vec![a, b],
-                    true => vec![b.inverse(), a.inverse()],
-                }
-            };
-            let boundaries = face.boundaries().into_iter();
-            let loops = boundaries.map(|wire| wire.into_iter().flat_map(split).collect());
-            *face = Face::try_new(loops.collect(), face.oriented_surface())
-                .map_err(|_| failed().stage("trim_end_faces"))?;
-        }
-    }
+    split_extensions(&mut faces, extensions.into_inner())
+        .ok_or_else(|| failed().stage("trim_end_faces"))?;
 
     let blends: Vec<Face<Point3, C, S>> = (0..n)
         .map(|k| {
@@ -1397,31 +1380,7 @@ where
                 (Some(edge), end)
             };
             let surface = face.oriented_surface();
-            let uv0 = blend.search_parameter(vertex.point(), None, 100)?;
-            let uv1 = blend.search_parameter(end.point(), None, 100)?;
-            let direction = end.point() - vertex.point();
-            let der0 = cross_tangent(blend, uv0, &surface, vertex.point(), direction)?;
-            let der1 = cross_tangent(blend, uv1, &surface, end.point(), direction)?;
-            let edge = create_pcurve_edge((&vertex, uv0, der0), (&end, uv1, der1), blend.clone())?;
-            let intersection = IntersectionCurve::new(surface, blend.clone(), edge.curve());
-            let (a, b) = intersection.range_tuple();
-            for i in 0..=32 {
-                let t = a + (b - a) * i as f64 / 32.;
-                let (point, uv0, uv1) = intersection.search_triple(t, 100)?;
-                let transverse = intersection
-                    .surface0()
-                    .normal(uv0.x, uv0.y)
-                    .cross(blend.normal(uv1.x, uv1.y))
-                    .magnitude2();
-                if !transverse.is_finite()
-                    || transverse <= TOLERANCE2
-                    || (i == 0 && !point.near(&vertex.point()))
-                    || (i == 32 && !point.near(&end.point()))
-                {
-                    return None;
-                }
-            }
-            edge.set_curve(intersection.to_same_geometry());
+            let edge = transverse_section(&surface, blend, [&vertex, &end])?;
             bridges.entry(next).or_default().push(if j == 0 {
                 edge.inverse()
             } else {
@@ -1859,6 +1818,44 @@ where
     })
 }
 
+/// The edge between two vertices in which `surface` crosses `other`, found in the parameters of
+/// `other`. Returns `None` if they touch or lose each other on the way.
+pub(super) fn transverse_section<C, S>(
+    surface: &S,
+    other: &S,
+    [front, back]: [&Vertex<Point3>; 2],
+) -> Option<Edge<Point3, C>>
+where
+    C: FilletedCurve<S>,
+    S: FilletedSurface<C> + SearchNearestParameter<D2, Point = Point3>,
+    PCurve<BSplineCurve<Point2>, S>: ToSameGeometry<C>,
+    IntersectionCurve<C, S, S>: ToSameGeometry<C>,
+{
+    let uv0 = other.search_parameter(front.point(), None, 100)?;
+    let uv1 = other.search_parameter(back.point(), None, 100)?;
+    let direction = back.point() - front.point();
+    let der0 = cross_tangent(other, uv0, surface, front.point(), direction)?;
+    let der1 = cross_tangent(other, uv1, surface, back.point(), direction)?;
+    let edge = create_pcurve_edge((front, uv0, der0), (back, uv1, der1), other.clone())?;
+    let intersection = IntersectionCurve::new(surface.clone(), other.clone(), edge.curve());
+    let (a, b) = intersection.range_tuple();
+    for i in 0..=32 {
+        let t = a + (b - a) * i as f64 / 32.;
+        let (point, uv0, uv1) = intersection.search_triple(t, 100)?;
+        let normal = intersection.surface0().normal(uv0.x, uv0.y);
+        let transverse = normal.cross(other.normal(uv1.x, uv1.y)).magnitude2();
+        if !transverse.is_finite()
+            || transverse <= TOLERANCE2
+            || (i == 0 && !point.near(&front.point()))
+            || (i == 32 && !point.near(&back.point()))
+        {
+            return None;
+        }
+    }
+    edge.set_curve(intersection.to_same_geometry());
+    Some(edge)
+}
+
 /// The crease between two rounds, from the common support to the edge between their other supports.
 fn crease<C, S>(
     vertices: [&Vertex<Point3>; 2],
@@ -2111,10 +2108,36 @@ where
 }
 
 /// An edge continued beyond its vertex, in one piece while the faces around it are trimmed.
-struct Extension<C> {
-    whole: Edge<Point3, C>,
+pub(super) struct Extension<C> {
+    pub(super) whole: Edge<Point3, C>,
     /// The original edge and the part beyond the vertex, along `whole`.
-    pieces: [Edge<Point3, C>; 2],
+    pub(super) pieces: [Edge<Point3, C>; 2],
+}
+
+/// Divides the extended edges at the vertices they were continued from.
+pub(super) fn split_extensions<'a, C: Clone + 'a, S: Clone + Invertible + 'a>(
+    faces: impl IntoIterator<Item = &'a mut Face<Point3, C, S>>,
+    extensions: Vec<Extension<C>>,
+) -> Option<()> {
+    for face in faces {
+        for Extension { whole, pieces } in &extensions {
+            if !face.edge_iter().any(|edge| edge.id() == whole.id()) {
+                continue;
+            }
+            let split = |edge: Edge<Point3, C>| {
+                let [a, b] = pieces.clone();
+                match edge.id() == whole.id() {
+                    false => vec![edge],
+                    true if edge.orientation() == whole.orientation() => vec![a, b],
+                    true => vec![b.inverse(), a.inverse()],
+                }
+            };
+            let boundaries = face.boundaries().into_iter();
+            let loops = boundaries.map(|wire| wire.into_iter().flat_map(split).collect());
+            *face = Face::try_new(loops.collect(), face.oriented_surface()).ok()?;
+        }
+    }
+    Some(())
 }
 
 /// Meets a contact with the continuation of `edge` beyond its end at the chain. The end faces keep

@@ -25,8 +25,10 @@ pub(super) fn trimmed_revolution(
                 EdgeAny::EdgeCurve(edge) => (edge, true),
                 EdgeAny::OrientedEdge(edge) => (&edge.edge_element, edge.orientation),
             };
-            let CurveAny::SurfaceCurve(curve) = &edge.edge_geometry else {
-                return None;
+            let curve = match &edge.edge_geometry {
+                CurveAny::SurfaceCurve(curve) => curve,
+                CurveAny::IntersectionCurve(curve) => &curve.surface_curve,
+                _ => return None,
             };
             let pcurve = curve
                 .associated_geometry
@@ -138,6 +140,19 @@ pub(super) fn long_plane(
     }
     let end = |axis: Vector3| unit.origin() + axis * length;
     (tilt > TOLERANCE * 0.01).then(|| truck::Plane::new(unit.origin(), end(x), end(y)))
+}
+
+/// [`fit`] for a surface bounded by a single curve.
+pub(super) fn fit_to_curve(surface: &mut Surface, curve: &Curve3D) {
+    let bound = CompressedEdgeIndex {
+        index: 0,
+        orientation: true,
+    };
+    let edge = CompressedEdge {
+        vertices: (0, 1),
+        curve: curve.clone(),
+    };
+    fit(surface, &[vec![bound]], &[edge]);
 }
 
 pub(super) fn fit(

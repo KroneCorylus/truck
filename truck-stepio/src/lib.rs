@@ -4,7 +4,8 @@
 //!
 //! It is possible to output data modeled by truck-modeling, and to read STEP shapes into the
 //! reader's own geometry or, through `try_mapped`, into the enums of truck-modeling.
-//! Shapes created by set operations cannot be output yet.
+//! Pass shapes created by set operations through [`out::prepare_for_step`] first, which fits their
+//! intersection curves.
 //!
 //! # Entity types in the test corpus that are not implemented
 //!

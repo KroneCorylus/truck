@@ -143,7 +143,7 @@ with E.
 [eight additional ones](audits/fillet-chamfer/capture/2026-10-24-nine-case-cohort/REPORT.md),
 `blend/simple/{Q9,R1,R2,R3,R5,R6,U9,V7}`, have a shell and no solid. OCCT gives a valid input
 and result for each. Report them apart from the solid captures and never add the two counts.
-Truck builds 50 of the 96 and 23 pass the
+Truck builds 64 of the 96 and 31 pass the
 [shell comparison](audits/fillet-chamfer/capture/README.md#shells). Names below without a group
 are in `chamfer/`, and `/002` is the second step of a sequence.
 
@@ -158,12 +158,17 @@ are in `chamfer/`, and `/002` is the second step of a sequence.
    boundary there. It fails in `trim_end_faces`. No capture needs it. Keep the refusal in
    `a_bevel_past_a_second_boundary_is_refused` of
    [consumed_ends.rs](truck-shapeops/tests/consumed_ends.rs) until it is built.
-3. Close a chain at a vertex where a contact does not meet the edge that leaves it. 14 captures
-   fail in `trim_faces`: both steps of `dist_angle_sequence/{B5,B7}`, `dist_dist_sequence/{B5,B6}`
-   and `equal_dist_sequence/B6`, and `{dist_angle,equal_dist}_sequence/B8/{002,003}`. The contact
-   passes that edge at a distance of 0.06 to 0.12, or the walk along the boundary runs round to the
-   other end of the chain. The face at the end would have to be extended to meet the bevel. OCCT's
-   results there store tolerances of 0.015 to 0.11, so check them before using them as references.
+3. Continue the end face past a re-entrant corner for rounds and for solids too. Only
+   `try_chamfer_shell_along_wire` does ([reentrant_ends.rs](truck-shapeops/tests/reentrant_ends.rs)).
+   The others continue lines and conics that leave the chain there, and no capture needs more.
+   Of the 14 captures that end at such a corner, six build and differ from OCCT by 4.2e-3 to 5.2e-3.
+   They stay failed:
+   - `dist_angle_sequence/{B5,B7}`, `dist_dist_sequence/{B5,B6}` and `equal_dist_sequence/B6` differ
+     only on the continued face and where the bevel meets it. The input does not determine that face
+     beyond its domain. Truck continues its polynomials, and OCCT's face leaves them by 7.9e-4 after
+     5% of the domain and by 6.7e-3 after 15%.
+   - `dist_angle_sequence/B7/002` differs inside the tolerance of 0.016 that OCCT stores at a vertex.
+     OCCT's faces leave a gap there.
 4. Join two or three edges at a corner of a shell: 21 captures, `*_complex/B*` and
    `blend/simple/R1`. The corner constructions only accept solids. The replay refuses the
    selections of 18, and the kernel refuses the turn in `{dist_dist,equal_dist}_complex/B1` and
@@ -185,20 +190,12 @@ are in `chamfer/`, and `/002` is the second step of a sequence.
    `dist_dist_sequence/{B1,B1/002,B2,B2/002,B3/003}` and `equal_dist_sequence/B2/002`. The blend
    does not determine that curve. OCCT scales it with bounds of its approximated surface, and Truck
    with lengths at the end. They stay failed.
-8. Refuse a hole that runs the same way round as the outer loop of its face. Blends accept it and
-   keep it, and a mesh then covers the hole.
-   - Reproduce with `FLAT.build()` in [consumed_ends.rs](truck-shapeops/tests/consumed_ends.rs).
-     Join the vertices (0, 1.46, -0.54), (0, 1.46, -0.46), (0, 1.54, -0.46) and (0, 1.54, -0.54) by
-     lines in this order, and add the loop to `shell[2]` with `try_add_boundary`. The mesh area of
-     that face stays 7 instead of 6.9936. `try_chamfer_shell_along_wire` with
-     `ChamferSize::Chords(d, d)` at `d` = 0.2 and 0.8, and `try_fillet_shell_along_wire` at 0.2,
-     return `Ok`. The inverse loop is the working control.
-   - Known: planar faces behave the same. `is_geometric_consistent` does not compare directions, and
-     `shell_condition` stays `Oriented` because the loop is on the free boundary. In a solid, one
-     wrong loop fails in `Solid::try_new`. With the walls of a through hole turned too, the solid is
-     accepted, and so are a chamfer and a fillet of 0.2 on another edge.
-   - Not checked: shells from STEP, Booleans, and loops that do not close in the parameters of the
-     surface, such as the rims of a whole cylinder, where the direction alone decides nothing.
+8. Tell which side of a face its boundaries mean where the rule of `boundaries_agree` cannot.
+   - Both rims of a cylinder band can be inverted together. They then bound the rest of the surface,
+     which is a valid face on a torus. The mesh of such a cylinder band is wrong and not refused.
+   - A periodic face whose holes leave no straight way from rim to rim has no mesh. Cut it along a
+     bent line. An example is a tube with twelve holes of angle 0.7 in two staggered rows that
+     overlap.
 
 ### E. STEP import and export
 
@@ -211,50 +208,23 @@ Owns `truck-stepio` and import code in `truck-modeling`.
   own whole-file G4/G8 check, and new source pins for `geometry.rs`, `topology.rs` and
   `mod.rs` in `truck-stepio/src/out/`. See `target/trimmed-conic-reader-20261106` and
   `target/ellipse-consumer-runtime-20261106`.
-- **Direction lengths.** Cones, spheres, tori and planes are misplaced when the axis of
-  their STEP placement is not a unit vector, or when a malformed reference direction is
-  parallel to it. Cylinders are not. This was measured on single surfaces; no STEP file from
-  a user shows it. `truck-stepio/tests/large_placements.rs` covers large cylinders and planes
-  only, so large cones, spheres and tori are unverified.
-- **Malformed ellipse placements.** Optional: a reference direction almost parallel to the
-  axis, on an ellipse with very unequal axes, can break an assumption of the conic reader.
 - **Spindle-torus domes in OCCT.** OCCT misreads the STEP file of a full-turn dome whose
   tube crosses its axis: volume 3982 instead of 4564 for offset 4 and tube radius 10.
   Truck reads it back correctly (`truck-stepio/tests/crossing_tori.rs`). Write a face
   that both trim alike.
-- **Raw intersection curves.** `resources/shape/punched-cube-shapeops.json`, a Boolean result
-  with an `IntersectionCurve` on 8 of its 24 edges, is lost between the `shape-to-step` and
-  `step-to-mesh` examples. Older than Round 5; reproduced 2027-01-01. Three separate faults:
-  - Writer: `IntersectionCurve::fmt` in `truck-stepio/src/out/geometry.rs` writes `surface1` at
-    `surface0_idx`, not `surface1_idx`. The file has 40 duplicate ids, and a reference to the
-    second surface reaches another entity (`#251` is a `CARTESIAN_POINT`).
-  - Reader: `INTERSECTION_CURVE` is not implemented, so a correct file would fail too. The
-    8 edges and the 6 faces on them are skipped.
-  - Examples: `shape-to-step` does not call `prepare_for_step`. `step-to-mesh` names the skipped
-    entities on stderr only, writes an open mesh and exits 0.
-
-  `prepare_for_step`, which Pieza calls before each STEP export, should keep them out of a file:
-  - Tested: plane–cylinder intersections become exact circles and the prepared bored block
-    meshes closed (`truck-stepio/tests/analytic_boundaries.rs`, no STEP text); blends survive
-    a whole round trip (`assert_step` in `truck-shapeops/tests/common/blend.rs`).
-  - From the code only: every intersection curve on an edge or in a swept profile becomes a
-    conic or a spline, or the call returns `None`.
-  - To verify: this shape, whose hole has NURBS walls. It has not been prepared or read back.
-
-  Done when tests show:
-  - the direct writer gives unique ids, no undefined references, and a leader and two surfaces
-    at the referenced ids, also for surfaces of different lengths;
-  - the reader takes that output with nothing skipped;
-  - the prepared shape reads back with nothing skipped, as 1 shell of genus 1 with 16 vertices,
-    24 edges and 10 faces, and a closed mesh of volume 1 - π/16 within tolerance;
-  - `shape-to-step` writes prepared output, and `step-to-mesh` fails when it skips geometry.
+- **Fitted edges in OCCT.** Optional: `prepare_for_step` writes smooth cubic splines with
+  knots of multiplicity 3, which OCCT takes for C0. `bopargcheck` in OCCT 7.9.3 therefore
+  flags all 8 fitted edges of `punched-cube-shapeops`, fitted within 5e-5, 1e-5 or 1e-6.
+  Within 5e-5 they are also flagged as 3.3e-6 off the wall, because OCCT gives them a
+  tolerance of 2.8e-6; within 1e-6 they are not. The solid is valid, and the 4 Booleans
+  tried on it in OCCT were right.
 
 ### F. Discrepancies (35 cases, analysis first)
 
 Produce independent witnesses for the remaining cases and route each fix to the owning
 stream. Use the [historical classification](audits/fillet-chamfer/notes/discrepancies.txt)
 only for cases listed below. Of the 648 captures, 560 have a solid. The full replay of
-2026-12-31, with the changes after 29007836, builds 555 of them and 490 pass the limited
+2027-01-01, with the changes after 286a619f, builds 555 of them and 490 pass the limited
 comparison. The other 65 are these 35 and 30 under streams B (F9, G2, G6, G9, H9, I4, X1, D3,
 D5), C (A2) and G. The five failures are the tied corners in stream A.
 
@@ -263,6 +233,10 @@ the edge of the chart. Check a failing sample against the actual trim first. The
 `chamfer/equal_dist/A1` fails only by such a sample, 0.0138 outside the trim of its face. Inside
 the trim, 10,830 separate samples each way differ by at most 2.4e-4. It counts among the 96
 shells of stream D, not among these 35, and stays failed.
+
+The limit of the comparison is absolute, so a pass says little about a small blend. In
+`chamfer/dist_dist_sequence/C1/002`, with sizes of 0.008 and 0.006, a chamfer 10% too wide
+still passes. At least 12 of the 490 passes have no size above 0.011.
 
 - Resolve seven multi-span C1 differences. Check `chamfer/dist_angle_sequence/C1/003`
   and `chamfer/{dist_dist,equal_dist}_sequence/C1` captures 003, 005 and 007.

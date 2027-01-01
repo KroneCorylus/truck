@@ -522,7 +522,8 @@ struct ContactRegion {
     reference: Point2,
 }
 
-fn unwrap_parameters(surface: &Surface, mut uv: Point2, reference: Point2) -> Point2 {
+/// The copy of `uv` nearest to `reference` on a periodic surface.
+pub(super) fn unwrap_parameters(surface: &Surface, mut uv: Point2, reference: Point2) -> Point2 {
     for (i, period) in [surface.u_period(), surface.v_period()].iter().enumerate() {
         if let Some(period) = period {
             uv[i] += period * ((reference[i] - uv[i]) / period).round();

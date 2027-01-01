@@ -122,6 +122,13 @@ entity counts remain available through `Table::unsupported()`. `Table::errors`,
 `Converted<T>` and `Skipped` carry the same observations without codes; `Skipped::code()` and
 `into_diagnostic()` expose coded reasons without matching text.
 
+An `INTERSECTION_CURVE` whose 3D curve misses its surfaces is replaced by their intersection
+without a diagnostic. If there is none along the curve, or it misses the vertices, the edge is
+skipped as `TRUCK_STEP_CONVERSION_FAILED`. So is a face or an edge if its placement, line or sweep
+has a zero direction, or if the reference direction of the placement is parallel to its axis.
+`Table::step_assy` does not check where components are placed: `Matrix4::try_from(edge.matrix())`
+returns an error for a degenerate placement.
+
 An empty intersection is success. A disjoint or contact-only subtraction can succeed with
 `removed_material: false`. An empty surface-intersection list is also success. Calculation
 failure is a separate error. No diagnostic API silently changes tolerance, retries an
@@ -205,8 +212,16 @@ does not, and only accepts closed convex planar shells.
 
 A blend that trims a planar or curved face past one of its holes returns
 `TRUCK_OUTSIDE_NEIGHBOUR` at `validate_trims`. On curved faces this needs an outer loop that
-closes in the parameters of the surface, unlike the rims of an unsplit cylinder. A hole that runs
-the same way round as the outer loop is not diagnosed.
+closes in the parameters of the surface, unlike the rims of an unsplit cylinder.
+
+Every fillet and chamfer of a solid, and of a wire of a shell, first checks the faces with several
+boundaries. If these disagree about the side of the face, for example because a hole runs the same
+way round as the outer loop, it returns `TRUCK_INVALID_INPUT_TOPOLOGY` at `validate_trims` with the
+index of the face. In a solid this covers every shell, including cavities that the blend does not
+touch, and the error has the index of the shell. Errors in the selection come first. Meshes of
+shells and of compressed shells leave such a face out. Two cases are not refused: boundaries that
+are inverted together on a periodic surface, such as both rims of a cylinder, which bound the rest
+of that surface, and faces with a boundary that cannot be followed on its surface.
 
 A chamfer that trims a planar face returns `TRUCK_PROJECTION_FAILED` at `sample_boundary` when
 an intersection curve in the boundary has no point at some parameter. So does

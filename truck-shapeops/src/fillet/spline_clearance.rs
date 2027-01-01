@@ -714,6 +714,36 @@ fn continued(row: &Row, range: (f64, f64)) -> Option<Row> {
     Some(Row::new(knots.into(), poles))
 }
 
+/// The same surface with its domain extended to `ranges`, or as it is if that is no spline.
+pub(in crate::fillet) fn continue_surface(
+    surface: &Surface,
+    ranges: [(f64, f64); 2],
+) -> Option<Surface> {
+    let Some(mut lifted) = lift_up(surface) else {
+        return Some(surface.clone());
+    };
+    for range in ranges {
+        let rows = (0..lifted.control_points()[0].len()).map(|j| lifted.row_curve(j));
+        let rows: Vec<_> = rows
+            .map(|row| continued(&row, range))
+            .collect::<Option<_>>()?;
+        let knots = (rows[0].knot_vec().clone(), lifted.knot_vecs().1.clone());
+        let poles = (0..rows[0].control_points().len())
+            .map(|i| rows.iter().map(|row| *row.control_point(i)).collect())
+            .collect();
+        lifted = BSplineSurface::new(knots, poles);
+        lifted.swap_axes();
+    }
+    Some(match surface {
+        Surface::BSplineSurface(_) => {
+            let project = |row: &Vec<Vector4>| row.iter().map(|p| p.to_point()).collect();
+            let poles = lifted.control_points().iter().map(project).collect();
+            BSplineSurface::new(lifted.knot_vecs().clone(), poles).into()
+        }
+        _ => NurbsSurface::new(lifted).into(),
+    })
+}
+
 /// The poles. Their convex hull contains the splines, and everything between rows of one surface,
 /// only where the knots are clamped and every weight is positive.
 fn hull<'a>(rows: impl IntoIterator<Item = &'a Row>) -> Option<Hull> {

@@ -35,8 +35,7 @@ impl Table {
     fn reason(&self, e: ruststep::error::Error) -> StepConvertingError {
         if let UnknownEntity(idx) = e {
             let curve_id = self
-                .surface_curve
-                .get(&idx)
+                .surface_curve_holder(idx)
                 .map_or(idx, |curve| ref_id(&curve.curve_3d));
             if let Some(trim) = self.trimmed_curve.get(&curve_id) {
                 return ConversionError::Unreadable {
@@ -49,6 +48,12 @@ impl Table {
                 .into();
             }
 
+            // The lookup names the outermost record, whichever of its parts failed.
+            let failed = |id: &u64| {
+                self.dummy.contains_key(id) || self.errors.iter().any(|(other, _)| other == id)
+            };
+            let nested = self.nested_geometry(idx).unwrap_or_default();
+            let idx = nested.into_iter().find(failed).unwrap_or(idx);
             if let Some(dummy) = self.dummy.get(&idx) {
                 return ConversionError::Unsupported {
                     id: idx,
@@ -66,6 +71,93 @@ impl Table {
             return ConversionError::Missing { id: idx }.into();
         }
         e.into()
+    }
+
+    /// The `SURFACE_CURVE` or `INTERSECTION_CURVE` with this id.
+    fn surface_curve_holder(&self, id: u64) -> Option<&SurfaceCurveHolder> {
+        self.surface_curve.get(&id).or_else(|| {
+            match &self.intersection_curve.get(&id)?.surface_curve {
+                PlaceHolder::Owned(curve) => Some(curve),
+                PlaceHolder::Ref(_) => None,
+            }
+        })
+    }
+
+    /// The ids of the curves and surfaces inside the curve or surface `id`, and its own. An error
+    /// if one contains itself, or others too deeply to resolve.
+    fn nested_geometry(&self, id: u64) -> Result<Vec<u64>, StepConvertingError> {
+        fn visit(table: &Table, id: u64, path: &mut Vec<u64>, ids: &mut Vec<u64>) -> bool {
+            if path.contains(&id) || path.len() == 64 {
+                return false;
+            }
+            if ids.contains(&id) {
+                return true;
+            }
+            let mut inner = Vec::new();
+            if let Some(curve) = table.surface_curve_holder(id) {
+                inner.push(ref_id(&curve.curve_3d));
+                inner.extend(curve.associated_geometry.iter().map(ref_id));
+            } else if let Some(pcurve) = table.pcurve.get(&id) {
+                inner.push(ref_id(&pcurve.basis_surface));
+                let curve = ref_id(&pcurve.reference_to_curve);
+                if let Some(curve) = table.definitional_representation.get(&curve) {
+                    inner.extend(curve.representation_item.iter().map(ref_id));
+                }
+            } else if let Some(surface) = table.surface_of_linear_extrusion.get(&id) {
+                inner.push(ref_id(&surface.swept_curve));
+            } else if let Some(surface) = table.surface_of_revolution.get(&id) {
+                inner.push(ref_id(&surface.swept_curve));
+            }
+            path.push(id);
+            let resolves = inner.into_iter().all(|id| visit(table, id, path, ids));
+            path.pop();
+            ids.push(id);
+            resolves
+        }
+        let mut ids = Vec::new();
+        match visit(self, id, &mut Vec::new(), &mut ids) {
+            true => Ok(ids),
+            false => Err(ConversionError::Reference {
+                message: format!("#{id} refers to itself or is nested too deeply"),
+            }
+            .into()),
+        }
+    }
+
+    /// The intersection curve without the surfaces this crate does not implement, so that an
+    /// unsupported face does not take the edges of its neighbours with it.
+    fn readable_intersection(
+        &self,
+        curve: &SurfaceCurveHolder,
+    ) -> Result<IntersectionCurveHolder, StepConvertingError> {
+        use PreferredSurfaceCurveRepresentation::*;
+        let mut readable = SurfaceCurveHolder {
+            associated_geometry: Vec::new(),
+            master_representation: Curve3D,
+            ..curve.clone()
+        };
+        let mut unsupported = None;
+        for (geometry, name) in curve.associated_geometry.iter().zip([PcurveS1, PcurveS2]) {
+            if let Err(e) = geometry.clone().into_owned(self) {
+                let reason = self.reason(e);
+                match reason.downcast_ref() {
+                    Some(ConversionError::Unsupported { .. }) => unsupported = Some(reason),
+                    _ => return Err(reason),
+                }
+                continue;
+            }
+            if curve.master_representation == name {
+                readable.master_representation =
+                    [PcurveS1, PcurveS2][readable.associated_geometry.len()];
+            }
+            readable.associated_geometry.push(geometry.clone());
+        }
+        match unsupported {
+            Some(reason) if readable.associated_geometry.is_empty() => Err(reason),
+            _ => Ok(IntersectionCurveHolder {
+                surface_curve: PlaceHolder::Owned(readable),
+            }),
+        }
     }
 
     fn place_holder_edge_any_to_index_and_edge_curve(
@@ -168,13 +260,16 @@ impl Table {
 
     /// The owned edge curve. A surface curve keeps only its 3D curve and, when it resolves, its
     /// master pcurve, so that an unsupported neighbouring surface does not take the edge with it.
+    /// An intersection curve also keeps its surfaces, which its 3D curve is checked against.
     pub(super) fn edge_curve_owned(
         &self,
         edge: &EdgeCurveHolder,
     ) -> Result<EdgeCurve, StepConvertingError> {
         use PreferredSurfaceCurveRepresentation::*;
         let mut edge = edge.clone();
-        if let Some(surface_curve) = self.surface_curve.get(&ref_id(&edge.edge_geometry)) {
+        let id = ref_id(&edge.edge_geometry);
+        self.nested_geometry(id)?;
+        if let Some(surface_curve) = self.surface_curve.get(&id) {
             let mut surface_curve = surface_curve.clone();
             let master = match surface_curve.master_representation {
                 Curve3D => None,
@@ -191,6 +286,10 @@ impl Table {
             surface_curve.associated_geometry = master.into_iter().collect();
             edge.edge_geometry =
                 PlaceHolder::Owned(CurveAnyHolder::SurfaceCurve(Box::new(surface_curve)));
+        } else if let Some(intersection) = self.surface_curve_holder(id) {
+            let intersection = self.readable_intersection(intersection)?;
+            edge.edge_geometry =
+                PlaceHolder::Owned(CurveAnyHolder::IntersectionCurve(Box::new(intersection)));
         }
         edge.into_owned(self).map_err(|e| self.reason(e))
     }
@@ -278,6 +377,7 @@ impl Table {
         let (orientation, face) = self
             .face_any_to_orientation_and_face(face)
             .ok_or_else(|| self.reason(UnknownEntity(id)))?;
+        self.nested_geometry(ref_id(&face.face_geometry))?;
         let step_surface: SurfaceAny = face
             .face_geometry
             .clone()
@@ -617,7 +717,10 @@ impl Table {
                 pds_idx == idx
             })
         else {
-            return Err("".into());
+            return Err(ConversionError::Reference {
+                message: "no `context_dependent_shape_representation` places the component".into(),
+            }
+            .into());
         };
 
         let PlaceHolder::Ref(Name::Entity(srrwt_idx)) = &cdsr.representation_relation else {

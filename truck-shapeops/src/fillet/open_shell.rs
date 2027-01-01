@@ -230,10 +230,11 @@ pub enum ChamferSize {
 /// Rounds that leave the faces beside them, are trimmed across a hole, or cut into another face
 /// are rejected, and so are wires with an edge that is not in `shell`. Faces that share a vertex
 /// with the round are not compared with it, and holes in a curved face only count if its outer loop
-/// closes in the parameters of the surface. Every hole must run against the outer loop of its
-/// face, which is not checked. A convex cylindrical corner
-/// of a rim must be larger than the radius. [`super::try_fillet_solid_along_wire`] also builds
-/// equal and smaller ones between planes and cylinders.
+/// closes in the parameters of the surface. A face whose holes lie on the wrong side of its
+/// boundary is refused, see [`boundaries_agree`](truck_meshalgo::tessellation::boundaries_agree).
+/// A convex cylindrical corner of a rim must be larger than the radius.
+/// [`super::try_fillet_solid_along_wire`] also builds equal and smaller ones between planes and
+/// cylinders.
 pub fn try_fillet_shell_along_wire<R: ScalarFunctionD1>(
     shell: &Shell,
     wire: &Wire,
@@ -243,7 +244,7 @@ pub fn try_fillet_shell_along_wire<R: ScalarFunctionD1>(
     let operation = "fillet_shell_along_wire";
     validate(shell, wire, tol, operation)?;
     along_wire::try_fillet_along_wire_or(shell, wire, radius, tol, || None)
-        .and_then(|blended| check(shell, blended, tol))
+        .and_then(|blended| check(shell, blended, &[], tol))
         .map_err(|error| error.operation(operation))
 }
 
@@ -254,6 +255,11 @@ pub fn try_fillet_shell_along_wire<R: ScalarFunctionD1>(
 /// behind that edge. Two chamfers meet in the normal section where a contact crosses the seam
 /// between their faces, so the sections of a face can lie on the next edge of the wire. Seams on
 /// both sides of a vertex are only supported if they cross the contacts in one section.
+///
+/// An open wire may end at a re-entrant corner of a face beside it, which a contact passes without
+/// meeting the edge that leaves the wire there. If a single face closes that end, its surface
+/// continues past the corner to the chamfer. A spline continues with the polynomials at the end of
+/// its domain.
 pub fn try_chamfer_shell_along_wire(
     shell: &Shell,
     wire: &Wire,
@@ -288,39 +294,52 @@ pub fn try_chamfer_shell_along_wire(
         ChamferSize::Angle { angle, .. } => distances.0 * angle.0.tan().max(1.),
         _ => distances.0.max(distances.1),
     };
-    let mut guide = chain_guide(shell, wire, widest, tol, operation)?;
-    if let Some(supports) = wire.iter().map(|edge| supports(shell, edge)).collect() {
-        let supports: Vec<_> = supports;
-        guide.meet_seams(&supports, (distances, mode));
-    }
-    chamfer::try_chamfer_along_wire_with_trim(
+    let guide = |passes_corners: bool| {
+        let mut guide = chain_guide(shell, wire, widest, passes_corners, tol, operation)?;
+        let supports = wire.iter().map(|edge| supports(shell, edge));
+        if let Some(supports) = supports.collect::<Option<Vec<_>>>() {
+            guide.meet_seams(&supports, (distances, mode));
+        }
+        Ok(guide)
+    };
+    let build = |shell: &Shell, guide: &ChainGuide, trim: reentrant_end::Trim<'_>| {
+        let exit = |curve: &_, bevel: &_| {
+            modeling::consumed_chamfer_exit(curve, bevel)
+                .or_else(|| modeling::chamfer_exit::crossing(curve, bevel))
+        };
+        let extent = (ContactExtent::Chain(guide, 0), exit, None);
+        chamfer::try_chamfer_along_wire_with_trim(shell, wire, distances, tol, trim, extent, mode)
+    };
+    let past_corners = || {
+        let guide = guide(true).ok()?;
+        reentrant_end::blend(shell, wire, 2. * widest, |shell, trim| {
+            build(shell, &guide, trim)
+        })
+    };
+    build(
         shell,
-        wire,
-        distances,
-        tol,
-        along_wire::trim_contact_edge::<_, Surface>,
-        (
-            ContactExtent::Chain(&guide, 0),
-            |curve, bevel| {
-                modeling::consumed_chamfer_exit(curve, bevel)
-                    .or_else(|| modeling::chamfer_exit::crossing(curve, bevel))
-            },
-            None,
-        ),
-        mode,
+        &guide(false)?,
+        &along_wire::trim_contact_edge::<_, Surface>,
     )
-    .and_then(|blended| check(shell, blended, tol))
+    .map(|blended| (blended, Vec::new()))
+    .or_else(|error| {
+        let missed = error.stage == "trim_faces" && !wire.is_cyclic();
+        missed.then(past_corners).flatten().ok_or(error)
+    })
+    .and_then(|(blended, continued)| check(shell, blended, &continued, tol))
     .map_err(|error| error.operation(operation))
 }
 
 /// The guide of a chamfer that reaches `distance` from `wire`, unless a turn between two edges
 /// moves its contacts by more than a tenth of `tol`.
 ///
-/// It continues past each end of the wire as far as the edges that leave it there lean outward.
+/// It continues past each end of the wire as far as the edges that leave it there lean outward, or
+/// would if they continued past a corner.
 fn chain_guide(
     shell: &Shell,
     wire: &Wire,
     distance: f64,
+    passes_corners: bool,
     tol: f64,
     operation: &'static str,
 ) -> Result<ChainGuide, Diagnostic> {
@@ -345,7 +364,7 @@ fn chain_guide(
                 continue;
             }
             let furthest = leaving_edges(shell, wire, vertex)
-                .map(|leaving| lean(&leaving, vertex, outward, distance))
+                .map(|leaving| lean(&leaving, vertex, outward, distance, passes_corners))
                 .try_fold(0., |furthest, lean| Some(f64::max(furthest, lean?)))
                 .ok_or_else(|| unsampled(operation).selection(index))?;
             *end = GuideEnd::Open(2. * furthest + distance / 2.);
@@ -412,13 +431,14 @@ fn leaving_edges<'a>(
         .filter(move |edge| !selected(edge) && (edge.front() == vertex || edge.back() == vertex))
 }
 
-/// How far `edge` advances from `vertex` along `outward` before it is well past `distance` from
-/// the line in that direction, if it has a point at every sample up to there.
+/// How far `edge` advances from `vertex` along `outward`, or `both_ways`, before it is well past
+/// `distance` from the line in that direction, if it has a point at every sample up to there.
 fn lean(
     edge: &truck_modeling::Edge,
     vertex: &truck_modeling::Vertex,
     outward: Vector3,
     distance: f64,
+    both_ways: bool,
 ) -> Option<f64> {
     let curve = edge.oriented_curve();
     let (mut a, mut b) = curve.range_tuple();
@@ -429,7 +449,7 @@ fn lean(
     for i in 1..=64 {
         let delta = curve.try_subs(a + (b - a) * i as f64 / 64.)? - vertex.point();
         let along = delta.dot(outward);
-        furthest = furthest.max(along);
+        furthest = furthest.max(if both_ways { along.abs() } else { along });
         if (delta - outward * along).magnitude() > 1.25 * distance {
             break;
         }
@@ -487,7 +507,7 @@ fn validate(
             return Err(unsampled(operation).selection(i));
         }
     }
-    Ok(())
+    modeling::misplaced_hole(shell, operation, tol).map_or(Ok(()), Err)
 }
 
 fn is_supported(shell: &Shell) -> bool {
@@ -498,8 +518,14 @@ fn is_supported(shell: &Shell) -> bool {
         && shell.singular_vertices().is_empty()
 }
 
-/// Refuses a result with inconsistent or badly trimmed faces, another boundary, or collisions.
-fn check(original: &Shell, blended: Shell, tol: f64) -> Result<Shell, Diagnostic> {
+/// Refuses a result with inconsistent or badly trimmed faces, another boundary, or collisions of
+/// the new faces and of those that were `continued`.
+fn check(
+    original: &Shell,
+    blended: Shell,
+    continued: &[usize],
+    tol: f64,
+) -> Result<Shell, Diagnostic> {
     let error = |code, stage| Diagnostic::new(code, "blend", stage);
     if !is_supported(&blended)
         || blended.extract_boundaries().len() != original.extract_boundaries().len()
@@ -507,7 +533,11 @@ fn check(original: &Shell, blended: Shell, tol: f64) -> Result<Shell, Diagnostic
         return Err(error(Code::InvalidOutputTopology, "validate_output"));
     }
     modeling::validate_faces(original, &blended, tol)?;
-    let new: Vec<_> = blended.iter().skip(original.len()).cloned().collect();
+    let new = blended.iter().skip(original.len());
+    let new: Vec<_> = new
+        .chain(continued.iter().map(|&i| &blended[i]))
+        .cloned()
+        .collect();
     match modeling::spline_clearance::faces_interfere(std::slice::from_ref(&blended), &new, tol) {
         Ok(false) => Ok(blended),
         Ok(true) => Err(error(Code::OutsideNeighbour, "validate_clearance")),

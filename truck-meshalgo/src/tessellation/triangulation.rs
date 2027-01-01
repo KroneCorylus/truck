@@ -12,6 +12,9 @@ use std::f64::consts::FRAC_1_SQRT_2;
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
 
+mod trims;
+pub use trims::boundaries_agree;
+
 type SPoint2 = spade::Point2<f64>;
 #[derive(Clone, Copy)]
 struct MeshVertex {
@@ -136,6 +139,13 @@ fn search_in_domain(
         for _ in 0..100 {
             let gap = point - surface.try_subs(found.0, found.1)?;
             let steps = &steps(found, gap)[allowed.clone()];
+            // If the domain stops every whole step at once, it stops the shorter ones too.
+            let moves = |step: &Vector2| {
+                clamp_to_domain(surface, (found.0 + step.x, found.1 + step.y)) != found
+            };
+            if !steps.iter().any(moves) {
+                break;
+            }
             let closer = (0..8).find_map(|halvings| {
                 let scale = 0.5_f64.powi(halvings);
                 (steps.iter())
@@ -591,10 +601,7 @@ struct PolyBoundaryPiece(Vec<SurfacePoint>);
 
 impl PolyBoundaryPiece {
     fn is_collapsed(&self) -> bool {
-        let Some((first, last)) = self.0.first().zip(self.0.last()) else {
-            return true;
-        };
-        first.uv.distance(last.uv) < 1.0e-3 && loop_orientation(&self.0).is_none()
+        self.0.is_empty() || closes(&self.0) && loop_orientation(&self.0).is_none()
     }
 
     fn try_new<S: PreMeshableSurface>(
@@ -816,8 +823,16 @@ fn normalize_range(curve: &mut Vec<SurfacePoint>, compidx: usize, (u0, u1): (f64
     *curve = curve1;
 }
 
-fn loop_orientation(curve: &[SurfacePoint]) -> Option<bool> {
-    let origin = curve.first()?.uv;
+/// Whether a boundary closes in the parameters, up to the accuracy of their search.
+fn closes(boundary: &[SurfacePoint]) -> bool {
+    let ends = boundary.first().zip(boundary.last());
+    ends.is_some_and(|(first, last)| first.uv.distance(last.uv) < 1.0e-3)
+}
+
+/// Twice the signed area within a loop, and its roundoff. Both are independent of where the loop
+/// lies in the parameters.
+fn signed_area(curve: &[SurfacePoint]) -> (f64, f64) {
+    let origin = curve.first().map_or(Point2::origin(), |p| p.uv);
     let (area, scale) =
         curve
             .iter()
@@ -827,7 +842,11 @@ fn loop_orientation(curve: &[SurfacePoint]) -> Option<bool> {
                 let (a, b) = (p.x * q.y, p.y * q.x);
                 (area + a - b, scale + a.abs() + b.abs())
             });
-    let roundoff = f64::EPSILON * (curve.len() + 2) as f64 * scale;
+    (area, f64::EPSILON * (curve.len() + 2) as f64 * scale)
+}
+
+fn loop_orientation(curve: &[SurfacePoint]) -> Option<bool> {
+    let (area, roundoff) = signed_area(curve);
     (area.abs() > roundoff).then_some(area > 0.0)
 }
 
@@ -837,16 +856,23 @@ impl PolyBoundary {
         surface: &impl PreMeshableSurface,
         tol: f64,
     ) -> Option<Self> {
+        if trims::agree(&pieces, surface) == Some(false) {
+            return None;
+        }
         let (mut closed, mut open) = (Vec::new(), Vec::new());
-        pieces.into_iter().for_each(|PolyBoundaryPiece(mut vec)| {
-            match vec[0].uv.distance(vec[vec.len() - 1].uv) < 1.0e-3 {
+        pieces
+            .into_iter()
+            .for_each(|PolyBoundaryPiece(mut vec)| match closes(&vec) {
                 true => {
                     vec.pop();
                     closed.push(vec)
                 }
                 false => open.push(vec),
-            }
-        });
+            });
+        let periods = [surface.u_period(), surface.v_period()];
+        let (urange, vrange) = surface.try_range_tuple();
+        let mut ranges = [urange, vrange];
+        let mut is_cut = [false; 2];
         fn connect_edges<P>(vecs: impl IntoIterator<Item = Vec<P>>) -> Vec<P> {
             let closure = |vec: Vec<P>| {
                 let len = vec.len();
@@ -857,8 +883,8 @@ impl PolyBoundary {
         match open.len() {
             1 => {
                 let mut curve = open.pop().unwrap();
-                if let (Some(urange), Some(vrange)) = surface.try_range_tuple() {
-                    let mut ranges = [urange, vrange];
+                if let [Some(urange), Some(vrange)] = &mut ranges {
+                    let ranges = [urange, vrange];
                     let (p, q) = (curve[0], *curve.last()?);
                     let axis = usize::from((p.x - q.x).abs() <= TOLERANCE);
                     let delta = q.uv[axis] - p.uv[axis];
@@ -878,7 +904,8 @@ impl PolyBoundary {
                     } else {
                         surface.vder(at_pole.x, at_pole.y)
                     };
-                    let period = [surface.u_period(), surface.v_period()][axis];
+                    let period = periods[axis];
+                    let cut = trims::Cut::new(&closed, axis, period);
                     let mut polar_seam = false;
                     if tangent.so_small() && period.is_some_and(|period| delta.abs().near(&period))
                     {
@@ -888,6 +915,7 @@ impl PolyBoundary {
                                     > TOLERANCE
                                 && !points[0].point.near(&points[1].point)
                                 && !points[1].point.near(&points[2].point)
+                                && cut.is_clear(points[1].uv[axis], 0.)
                         });
                         if let Some(index) = index.map(|i| i + 1) {
                             // Cross the boundary away from existing meridians, whose shared
@@ -899,11 +927,16 @@ impl PolyBoundary {
                             curve = curve[index..curve.len() - 1].to_vec();
                             curve.extend(prefix);
                             let (p, q) = (curve[0].uv[axis], curve.last()?.uv[axis]);
-                            ranges[axis] = (p.min(q), p.max(q));
+                            *ranges[axis] = (p.min(q), p.max(q));
                             polar_seam = true;
                         }
                     }
-                    normalize_range(&mut curve, axis, ranges[axis]);
+                    if !polar_seam {
+                        *ranges[axis] = cut.choose(*ranges[axis], &[&curve])?;
+                    }
+                    is_cut[axis] = true;
+                    cut.apply(&mut closed, *ranges[axis]);
+                    normalize_range(&mut curve, axis, *ranges[axis]);
                     let (p, q) = (curve[0], *curve.last()?);
                     let mut x = p.uv;
                     let mut y = q.uv;
@@ -943,15 +976,30 @@ impl PolyBoundary {
                 let mut curve0 = open.pop().unwrap();
                 fn end_pts<T: Copy>(vec: &[T]) -> (T, T) { (vec[0], vec[vec.len() - 1]) }
                 let ((p0, p1), (q0, q1)) = (end_pts(&curve0), end_pts(&curve1));
-                if !p0.x.near(&p1.x) && !q0.x.near(&q1.x) {
-                    if let (Some(urange), _) = surface.try_range_tuple() {
-                        normalize_range(&mut curve0, 0, urange);
-                        normalize_range(&mut curve1, 0, urange);
-                    }
-                } else if !p0.y.near(&p1.y) && !q0.y.near(&q1.y) {
-                    if let (_, Some(vrange)) = surface.try_range_tuple() {
-                        normalize_range(&mut curve0, 1, vrange);
-                        normalize_range(&mut curve1, 1, vrange);
+                let runs = |axis: usize| {
+                    !p0.uv[axis].near(&p1.uv[axis]) && !q0.uv[axis].near(&q1.uv[axis])
+                };
+                let axis = (0..2).find(|&axis| runs(axis));
+                if let Some((axis, range)) = axis.and_then(|i| Some((i, ranges[i].as_mut()?))) {
+                    let cut = trims::Cut::new(&closed, axis, periods[axis]);
+                    *range = cut.choose(*range, &[&curve0, &curve1])?;
+                    is_cut[axis] = true;
+                    cut.apply(&mut closed, *range);
+                    normalize_range(&mut curve0, axis, *range);
+                    normalize_range(&mut curve1, axis, *range);
+                    // A band through the seam of the other direction continues past the period.
+                    let other = 1 - axis;
+                    let closes = ranges[other].zip(periods[other]);
+                    if let Some(period) =
+                        closes.and_then(|((a, b), p)| p.near(&(b - a)).then_some(p))
+                    {
+                        let band = [&curve0[..], &curve1].concat();
+                        if loop_orientation(&band) == Some(false) {
+                            let forward = curve0[0].uv[axis] < curve0[curve0.len() - 1].uv[axis];
+                            let back = if forward { &mut curve1 } else { &mut curve0 };
+                            let shift = if axis == 0 { period } else { -period };
+                            back.iter_mut().for_each(|p| p.uv[other] += shift);
+                        }
                     }
                 }
                 let ((p0, p1), (q0, q1)) = (end_pts(&curve0), end_pts(&curve1));
@@ -961,6 +1009,7 @@ impl PolyBoundary {
             }
             _ => {}
         }
+        trims::move_holes_inside(&mut closed, periods);
         // A collapsed trim needs finer shared edges, not the full surface domain.
         let has_outer = closed.iter().try_fold(false, |has_outer, curve| {
             Some(loop_orientation(curve)? || has_outer)
@@ -969,7 +1018,15 @@ impl PolyBoundary {
             if surface.u_period().is_none() && surface.v_period().is_none() {
                 return None;
             }
-            if let (Some((u0, u1)), Some((v0, v1))) = surface.try_range_tuple() {
+            if let [Some(urange), Some(vrange)] = &mut ranges {
+                for (axis, range) in [&mut *urange, &mut *vrange].into_iter().enumerate() {
+                    if !is_cut[axis] {
+                        let cut = trims::Cut::new(&closed, axis, periods[axis]);
+                        *range = cut.choose(*range, &[])?;
+                        cut.apply(&mut closed, *range);
+                    }
+                }
+                let ((u0, u1), (v0, v1)) = (*urange, *vrange);
                 let p = [
                     (Point2::new(u0, v0), surface.try_subs(u0, v0)?).into(),
                     (Point2::new(u1, v0), surface.try_subs(u1, v0)?).into(),

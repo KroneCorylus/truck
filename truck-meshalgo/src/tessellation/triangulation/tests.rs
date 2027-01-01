@@ -849,3 +849,34 @@ fn division_metric_preserves_anisotropic_parabolic_geometry() {
         }
     }
 }
+
+/// The search for the last sample of a boundary can end beside its first one.
+#[test]
+fn boundaries_that_almost_close_keep_their_side() {
+    use truck_geometry::prelude::Plane;
+    let plane = Plane::xy();
+    let square = |far: f64, size: f64, gap: f64, forward: bool| {
+        let (from, to) = (far - size, far + size);
+        let mut corners = [(from, from), (to, from), (to, to), (from, to)];
+        if !forward {
+            corners.reverse();
+        }
+        let last = (corners[0].0 + gap, corners[0].1 - gap);
+        let points = corners.into_iter().chain([last]).map(|(u, v)| {
+            let uv = Point2::new(u, v);
+            SurfacePoint::from((uv, plane.subs(u, v)))
+        });
+        PolyBoundaryPiece(points.collect())
+    };
+    for far in [0., 1e6, -1e9] {
+        for gap in [0., 5e-4, -5e-4] {
+            let outer = |forward| square(far, 2., 0., forward);
+            let hole = |forward| square(far, 1., gap, forward);
+            let agree = |pieces: [PolyBoundaryPiece; 2]| trims::agree(&pieces, &plane);
+            assert_eq!(agree([outer(true), hole(false)]), Some(true));
+            assert_eq!(agree([outer(true), hole(true)]), Some(false));
+            assert_eq!(agree([outer(false), hole(true)]), Some(false));
+            assert_eq!(agree([outer(false), hole(false)]), Some(false));
+        }
+    }
+}

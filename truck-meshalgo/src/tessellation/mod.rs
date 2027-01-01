@@ -359,6 +359,7 @@ impl<C: PolylineableCurve, S: RobustMeshableSurface> RobustMeshableShape
 }
 
 mod triangulation;
+pub use triangulation::boundaries_agree;
 
 mod diagnostics;
 pub use diagnostics::*;

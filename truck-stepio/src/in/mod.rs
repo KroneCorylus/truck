@@ -67,6 +67,7 @@ pub struct Table {
     pub parabola: HashMap<u64, ParabolaHolder>,
     pub pcurve: HashMap<u64, PcurveHolder>,
     pub surface_curve: HashMap<u64, SurfaceCurveHolder>,
+    pub intersection_curve: HashMap<u64, IntersectionCurveHolder>,
 
     // surface
     pub plane: HashMap<u64, PlaneHolder>,
@@ -223,6 +224,18 @@ impl Table {
                 "SEAM_CURVE" => {
                     self.surface_curve
                         .insert(*id, Deserialize::deserialize(&record.parameter)?);
+                }
+                "INTERSECTION_CURVE" => {
+                    let surface_curve: SurfaceCurveHolder =
+                        Deserialize::deserialize(&record.parameter)?;
+                    if surface_curve.associated_geometry.len() != 2 {
+                        return Err(serde::de::Error::custom(
+                            "INTERSECTION_CURVE requires two surfaces",
+                        ));
+                    }
+                    let surface_curve = PlaceHolder::Owned(surface_curve);
+                    self.intersection_curve
+                        .insert(*id, IntersectionCurveHolder { surface_curve });
                 }
                 "PLANE" => {
                     self.plane.insert(*id, Deserialize::deserialize(record)?);
@@ -1028,28 +1041,33 @@ pub struct Direction {
     pub label: String,
     pub direction_ratios: Vec<f64>,
 }
-impl From<&Direction> for Vector2 {
-    #[inline(always)]
-    fn from(dir: &Direction) -> Self {
-        let dir = &dir.direction_ratios;
-        match dir.len() {
-            0 => Vector2::zero(),
-            1 => Vector2::new(dir[0], 0.0),
-            _ => Vector2::new(dir[0], dir[1]),
+impl Direction {
+    /// The unit vector, because the length of the ratios has no meaning. Not finite without a
+    /// direction.
+    fn unit<const N: usize>(&self) -> [f64; N] {
+        let ratios =
+            std::array::from_fn(|i| self.direction_ratios.iter().copied().nth(i).unwrap_or(0.0));
+        let length = |v: [f64; N]| v.iter().fold(0.0, |length: f64, x| length.hypot(*x));
+        // Writers normalize directions. Doing it again would only change the rounding.
+        if (length(ratios) - 1.0).abs() <= 4.0 * f64::EPSILON {
+            return ratios;
         }
+        // The length itself can overflow, or be too small to have all its digits.
+        let largest = ratios.iter().fold(0.0, |max: f64, x| max.max(x.abs()));
+        let scaled = ratios.map(|x| x / largest);
+        let length = length(scaled);
+        scaled.map(|x| x / length)
     }
 }
+/// The unit vector. Not finite without a direction.
+impl From<&Direction> for Vector2 {
+    #[inline(always)]
+    fn from(dir: &Direction) -> Self { dir.unit::<2>().into() }
+}
+/// The unit vector. Not finite without a direction.
 impl From<&Direction> for Vector3 {
     #[inline(always)]
-    fn from(dir: &Direction) -> Self {
-        let dir = &dir.direction_ratios;
-        match dir.len() {
-            0 => Vector3::zero(),
-            1 => Vector3::new(dir[0], 0.0, 0.0),
-            2 => Vector3::new(dir[0], dir[1], 0.0),
-            _ => Vector3::new(dir[0], dir[1], dir[2]),
-        }
-    }
+    fn from(dir: &Direction) -> Self { dir.unit::<3>().into() }
 }
 
 /// `vector`
@@ -1070,6 +1088,14 @@ impl From<&Vector> for Vector2 {
 impl From<&Vector> for Vector3 {
     #[inline(always)]
     fn from(vec: &Vector) -> Self { Self::from(&vec.orientation) * vec.magnitude }
+}
+
+fn nonzero<V: InnerSpace<Scalar = f64>>(vector: V) -> Result<V, StepConvertingError> {
+    let length = vector.magnitude();
+    match length.is_finite() && length > 0.0 {
+        true => Ok(vector),
+        false => Err("a direction is zero or not finite".into()),
+    }
 }
 
 /// `placement`
@@ -1113,6 +1139,8 @@ impl Axis1Placement {
     }
 }
 
+const DEGENERATE_PLACEMENT: &str = "a placement has a zero or parallel direction, or is not finite";
+
 /// `axis2_placement`
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Holder)]
 #[holder(table = Table)]
@@ -1130,7 +1158,7 @@ impl TryFrom<&Axis2Placement> for Matrix3 {
     fn try_from(axis: &Axis2Placement) -> Result<Self, StepConvertingError> {
         use Axis2Placement::*;
         match axis {
-            Axis2Placement2d(axis) => Ok(Matrix3::from(axis)),
+            Axis2Placement2d(axis) => axis.frame(),
             Axis2Placement3d(_) => Err("This is not a 2D axis placement.".into()),
         }
     }
@@ -1142,7 +1170,7 @@ impl TryFrom<&Axis2Placement> for Matrix4 {
         use Axis2Placement::*;
         match axis {
             Axis2Placement2d(_) => Err("This is not a 3D axis placement.".into()),
-            Axis2Placement3d(axis) => Ok(Matrix4::from(axis)),
+            Axis2Placement3d(axis) => axis.frame(),
         }
     }
 }
@@ -1160,16 +1188,29 @@ pub struct Axis2Placement2d {
     pub ref_direction: Option<Direction>,
 }
 
+impl Axis2Placement2d {
+    /// The orthonormal frame, or an error if the placement has no direction or is not finite.
+    pub fn frame(&self) -> Result<Matrix3, StepConvertingError> {
+        let origin = Point2::from(&self.location);
+        let x = self
+            .ref_direction
+            .as_ref()
+            .map_or(Vector2::unit_x(), Vector2::from);
+        let y = Vector2::new(-x.y, x.x);
+        let frame = Matrix3::from_cols(x.extend(0.0), y.extend(0.0), origin.to_vec().extend(1.0));
+        match frame.is_finite() {
+            true => Ok(frame),
+            false => Err(DEGENERATE_PLACEMENT.into()),
+        }
+    }
+}
+
+/// [`Axis2Placement2d::frame`], or a matrix that is not finite in place of an error.
 impl From<&Axis2Placement2d> for Matrix3 {
     #[inline(always)]
     fn from(axis: &Axis2Placement2d) -> Self {
-        let z = Point2::from(&axis.location);
-        let x = match &axis.ref_direction {
-            Some(axis) => Vector2::from(axis),
-            None => Vector2::unit_x(),
-        };
-        let y = Vector2::new(-x.y, x.x);
-        Matrix3::from_cols(x.extend(0.0), y.extend(0.0), z.to_vec().extend(1.0))
+        axis.frame()
+            .unwrap_or_else(|_| Matrix3::from_value(f64::NAN))
     }
 }
 
@@ -1188,26 +1229,44 @@ pub struct Axis2Placement3d {
     pub ref_direction: Option<Direction>,
 }
 
-impl From<&Axis2Placement3d> for Matrix4 {
-    #[inline(always)]
-    fn from(axis: &Axis2Placement3d) -> Matrix4 {
-        let w = Point3::from(&axis.location);
-        let z = match &axis.axis {
-            Some(axis) => Vector3::from(axis),
-            None => Vector3::unit_z(),
-        };
-        let x = match &axis.ref_direction {
-            Some(axis) => Vector3::from(axis),
+impl Axis2Placement3d {
+    /// The orthonormal frame, or an error if the axis is zero or parallel to the reference
+    /// direction, or if the placement is not finite.
+    pub fn frame(&self) -> Result<Matrix4, StepConvertingError> {
+        // At a smaller angle, rounding decides where the reference direction points.
+        const PARALLEL: f64 = 1e-12;
+        let origin = Point3::from(&self.location);
+        let z = self.axis.as_ref().map_or(Vector3::unit_z(), Vector3::from);
+        let reference = match &self.ref_direction {
+            Some(direction) => Vector3::from(direction),
+            // The defaults of ISO 10303-42.
+            None if z.y == 0.0 && z.z == 0.0 => Vector3::unit_y(),
             None => Vector3::unit_x(),
         };
-        let x = (x - x.dot(z) * z).normalize();
+        let across = |v: Vector3| v - v.dot(z) * z;
+        let x = across(reference);
+        let finite = (origin + z + reference).is_finite();
+        if !finite || x.magnitude() <= PARALLEL {
+            return Err(DEGENERATE_PLACEMENT.into());
+        }
+        // Normalizing a short vector magnifies its rounding.
+        let x = across(x.normalize()).normalize();
         let y = z.cross(x);
-        Matrix4::from_cols(
+        Ok(Matrix4::from_cols(
             x.extend(0.0),
             y.extend(0.0),
             z.extend(0.0),
-            w.to_vec().extend(1.0),
-        )
+            origin.to_vec().extend(1.0),
+        ))
+    }
+}
+
+/// [`Axis2Placement3d::frame`], or a matrix that is not finite in place of an error.
+impl From<&Axis2Placement3d> for Matrix4 {
+    #[inline(always)]
+    fn from(axis: &Axis2Placement3d) -> Matrix4 {
+        axis.frame()
+            .unwrap_or_else(|_| Matrix4::from_value(f64::NAN))
     }
 }
 
@@ -1226,6 +1285,8 @@ pub enum CurveAny {
     Pcurve(Box<Pcurve>),
     #[holder(use_place_holder)]
     SurfaceCurve(Box<SurfaceCurve>),
+    #[holder(use_place_holder)]
+    IntersectionCurve(Box<IntersectionCurve>),
 }
 
 impl TryFrom<&CurveAny> for Curve2D {
@@ -1234,11 +1295,13 @@ impl TryFrom<&CurveAny> for Curve2D {
     fn try_from(curve: &CurveAny) -> Result<Self, Self::Error> {
         use CurveAny::*;
         Ok(match curve {
-            Line(line) => Self::Line(line.as_ref().into()),
+            Line(line) => Self::Line(line.directed()?),
             BoundedCurve(b) => b.as_ref().try_into()?,
             Conic(curve) => Self::Conic(curve.as_ref().try_into()?),
             Pcurve(_) => return Err("Pcurves cannot be parsed to 2D curves.".into()),
-            SurfaceCurve(_) => return Err("Surface curves cannot be parsed to 2D curves.".into()),
+            SurfaceCurve(_) | IntersectionCurve(_) => {
+                return Err("Surface curves cannot be parsed to 2D curves.".into())
+            }
         })
     }
 }
@@ -1249,11 +1312,12 @@ impl TryFrom<&CurveAny> for Curve3D {
     fn try_from(curve: &CurveAny) -> Result<Self, Self::Error> {
         use CurveAny::*;
         Ok(match curve {
-            Line(line) => Self::Line(line.as_ref().into()),
+            Line(line) => Self::Line(line.directed()?),
             BoundedCurve(b) => b.as_ref().try_into()?,
             Conic(curve) => Self::Conic(curve.as_ref().try_into()?),
             Pcurve(c) => Self::PCurve(c.as_ref().try_into()?),
             SurfaceCurve(c) => c.as_ref().try_into()?,
+            IntersectionCurve(c) => c.as_ref().try_into()?,
         })
     }
 }
@@ -1280,6 +1344,16 @@ where
         let p = P::from(&line.pnt);
         let q = p + P::Diff::from(&line.dir);
         Self(p, q)
+    }
+}
+
+impl Line {
+    fn directed<'a, P>(&'a self) -> Result<truck::Line<P>, StepConvertingError>
+    where
+        P: EuclideanSpace + From<&'a CartesianPoint>,
+        P::Diff: InnerSpace<Scalar = f64> + From<&'a Vector>, {
+        nonzero(P::Diff::from(&self.dir))?;
+        Ok(self.into())
     }
 }
 
@@ -1966,6 +2040,41 @@ impl TryFrom<&SurfaceCurve> for Curve3D {
     }
 }
 
+/// `intersection_curve`, a surface curve whose two surfaces define it
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Holder)]
+#[holder(table = Table)]
+#[holder(field = intersection_curve)]
+#[holder(generate_deserialize)]
+pub struct IntersectionCurve {
+    #[holder(use_place_holder)]
+    surface_curve: SurfaceCurve,
+}
+
+impl IntersectionCurve {
+    /// `curve` if it lies on the surfaces within `tolerance`. Writers may give a 3D curve that is
+    /// only a guide; then the intersection of the surfaces along it takes its place.
+    fn resolve(&self, curve: Curve3D, tolerance: f64) -> Result<Curve3D, StepConvertingError> {
+        let geometry = self.surface_curve.associated_geometry.iter();
+        let supports = geometry.map(|geometry| {
+            let mut surface = Surface::try_from(match geometry {
+                PcurveOrSurface::Pcurve(pcurve) => &pcurve.basis_surface,
+                PcurveOrSurface::Surface(surface) => surface,
+            })?;
+            support_domain::fit_to_curve(&mut surface, &curve);
+            truck_modeling::Surface::try_from(&surface)
+        });
+        let supports = supports.collect::<Result<Vec<_>, _>>()?;
+        Ok(repair::on_supports(curve, &supports, tolerance)?)
+    }
+}
+
+impl TryFrom<&IntersectionCurve> for Curve3D {
+    type Error = StepConvertingError;
+    fn try_from(value: &IntersectionCurve) -> Result<Self, Self::Error> {
+        value.resolve((&value.surface_curve).try_into()?, TOLERANCE)
+    }
+}
+
 /// `surface`
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Holder)]
 #[holder(table = Table)]
@@ -1985,7 +2094,10 @@ impl TryFrom<&SurfaceAny> for Surface {
     fn try_from(x: &SurfaceAny) -> Result<Self, Self::Error> {
         use SurfaceAny::*;
         Ok(match x {
-            ElementarySurface(x) => Self::ElementarySurface(x.as_ref().into()),
+            ElementarySurface(x) => {
+                x.position().frame()?;
+                Self::ElementarySurface(x.as_ref().into())
+            }
             BSplineSurface(x) => x.as_ref().try_into()?,
             SweptSurface(x) => Self::SweptCurve(x.as_ref().try_into()?),
         })
@@ -2007,6 +2119,19 @@ pub enum ElementarySurfaceAny {
     ToroidalSurface(Box<ToroidalSurface>),
     #[holder(use_place_holder)]
     ConicalSurface(Box<ConicalSurface>),
+}
+
+impl ElementarySurfaceAny {
+    fn position(&self) -> &Axis2Placement3d {
+        use ElementarySurfaceAny::*;
+        match self {
+            Plane(x) => &x.position,
+            SphericalSurface(x) => &x.position,
+            CylindricalSurface(x) => &x.position,
+            ToroidalSurface(x) => &x.position,
+            ConicalSurface(x) => &x.position,
+        }
+    }
 }
 
 impl From<&ElementarySurfaceAny> for ElementarySurface {
@@ -2082,11 +2207,6 @@ impl From<&CylindricalSurface> for step_geometry::CylindricalSurface {
     #[inline(always)]
     fn from(cs: &CylindricalSurface) -> Self {
         let mat = Matrix4::from(&cs.position);
-        // The section stays circular under direction ratios of any length.
-        let z = mat[2].truncate().normalize();
-        let y = z.cross(mat[0].truncate()).normalize();
-        let x = y.cross(z);
-        let mat = Matrix4::from_cols(x.extend(0.0), y.extend(0.0), z.extend(0.0), mat[3]);
         // Far from the origin, rounding the ends of a unit ruling would tilt it off the axis.
         let p = Point3::new(cs.radius, 0.0, 0.0);
         let z = Vector3::unit_z();
@@ -2470,7 +2590,7 @@ impl TryFrom<&SurfaceOfLinearExtrusion> for StepExtrudedCurve {
     #[inline(always)]
     fn try_from(sr: &SurfaceOfLinearExtrusion) -> Result<Self, Self::Error> {
         let curve = Curve3D::try_from(&sr.swept_curve)?;
-        let vector = Vector3::from(&sr.extrusion_axis);
+        let vector = nonzero(Vector3::from(&sr.extrusion_axis))?;
         Ok(ExtrudedCurve::by_extrusion(curve, vector))
     }
 }
@@ -2494,7 +2614,7 @@ impl TryFrom<&SurfaceOfRevolution> for StepRevolutedCurve {
     fn try_from(sr: &SurfaceOfRevolution) -> Result<Self, Self::Error> {
         let curve = Curve3D::try_from(&sr.swept_curve)?;
         let origin = Point3::from(&sr.axis_position.location);
-        let axis = sr.axis_position.direction().normalize();
+        let axis = nonzero(sr.axis_position.direction())?;
         let mut rev = Processor::new(RevolutedCurve::by_revolution(curve, origin, axis));
         rev.invert();
         Ok(rev)
@@ -2672,7 +2792,7 @@ impl EdgeCurve {
     ) -> Result<Curve2D, StepConvertingError> {
         let mut curve = match curve {
             CurveAny::Line(line) => {
-                let line = truck::Line::<Point2>::from(line.as_ref());
+                let line: truck::Line<Point2> = line.directed()?;
                 let p = line.projection(p);
                 let q = line.projection(q);
                 Curve2D::Line(Line(p, q))
@@ -2756,7 +2876,7 @@ impl EdgeCurve {
                 }
             },
             CurveAny::Pcurve(_) => return Err("Pcurves cannot be parsed to 2D curves.".into()),
-            CurveAny::SurfaceCurve(_) => {
+            CurveAny::SurfaceCurve(_) | CurveAny::IntersectionCurve(_) => {
                 return Err("Surface curves cannot be parsed to 2D curves.".into())
             }
         };
@@ -2949,6 +3069,15 @@ impl EdgeCurve {
                         .into())
                     }
                 }
+            }
+            CurveAny::IntersectionCurve(c) => {
+                let guide = CurveAny::SurfaceCurve(Box::new(c.surface_curve.clone()));
+                let guide = Self::sub_parse_curve3d(&guide, p, q, true, tolerance)?;
+                let curve = c.resolve(guide, tolerance)?;
+                if curve.front().distance(p) > tolerance || curve.back().distance(q) > tolerance {
+                    return Err("the surfaces do not meet at the vertices of the edge".into());
+                }
+                curve
             }
         };
         if !same_sense {
@@ -3358,7 +3487,10 @@ impl TryFrom<&ItemDefinedTransformation> for Matrix3 {
     fn try_from(value: &ItemDefinedTransformation) -> Result<Self, Self::Error> {
         let mat1: Self = (&value.transform_item_1).try_into()?;
         let mat2: Self = (&value.transform_item_2).try_into()?;
-        Ok(mat2 * mat1.invert().unwrap())
+        mat1.invert()
+            .map(|inverse| mat2 * inverse)
+            .filter(|motion| motion.is_finite() && motion.is_invertible())
+            .ok_or_else(|| "the placements do not define a transformation".into())
     }
 }
 
@@ -3367,6 +3499,9 @@ impl TryFrom<&ItemDefinedTransformation> for Matrix4 {
     fn try_from(value: &ItemDefinedTransformation) -> Result<Self, Self::Error> {
         let mat1: Self = (&value.transform_item_1).try_into()?;
         let mat2: Self = (&value.transform_item_2).try_into()?;
-        Ok(mat2 * mat1.invert().unwrap())
+        mat1.invert()
+            .map(|inverse| mat2 * inverse)
+            .filter(|motion| motion.is_finite() && motion.is_invertible())
+            .ok_or_else(|| "the placements do not define a transformation".into())
     }
 }

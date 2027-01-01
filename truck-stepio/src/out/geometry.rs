@@ -407,6 +407,8 @@ impl<C, M: One> StepCurve for Processor<C, M> {
     fn same_sense(&self) -> bool { self.orientation() }
 }
 
+/// Writes the leader as the 3D curve, which a reader may take for exact. Export a solid through
+/// [`prepare_for_step`] to fit its intersection curves first.
 impl<C, S0, S1> DisplayByStep for IntersectionCurve<C, S0, S1>
 where
     C: StepLength + DisplayByStep,
@@ -422,7 +424,7 @@ where
         ))?;
         self.leader().fmt(curve_idx, f)?;
         self.surface0().fmt(surface0_idx, f)?;
-        self.surface1().fmt(surface0_idx, f)
+        self.surface1().fmt(surface1_idx, f)
     }
 }
 
