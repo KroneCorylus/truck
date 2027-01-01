@@ -326,8 +326,24 @@ where
     P::Diff: SspVector<Point = P>,
     S: ParametricSurface<Point = P, Vector = P::Diff>,
 {
+    search_resolved_parameter(surface, point, hint, trials, |_, _| true)
+}
+
+/// [`search_parameter`] that gives up where the surface is not resolved.
+pub(super) fn search_resolved_parameter<P, S>(
+    surface: &S,
+    point: P,
+    hint: (f64, f64),
+    trials: usize,
+    is_resolved: impl Fn(f64, f64) -> bool,
+) -> Option<(f64, f64)>
+where
+    P: EuclideanSpace<Scalar = f64> + MetricSpace<Metric = f64> + Tolerance,
+    P::Diff: SspVector<Point = P>,
+    S: ParametricSurface<Point = P, Vector = P::Diff>,
+{
     let function = move |param: Vector2| {
-        if !param.x.is_finite() || !param.y.is_finite() {
+        if !param.x.is_finite() || !param.y.is_finite() || !is_resolved(param.x, param.y) {
             return CalcOutput {
                 value: Vector2::zero(),
                 derivation: Matrix2::zero(),

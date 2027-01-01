@@ -123,6 +123,14 @@ where
     fn parameter_division(&self, range: (f64, f64), tol: f64) -> (Vec<f64>, Vec<Point3>) {
         self.ic.parameter_division(range, tol)
     }
+    #[inline(always)]
+    fn try_parameter_division(
+        &self,
+        range: (f64, f64),
+        tol: f64,
+    ) -> Option<(Vec<f64>, Vec<Point3>)> {
+        self.ic.try_parameter_division(range, tol)
+    }
 }
 
 impl<S0, S1> Cut for IntersectionCurveWithParameters<S0, S1>

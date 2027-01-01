@@ -1596,7 +1596,11 @@ where
     // Loops touched by runs, as a replacement list per original edge index.
     let mut new_loops: HashMap<(usize, usize), LoopReplacement<C>> = HashMap::new();
 
-    for run in runs {
+    // An edge that leaves the chain and reaches it again is cut at both ends from the face that has
+    // no other one, before the face behind it.
+    let enclosed = |run: &&Run| boundaries[run.face][run.boundary].len() == run.chain.len() + 1;
+    let (first, rest): (Vec<_>, Vec<_>) = runs.iter().partition(enclosed);
+    for run in first.into_iter().chain(rest) {
         let side = run.side;
         let boundary = &boundaries[run.face][run.boundary];
         let len = boundary.len();
@@ -1762,11 +1766,14 @@ where
         let replacement = new_loops
             .entry((run.face, run.boundary))
             .or_insert_with(|| vec![None; len]);
+        // Two runs of one boundary can meet the same edge between them.
         let mut set = |idx: usize, edges: Vec<Edge<Point3, C>>| -> Option<()> {
-            match replacement[idx % len].replace(edges) {
-                None => Some(()),
-                Some(_) => None,
+            let slot = &mut replacement[idx % len];
+            if slot.as_ref().is_some_and(|set| *set != edges) {
+                return None;
             }
+            *slot = Some(edges);
+            Some(())
         };
         if let Some(piece) = piece_prev {
             set(run.start + len - 1, piece.into_iter().collect())?;

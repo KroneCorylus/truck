@@ -29,12 +29,13 @@ fn trim_sweep_corner(
 > {
     let bisector = (incoming + outgoing).normalize();
     let other = (incoming - outgoing).normalize();
-    let poly = shells.map(|s| s.triangulation(tol));
+    let [poly0, poly1] = shells.map(|s| try_triangulation(s, tol));
+    let (poly0, poly1) = (poly0?, poly1?);
     let DividedBoundaries {
         classes,
         sources,
         original,
-    } = divide_boundaries(shells, [&poly[0], &poly[1]], tol, true)?;
+    } = divide_boundaries(shells, [&poly0, &poly1], tol, true)?;
     let parts: Vec<_> = classes
         .iter()
         .map(|c| {
@@ -397,9 +398,11 @@ fn refined(profile: &MFace, axis: Vector3) -> Option<(MFace, Vec<usize>)> {
         .boundaries()
         .iter()
         .map(|w| {
-            w.iter()
-                .flat_map(|e| {
+            let edges = w
+                .iter()
+                .map(|e| {
                     let mut curve = e.oriented_curve();
+                    let slope = |t| curve.try_subs(t).map(|_| curve.der(t).dot(axis));
                     let (a, b) = curve.range_tuple();
                     let mut cuts = Vec::new();
                     for i in 0..64 {
@@ -407,11 +410,11 @@ fn refined(profile: &MFace, axis: Vector3) -> Option<(MFace, Vec<usize>)> {
                             a + (b - a) * i as f64 / 64.,
                             a + (b - a) * (i + 1) as f64 / 64.,
                         );
-                        let d = curve.der(l).dot(axis);
-                        if d * curve.der(r).dot(axis) < 0. {
+                        let d = slope(l)?;
+                        if d * slope(r)? < 0. {
                             for _ in 0..40 {
                                 let m = (l + r) / 2.;
-                                if d * curve.der(m).dot(axis) > 0. {
+                                if d * slope(m)? > 0. {
                                     l = m;
                                 } else {
                                     r = m;
@@ -427,7 +430,7 @@ fn refined(profile: &MFace, axis: Vector3) -> Option<(MFace, Vec<usize>)> {
                     let mut pieces = Vec::new();
                     for t in cuts {
                         let tail = curve.cut(t);
-                        let v = builder::vertex(tail.subs(tail.range_tuple().0));
+                        let v = builder::vertex(tail.try_subs(tail.range_tuple().0)?);
                         pieces.push(truck_modeling::Edge::new(&front, &v, curve));
                         curve = tail;
                         front = v;
@@ -435,11 +438,12 @@ fn refined(profile: &MFace, axis: Vector3) -> Option<(MFace, Vec<usize>)> {
                     pieces.push(truck_modeling::Edge::new(&front, e.back(), curve));
                     origins.extend(vec![index; pieces.len()]);
                     index += 1;
-                    pieces
+                    Some(pieces)
                 })
-                .collect()
+                .collect::<Option<Vec<_>>>()?;
+            Some(edges.into_iter().flatten().collect())
         })
-        .collect();
+        .collect::<Option<_>>()?;
     Some((
         MFace::try_new(boundaries, profile.oriented_surface()).ok()?,
         origins,

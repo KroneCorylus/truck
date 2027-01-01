@@ -7,6 +7,8 @@ use truck_base::diagnostics::{validate_tolerance, Code, Diagnostic, Report};
 pub trait MeshingDiagnostics {
     /// `(shell_index, face_index)` for every face without a mesh.
     fn missing_faces(&self) -> Vec<(usize, usize)>;
+    /// Whether a curve around this missing face could not be sampled.
+    fn is_unsampled(&self, _face: (usize, usize)) -> bool { false }
 }
 impl MeshingDiagnostics for Shell<Point3, PolylineCurve, Option<PolygonMesh>> {
     fn missing_faces(&self) -> Vec<(usize, usize)> {
@@ -15,6 +17,10 @@ impl MeshingDiagnostics for Shell<Point3, PolylineCurve, Option<PolygonMesh>> {
             .filter(|(_, f)| f.surface().is_none())
             .map(|(i, _)| (0, i))
             .collect()
+    }
+    fn is_unsampled(&self, (_, face): (usize, usize)) -> bool {
+        let mut edges = self.get(face).into_iter().flat_map(Face::edge_iter);
+        edges.any(|edge| edge.curve().is_empty())
     }
 }
 impl MeshingDiagnostics for CompressedShell<Point3, PolylineCurve, Option<PolygonMesh>> {
@@ -25,6 +31,11 @@ impl MeshingDiagnostics for CompressedShell<Point3, PolylineCurve, Option<Polygo
             .filter(|(_, f)| f.surface.is_none())
             .map(|(i, _)| (0, i))
             .collect()
+    }
+    fn is_unsampled(&self, (_, face): (usize, usize)) -> bool {
+        let boundaries = self.faces.get(face).map(|face| &face.boundaries);
+        let mut indices = boundaries.into_iter().flatten().flatten();
+        indices.any(|i| (self.edges.get(i.index)).is_some_and(|edge| edge.curve.is_empty()))
     }
 }
 impl<P, C, S> MeshingDiagnostics for Solid<P, C, S>
@@ -37,6 +48,10 @@ where Shell<P, C, S>: MeshingDiagnostics
             .flat_map(|(i, s)| s.missing_faces().into_iter().map(move |(_, j)| (i, j)))
             .collect()
     }
+    fn is_unsampled(&self, (shell, face): (usize, usize)) -> bool {
+        let shell = self.boundaries().get(shell);
+        shell.is_some_and(|shell| shell.is_unsampled((0, face)))
+    }
 }
 impl<P, C, S> MeshingDiagnostics for CompressedSolid<P, C, S>
 where CompressedShell<P, C, S>: MeshingDiagnostics
@@ -48,15 +63,23 @@ where CompressedShell<P, C, S>: MeshingDiagnostics
             .flat_map(|(i, s)| s.missing_faces().into_iter().map(move |(_, j)| (i, j)))
             .collect()
     }
+    fn is_unsampled(&self, (shell, face): (usize, usize)) -> bool {
+        let shell = self.boundaries.get(shell);
+        shell.is_some_and(|shell| shell.is_unsampled((0, face)))
+    }
 }
 fn report<T: MeshingDiagnostics>(value: T, operation: &'static str) -> Report<T> {
     let diagnostics = value
         .missing_faces()
         .into_iter()
-        .map(|(shell, face)| {
-            Diagnostic::new(Code::TessellationFailed, operation, "tessellate")
-                .shell(shell)
-                .face(face)
+        .map(|face| {
+            let (code, stage) = match value.is_unsampled(face) {
+                true => (Code::ProjectionFailed, "sample_boundary"),
+                false => (Code::TessellationFailed, "tessellate"),
+            };
+            Diagnostic::new(code, operation, stage)
+                .shell(face.0)
+                .face(face.1)
         })
         .collect();
     Report { value, diagnostics }

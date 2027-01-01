@@ -224,7 +224,7 @@ fn planar_corner_fillets_trim_their_cylindrical_and_conical_terminals() {
                                     let (u, v) = s.search_parameter(point, None, 100).unwrap();
                                     s.normal(u, v).normalize()
                                 };
-                                assert!(normal(face).dot(normal(&neighbour)) > 1. - 1e-7);
+                                assert!(normal(face).dot(normal(neighbour)) > 1. - 1e-7);
                             }
                         }
                     }

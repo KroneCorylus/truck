@@ -97,14 +97,8 @@ pub(super) fn triangulate_boundaries<C: PolylineableCurve, S: MeshableSurface>(
     let mut poly_shell = PolyShell::default();
     let mut meshes = Vec::new();
     for (shell_index, shell) in solid.boundaries().iter().enumerate() {
-        let mut poly = shell.triangulation(tol);
-        if let Some(face) = poly.iter().position(|face| face.surface().is_none()) {
-            return Err(
-                Diagnostic::new(Code::TessellationFailed, "boolean", "tessellate")
-                    .shell(shell_index)
-                    .face(face),
-            );
-        }
+        let mut poly =
+            try_triangulation(shell, tol).map_err(|e| e.operation("boolean").shell(shell_index))?;
         meshes.push(poly.to_polygon());
         poly_shell.append(&mut poly);
     }

@@ -46,11 +46,7 @@ fn triangulate<C: ShapeOpsCurve<S>, S: ShapeOpsSurface>(
             "validate_input",
         ));
     }
-    let poly = shell.triangulation(tol);
-    if let Some(i) = poly.iter().position(|f| f.surface().is_none()) {
-        return Err(Diagnostic::new(Code::TessellationFailed, "split_shell", "tessellate").face(i));
-    }
-    Ok(poly)
+    try_triangulation(shell, tol)
 }
 
 fn separation_error() -> Diagnostic {

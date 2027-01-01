@@ -95,6 +95,16 @@ were reported, not that geometry is globally valid or a mesh is watertight.
 all diagnostics. `try_triangulation` is a convenience that rejects incomplete tessellation
 with the first failed face. Use the report API to inspect all omitted faces.
 
+An intersection curve can lack a point where its two surfaces have none in common. When a mesh
+needs such a point, the edge gets no polyline and the faces beside it no mesh. They are
+reported as `TRUCK_PROJECTION_FAILED` at `sample_boundary`, and every other omitted face as
+`TRUCK_TESSELLATION_FAILED` at `tessellate`. Partitions, Booleans and `try_solid_components`
+return the same errors when they mesh their input, with the shell and face index, and with the
+operand where there are two. Only points that are sampled at the given tolerance are checked. A
+cut that meets a gap between the samples fails at `intersect_faces` or `divide_faces`. A gap
+that nothing meets stays in the result. Surfaces have no such check: meshing a face that is
+extruded or revolved from such a curve can still panic at a gap that its boundary samples miss.
+
 Keep STEP parsing diagnostics and conversion diagnostics: an unreadable record anywhere in
 the table and an omitted face in a selected shell are different observations. Unsupported
 entity counts remain available through `Table::unsupported()`. `Table::errors`,

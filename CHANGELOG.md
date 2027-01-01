@@ -6,11 +6,34 @@ API and says how to migrate. The fork starts from upstream `ricosjp/truck` at `e
 
 ## Unreleased
 
+- Build the `a6_matched`, `g4_a5_matched` and `nov3_matched` benchmarks again.
+  Their scripts copied parts of `replay_occt_blend.rs` that only compile there.
+  `truck-benchmarks/scripts/replay_helpers.py` prints the copy for
+  `NOV3_CAPTURE_HELPERS`.
+- Project a cut point onto its curve and surface in a loop instead of up to 100
+  nested calls. Booleans and sweeps in unoptimized builds could overflow a stack
+  of 2 MB, for example a round profile swept around a corner between a line and
+  an arc. Results are the same.
+- Return `ProjectionFailed` at `sample_boundary`, with the shell and the face,
+  from Booleans, `try_solid_components`, splits and trims when their mesh needs
+  an edge on an intersection curve without a point at some parameter. They used
+  to panic. A cut that meets such a point between the samples fails at
+  `intersect_faces` or `divide_faces`. `try_sweep_along_wire` returns
+  `IntersectionFailed` at `refine_profile` for such a profile at a curved
+  corner. Faces that are extruded or revolved from such a curve can still panic.
+- `triangulation` gives such an edge an empty polyline and the faces beside it no
+  mesh, instead of panicking. `to_polygon` leaves those faces out without an
+  error, so check for missing faces or use `try_triangulation`.
+- Add `ParameterDivision1D::try_parameter_division`, which returns `None` where a
+  curve has no point, and `MeshingDiagnostics::is_unsampled`. Both have default
+  implementations. `search_intersection_parameter` returns `None` there too.
 - Add `try_fillet_shell_along_wire` and `try_chamfer_shell_along_wire` for shells
   that may be open. The wire may be closed or end on the free boundary, which
   then continues across the blend. `ChamferSize` gives two chords or a length and
   an angle. Both check clearance, trimmed holes and the boundary of the result.
-  An edge of another shell gives `UnknownEdge`.
+  An edge of another shell gives `UnknownEdge`. Chamfers follow seams that leave
+  the wire at an angle: two bevels meet in the section where a contact crosses
+  the seam, also past short edges.
 - Build distance-angle chamfers on concave edges. They used to return
   `BlendConstructionFailed` at `find_contact`, also on solids.
 - Add `Table::to_repaired_shells`, which imports the shells of a surface model

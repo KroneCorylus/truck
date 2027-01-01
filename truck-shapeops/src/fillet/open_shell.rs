@@ -1,5 +1,6 @@
 //! Blends on shells that need not be closed.
-use super::chamfer::{interpolate, ChainSections, ContactExtent, DistanceMode};
+use super::chain_guide::{ChainGuide, GuideEdge, GuideEnd, Supports};
+use super::chamfer::{interpolate, ContactExtent, DistanceMode};
 use super::*;
 use std::ops::Bound;
 use std::result::Result;
@@ -229,7 +230,10 @@ pub fn try_fillet_shell_along_wire<R: ScalarFunctionD1>(
 
 /// Chamfers a tangent-continuous wire of an oriented shell, open or closed.
 ///
-/// The ends and the result are those of [`try_fillet_shell_along_wire`].
+/// The ends and the result are those of [`try_fillet_shell_along_wire`]. Two chamfers meet in the
+/// normal section where a contact crosses the seam between their faces, so the sections of a face
+/// can lie on the next edge of the wire. Seams on both sides of a vertex are only supported if
+/// they cross the contacts in one section.
 pub fn try_chamfer_shell_along_wire(
     shell: &Shell,
     wire: &Wire,
@@ -263,7 +267,11 @@ pub fn try_chamfer_shell_along_wire(
         ChamferSize::Angle { angle, .. } => distances.0 * angle.0.tan().max(1.),
         _ => distances.0.max(distances.1),
     };
-    let sections = chain_sections(shell, wire, widest, tol, operation)?;
+    let mut guide = chain_guide(shell, wire, widest, tol, operation)?;
+    if let Some(supports) = wire.iter().map(|edge| supports(shell, edge)).collect() {
+        let supports: Vec<_> = supports;
+        guide.meet_seams(&supports, (distances, mode));
+    }
     chamfer::try_chamfer_along_wire_with_trim(
         shell,
         wire,
@@ -271,7 +279,7 @@ pub fn try_chamfer_shell_along_wire(
         tol,
         along_wire::trim_contact_edge::<_, Surface>,
         (
-            ContactExtent::Chain(&sections),
+            ContactExtent::Chain(&guide, 0),
             modeling::consumed_chamfer_exit,
             None,
         ),
@@ -281,30 +289,34 @@ pub fn try_chamfer_shell_along_wire(
     .map_err(|error| error.operation(operation))
 }
 
-/// The sections of a chamfer that reaches `distance` from `wire`, unless a turn between two edges
+/// The guide of a chamfer that reaches `distance` from `wire`, unless a turn between two edges
 /// moves its contacts by more than a tenth of `tol`.
 ///
-/// The guide continues past each end as far as the edges that leave it there lean outward.
-fn chain_sections(
+/// It continues past each end of the wire as far as the edges that leave it there lean outward.
+fn chain_guide(
     shell: &Shell,
     wire: &Wire,
     distance: f64,
     tol: f64,
     operation: &'static str,
-) -> Result<Vec<ChainSections>, Diagnostic> {
+) -> Result<ChainGuide, Diagnostic> {
     let n = wire.len();
     let open = !wire.is_cyclic();
-    let mut sections = Vec::with_capacity(n);
+    let mut edges = Vec::with_capacity(n);
     for (index, edge) in wire.iter().enumerate() {
         let curve = edge.oriented_curve();
         let (a, b) = curve.range_tuple();
-        let normals = [a, b].map(|t| curve.der(t).normalize());
-        let ends = [
+        if [a, b].iter().any(|&t| curve.try_subs(t).is_none()) {
+            return Err(unsampled(operation).selection(index));
+        }
+        let tangents = [a, b].map(|t| curve.der(t));
+        let normals = tangents.map(|tangent| tangent.normalize());
+        let places = [
             (index == 0, edge.front(), -normals[0]),
             (index + 1 == n, edge.back(), normals[1]),
         ];
-        let mut reach = [0.; 2];
-        for (reach, (is_end, vertex, outward)) in reach.iter_mut().zip(ends) {
+        let mut ends = [a, b].map(GuideEnd::Joint);
+        for (end, (is_end, vertex, outward)) in ends.iter_mut().zip(places) {
             if !open || !is_end {
                 continue;
             }
@@ -312,23 +324,54 @@ fn chain_sections(
                 .map(|leaving| lean(&leaving, vertex, outward, distance))
                 .try_fold(0., |furthest, lean| Some(f64::max(furthest, lean?)))
                 .ok_or_else(|| unsampled(operation).selection(index))?;
-            *reach = 2. * furthest + distance / 2.;
+            *end = GuideEnd::Open(2. * furthest + distance / 2.);
         }
-        sections.push(ChainSections { normals, reach });
+        edges.push(GuideEdge {
+            curve,
+            speeds: tangents.map(|tangent| tangent.magnitude()),
+            normals,
+            ends,
+        });
     }
     for k in 0..if open { n - 1 } else { n } {
         let j = (k + 1) % n;
-        let [before, after] = [sections[k].normals[1], sections[j].normals[0]];
+        let [before, after] = [edges[k].normals[1], edges[j].normals[0]];
         if (after - before).magnitude() * distance > tol / 10. {
             let mut error = Diagnostic::new(Code::UnsupportedGeometry, operation, "validate_wire");
             error.message = "The selected wire is not tangent continuous.".into();
             return Err(error);
         }
         let normal = (before + after).normalize();
-        sections[k].normals[1] = normal;
-        sections[j].normals[0] = normal;
+        edges[k].normals[1] = normal;
+        edges[j].normals[0] = normal;
     }
-    Ok(sections)
+    Ok(ChainGuide {
+        edges,
+        closed: !open,
+    })
+}
+
+/// The faces beside an edge of a wire and the edges next to it there.
+fn supports(shell: &Shell, edge: &truck_modeling::Edge) -> Option<Supports> {
+    let mut sides = [None, None];
+    for face in shell {
+        let Some(found) = face.edge_iter().find(|e| e.id() == edge.id()) else {
+            continue;
+        };
+        let (before, after) = find_adjacent_edge(face, edge.id())?;
+        let (side, leaving) = match found.front() == edge.front() {
+            true => (0, [before.inverse(), after]),
+            false => (1, [after, before.inverse()]),
+        };
+        sides[side] = Some((face.oriented_surface(), leaving));
+    }
+    let [Some((s0, leaving0)), Some((s1, leaving1))] = sides else {
+        return None;
+    };
+    Some(Supports {
+        surfaces: [s0, s1],
+        leaving: [leaving0, leaving1],
+    })
 }
 
 /// Edges outside `wire` at `vertex` of the faces beside `wire`.

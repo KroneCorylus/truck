@@ -258,7 +258,8 @@ where
     surface::search_nearest_parameter(&SubSurface { curve0, curve1 }, P::origin(), hint, trials)
 }
 
-/// Searches the parameters of the intersection point of the two curves.
+/// Searches the parameters of the intersection point of the two curves. Finds nothing if the
+/// search needs a point that an implicit curve cannot resolve.
 #[inline(always)]
 pub fn search_intersection_parameter<P, C0, C1>(
     curve0: &C0,
@@ -272,5 +273,7 @@ where
     C0: ParametricCurve<Point = P, Vector = P::Diff>,
     C1: ParametricCurve<Point = P, Vector = P::Diff>,
 {
-    surface::search_parameter(&SubSurface { curve0, curve1 }, P::origin(), hint, trials)
+    let difference = SubSurface { curve0, curve1 };
+    let is_resolved = |s, t| curve0.try_subs(s).is_some() && curve1.try_subs(t).is_some();
+    surface::search_resolved_parameter(&difference, P::origin(), hint, trials, is_resolved)
 }

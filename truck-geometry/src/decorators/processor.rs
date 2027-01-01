@@ -150,6 +150,11 @@ where
         self.transform.transform_point(self.entity.subs(t))
     }
     #[inline(always)]
+    fn try_subs(&self, t: f64) -> Option<C::Point> {
+        let point = self.entity.try_subs(self.get_curve_parameter(t))?;
+        Some(self.transform.transform_point(point))
+    }
+    #[inline(always)]
     fn der(&self, t: f64) -> Self::Vector {
         let t = self.get_curve_parameter(t);
         self.transform.transform_vector(self.entity.der(t)) * self.sign()
@@ -390,6 +395,14 @@ where C: ParameterDivision1D<Point = Point2> + BoundedCurve<Point = Point2>
 {
     type Point = Point2;
     fn parameter_division(&self, range: (f64, f64), tol: f64) -> (Vec<f64>, Vec<Self::Point>) {
+        self.try_parameter_division(range, tol)
+            .expect("unresolved curve sample")
+    }
+    fn try_parameter_division(
+        &self,
+        range: (f64, f64),
+        tol: f64,
+    ) -> Option<(Vec<f64>, Vec<Self::Point>)> {
         let a = self.transform;
         let range = match self.orientation {
             true => (
@@ -404,7 +417,7 @@ where C: ParameterDivision1D<Point = Point2> + BoundedCurve<Point = Point2>
         let n = linear_scale_bound::<2>(std::array::from_fn(|i| {
             std::array::from_fn(|j| a[i][j] / a[2][2])
         }));
-        let (mut params, mut points) = self.entity.parameter_division(range, tol / n);
+        let (mut params, mut points) = self.entity.try_parameter_division(range, tol / n)?;
         points
             .iter_mut()
             .for_each(|pt| *pt = a.transform_point(*pt));
@@ -415,7 +428,7 @@ where C: ParameterDivision1D<Point = Point2> + BoundedCurve<Point = Point2>
             params.reverse();
             points.reverse();
         }
-        (params, points)
+        Some((params, points))
     }
 }
 
@@ -424,6 +437,14 @@ where C: ParameterDivision1D<Point = Point3> + BoundedCurve<Point = Point3>
 {
     type Point = Point3;
     fn parameter_division(&self, range: (f64, f64), tol: f64) -> (Vec<f64>, Vec<Self::Point>) {
+        self.try_parameter_division(range, tol)
+            .expect("unresolved curve sample")
+    }
+    fn try_parameter_division(
+        &self,
+        range: (f64, f64),
+        tol: f64,
+    ) -> Option<(Vec<f64>, Vec<Self::Point>)> {
         let a = self.transform;
         let range = match self.orientation {
             true => (
@@ -438,7 +459,7 @@ where C: ParameterDivision1D<Point = Point3> + BoundedCurve<Point = Point3>
         let n = linear_scale_bound::<3>(std::array::from_fn(|i| {
             std::array::from_fn(|j| a[i][j] / a[3][3])
         }));
-        let (mut params, mut points) = self.entity.parameter_division(range, tol / n);
+        let (mut params, mut points) = self.entity.try_parameter_division(range, tol / n)?;
         points
             .iter_mut()
             .for_each(|pt| *pt = a.transform_point(*pt));
@@ -449,7 +470,7 @@ where C: ParameterDivision1D<Point = Point3> + BoundedCurve<Point = Point3>
             params.reverse();
             points.reverse();
         }
-        (params, points)
+        Some((params, points))
     }
 }
 

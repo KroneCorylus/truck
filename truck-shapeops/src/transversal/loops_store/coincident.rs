@@ -249,11 +249,12 @@ where
         {
             continue;
         }
+        let (point, _) = (curve_a.try_subs(s)?, curve_b.try_subs(t)?);
         let (da, db) = (curve_a.der(s), curve_b.der(t));
         if da.cross(db).magnitude2() <= TOLERANCE2 * da.magnitude2() * db.magnitude2() {
             continue;
         }
-        let (pv, gv) = (Vertex::new(p), Vertex::new(curve_a.subs(s)));
+        let (pv, gv) = (Vertex::new(p), Vertex::new(point));
         insert_vertex(a, &pv, &gv, precision)?;
         insert_vertex(b, &pv, &gv, precision)?;
     }
@@ -440,10 +441,10 @@ where
         let s = curve_a.search_nearest_parameter(p, None, 100)?;
         let t = curve_b.search_nearest_parameter(p, None, 100)?;
         let (s, t) = algo::curve::search_intersection_parameter(&curve_a, &curve_b, (s, t), 100)?;
-        let p = curve_a.subs(s);
+        let p = curve_a.try_subs(s)?;
         ParameterKind::try_new(s, curve_a.range_tuple())?;
         ParameterKind::try_new(t, curve_b.range_tuple())?;
-        if !p.near(&curve_b.subs(t)) {
+        if !p.near(&curve_b.try_subs(t)?) {
             return None;
         }
         let (pv, gv) = (Vertex::new(p), Vertex::new(p));
@@ -513,9 +514,10 @@ fn contains_curve<C>(a: &C, b: &C) -> bool
 where C: BoundedCurve<Point = Point3, Vector = Vector3> + SearchNearestParameter<D1, Point = Point3>
 {
     let (t0, t1) = a.range_tuple();
-    [0.25, 0.5, 0.75]
-        .into_iter()
-        .all(|f| curve_parameter(b, a.subs(t0 + (t1 - t0) * f)).is_some())
+    [0.25, 0.5, 0.75].into_iter().all(|f| {
+        let point = a.try_subs(t0 + (t1 - t0) * f);
+        point.is_some_and(|p| curve_parameter(b, p).is_some())
+    })
 }
 
 /// Replaces each piece of the boundary of `b` that coincides with a piece of the boundary of
@@ -634,20 +636,20 @@ where
     let inside = |curve: C, poly: PolylineCurve| {
         let (a, b) = curve.range_tuple();
         let p = if surface.u_period().is_some() || surface.v_period().is_some() {
-            curve.subs(a.midpoint(b))
+            curve.try_subs(a.midpoint(b))?
         } else {
             let (a, b) = poly.range_tuple();
             poly.subs(a.midpoint(b))
         };
-        parameter(surface, p, None).is_some_and(|uv| {
+        Some(parameter(surface, p, None).is_some_and(|uv| {
             polyline_curve::include_with_tolerance(region, Point2::from(uv), BOOLEAN_IDENTITY)
-        })
+        }))
     };
     let mut pieces = Vec::new();
     for (w, wire) in from.poly[from.index].iter().enumerate() {
         for (e, edge) in wire.iter().enumerate() {
             if !present.contains(&edge.id())
-                && inside(from.geom[from.index][w][e].curve(), edge.curve())
+                && inside(from.geom[from.index][w][e].curve(), edge.curve())?
             {
                 pieces.push((w, e));
             }

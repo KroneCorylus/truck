@@ -152,7 +152,7 @@ fn spherical_support_corners_preserve_radius_tangency_and_material() {
         for (radius, quarter, polar_volume) in [
             (0.05, 3.4411919452738977, 3.4829260368093546),
             (0.1, 3.4342246313954865, 3.464310439158544),
-            (0.15, 3.4217834421245579, 3.4314225430002887),
+            (0.15, 3.421783442124558, 3.4314225430002887),
         ] {
             for moved in [false, true] {
                 let scale = if moved { 2.5 } else { 1. };

@@ -891,3 +891,72 @@ fn nearby_samples_do_not_split_a_boundary_they_do_not_reach() {
     }
     assert!(boundary.splits_at(p(4., -1.), p(5., 0.), p(6., 1.)));
 }
+
+/// A curve with a point at some height over the plane z = 0 for every integer parameter. Its
+/// searches give these parameters in order, and then nothing.
+#[derive(Clone, Debug)]
+struct Steps {
+    heights: Vec<f64>,
+    searches: std::cell::Cell<usize>,
+}
+
+impl ParametricCurve for Steps {
+    type Point = Point3;
+    type Vector = Vector3;
+    fn subs(&self, t: f64) -> Point3 { Point3::new(t, 0., self.heights[t as usize]) }
+    fn der(&self, _: f64) -> Vector3 { Vector3::unit_z() }
+    fn der2(&self, _: f64) -> Vector3 { Vector3::zero() }
+    fn der_n(&self, _: usize, _: f64) -> Vector3 { Vector3::zero() }
+}
+
+impl SearchNearestParameter<D1> for Steps {
+    type Point = Point3;
+    fn search_nearest_parameter<H: Into<SPHint1D>>(
+        &self,
+        _: Point3,
+        hint: H,
+        _: usize,
+    ) -> Option<f64> {
+        let i = self.searches.get();
+        match hint.into() {
+            SPHint1D::None => assert_eq!(i, 0),
+            SPHint1D::Parameter(t) => assert_eq!(t, i as f64 - 1.),
+            SPHint1D::Range(..) => panic!("a step starts from the one before it"),
+        }
+        self.searches.set(i + 1);
+        (i < self.heights.len()).then_some(i as f64)
+    }
+}
+
+#[test]
+fn a_projection_keeps_its_closest_step() {
+    // The step that is kept, and how many were tried.
+    let project = |heights: &[f64], trials| {
+        let (heights, searches) = (heights.to_vec(), Default::default());
+        let curve = Steps { heights, searches };
+        let found = curve_surface_projection(&curve, &Plane::xy(), Point3::new(0., 0., 3.), trials);
+        let step = found.map(|(point, t, uv)| {
+            assert_eq!((point, uv), (curve.subs(t), Point2::new(t, 0.)));
+            t as usize
+        });
+        (step, curve.searches.get())
+    };
+    // A failed step falls back to the closest one.
+    assert_eq!(project(&[5e-7, 3e-7, 4e-7], 100), (Some(1), 4));
+    assert_eq!(project(&[5e-7], 100), (Some(0), 2));
+    // A step can get closer after one that does not.
+    assert_eq!(project(&[5e-7, 6e-7, 2e-7], 100), (Some(2), 4));
+    // The first of two equal steps is kept.
+    assert_eq!(project(&[5e-7, 3e-7, 3e-7], 100), (Some(1), 4));
+    // Nothing is tried after a step without a gap.
+    assert_eq!(project(&[5e-7, 0., 1e-7], 100), (Some(1), 2));
+    // Steps beyond the tolerance lead on, but are not results.
+    assert_eq!(project(&[2., 5e-7, 2.], 100), (Some(1), 4));
+    assert_eq!(project(&[2., 1.], 100), (None, 3));
+    assert_eq!(project(&[], 100), (None, 1));
+    // The last trial counts, and none after it.
+    let closing = [4e-7, 3e-7, 2e-7, 1e-7];
+    assert_eq!(project(&closing, 3), (Some(2), 3));
+    assert_eq!(project(&[2., 2., 2., 1e-7], 3), (None, 3));
+    assert_eq!(project(&closing, 0), (None, 0));
+}

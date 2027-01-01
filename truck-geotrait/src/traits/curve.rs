@@ -190,6 +190,18 @@ pub trait ParameterDivision1D {
     ///
     /// `tol` must be positive and finite. It is measured in the curve's coordinate system.
     fn parameter_division(&self, range: (f64, f64), tol: f64) -> (Vec<f64>, Vec<Self::Point>);
+    /// Creates the same division, returning `None` if an implicit curve cannot be resolved.
+    ///
+    /// # Panics
+    ///
+    /// `tol` must be positive and finite.
+    fn try_parameter_division(
+        &self,
+        range: (f64, f64),
+        tol: f64,
+    ) -> Option<(Vec<f64>, Vec<Self::Point>)> {
+        Some(self.parameter_division(range, tol))
+    }
 }
 
 impl<C: ParameterDivision1D> ParameterDivision1D for &C {
@@ -197,12 +209,26 @@ impl<C: ParameterDivision1D> ParameterDivision1D for &C {
     fn parameter_division(&self, range: (f64, f64), tol: f64) -> (Vec<f64>, Vec<Self::Point>) {
         (*self).parameter_division(range, tol)
     }
+    fn try_parameter_division(
+        &self,
+        range: (f64, f64),
+        tol: f64,
+    ) -> Option<(Vec<f64>, Vec<Self::Point>)> {
+        (*self).try_parameter_division(range, tol)
+    }
 }
 
 impl<C: ParameterDivision1D> ParameterDivision1D for Box<C> {
     type Point = C::Point;
     fn parameter_division(&self, range: (f64, f64), tol: f64) -> (Vec<f64>, Vec<Self::Point>) {
         (**self).parameter_division(range, tol)
+    }
+    fn try_parameter_division(
+        &self,
+        range: (f64, f64),
+        tol: f64,
+    ) -> Option<(Vec<f64>, Vec<Self::Point>)> {
+        (**self).try_parameter_division(range, tol)
     }
 }
 

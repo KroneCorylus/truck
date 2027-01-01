@@ -18,7 +18,7 @@ use crate::profile::{self, Stage};
 
 use super::*;
 use truck_geometry::prelude::*;
-use truck_meshalgo::prelude::*;
+use truck_meshalgo::{prelude::*, tessellation::try_triangulation};
 use truck_topology::*;
 
 /// Only solids consisting of faces whose surface is implemented this trait can be used for set operations.

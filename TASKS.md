@@ -72,10 +72,27 @@ Owns `truck-shapeops/src/fillet/planar_fillet.rs`, `planar.rs`, `g4.rs`,
      `fillet_solid_along_wire` returns `BlendConstructionFailed`.
 3. F5 follow-up, only once a failing case exists: the extrusion branch samples blend
    orientation at chart point (0.5, 0.5), outside the fitted domain on short bodies.
-4. **Unresolved boundaries.** `try_or` and `try_and` panic on every solid with an edge that is
-   an intersection curve without a point at some parameter, because they mesh the whole body.
-   `try_fillet_along_wire` on a shell can panic beside such an edge. Return a diagnostic, as
-   the [blends of solids](truck-shapeops/tests/unresolved_boundaries.rs) do.
+4. **Unresolved boundaries.** An intersection curve can lack a point at some parameters (a gap).
+   Return a diagnostic where that still panics, as [Booleans](truck-shapeops/tests/unresolved_booleans.rs)
+   and [blends of solids](truck-shapeops/tests/unresolved_boundaries.rs) do for an edge with a
+   gap. `break_edge` in the first file makes one.
+   - Reproduced: Booleans of a body with a face extruded or revolved from such a curve. Sweep a
+     square with a broken edge along a line or an eighth of a circle, and use the body as an
+     operand at a tolerance of 0.01. Both panic with a gap at 0.09–0.21 or 0.79–0.91 of the edge,
+     the extruded one also at 0.2–0.3 and 0.7–0.8. The boundary samples miss the gap, then
+     `ExtrudedCurve::search_hint` or `ProjectedCurve::search_parameter` evaluates the curve in it.
+     With a gap at 0.503–0.512, an operand that cuts across the body panics in
+     `create_parameter_boundary`, and a sweep around a curved corner in
+     `RevolutedCurve::parameter_division`. Surfaces need fallible evaluation and division.
+   - Reproduced: `builder::sweep_along_wire` along an arc, with a gap in the profile at 0.2–0.3,
+     0.35–0.65 or 0.7–0.8.
+   - Suspected from the code, without a failing case: `sew_shell`, `truck_hlr::project` and
+     `ExtrudedCurve::parameter_division`. `try_fillet_along_wire` on a shell can panic beside such
+     an edge; it was not checked again with the Booleans.
+   - `triangulation` leaves out the faces beside a gap, where it used to panic. `to_polygon` of
+     `truck-js` shapes does not check for missing faces, so it can now export an open OBJ or STL
+     mesh without an error. `try_to_polygon` rejects such a mesh. Make the plain call safe, or
+     document that it can be incomplete.
 
 Preserve `tests/extrusion_remote_junction.rs`, `quartic_remote_junction.rs` and the G2/G4/G6/G8
 oracles. G2/G6 native comparisons remain failed, as do those of `blend/simple/{H9,I4,X1}`,
@@ -126,14 +143,17 @@ with E.
 [eight additional ones](audits/fillet-chamfer/capture/2026-10-24-nine-case-cohort/REPORT.md),
 `blend/simple/{Q9,R1,R2,R3,R5,R6,U9,V7}`, have a shell and no solid. OCCT gives a valid input
 and result for each. Report them apart from the solid captures and never add the two counts.
-Truck builds 32 of the 96 and 15 pass the
+Truck builds 39 of the 96 and 19 pass the
 [shell comparison](audits/fillet-chamfer/capture/README.md#shells). Names below without a group
 are in `chamfer/`, and `/002` is the second step of a sequence.
 
-1. Split the contacts of a chain where they cross a seam. A seam that leaves an inner vertex of
-   the chain obliquely meets the contact beside that vertex, and the blend fails in `trim_faces`
-   or `validate_contact`: 8 captures, `{dist_angle,dist_dist,equal_dist}/{E7,F1}` and
-   `{dist_dist,equal_dist}/A1`. `split_supports.rs` does this for the fillets of solids.
+1. Clip a bevel where its contact crosses itself. In `dist_angle/F1` the exact contact makes a
+   loop 0.005 across at a bend tighter than the chamfer is wide, and `validate_contact` refuses it.
+   Keep refusing it until the bevel ends in the crease where it meets itself. OCCT's bevel leans
+   by up to 33.2° there where 30° is requested, and its contact is up to 0.034 from the exact one,
+   so a correct result will still differ from it. Chamfers also refuse
+   [seams on both sides of a vertex](truck-shapeops/tests/oblique_seams.rs) that cross the
+   contacts in different sections. The chains of E7, F1 and A1 have none.
 2. Let a chain with one end on the boundary consume a neighboring edge at its other end. 11
    captures fail in `trim_end_faces`: `dist_angle_sequence/{B2/002,B3/003,B4/003}`,
    `dist_dist_sequence/{B2/002,B3/002,B3/003,B4/002,B4/003}` and
@@ -154,8 +174,8 @@ are in `chamfer/`, and `/002` is the second step of a sequence.
    vary from 0.055 to 0.108 where 0.08 is requested, and its rounds miss the rolling ball by 0.084
    in `blend/simple/R2` and by 4.4 in `U9`, where Truck stays within 3e-4. The STEP input of
    `blend/simple/J7` is itself 180 away from the native one. These six stay failed.
-7. Decide how to judge the curve across a free end. 11 captures differ from OCCT by 1.1e-3 to
-   2.1e-2 only there: `dist_angle/{E4,E8}`, `dist_dist/{E4,E8}`, `equal_dist/E8`,
+7. Decide how to judge the curve across a free end. 13 captures differ from OCCT by 1.1e-3 to
+   2.4e-2 only there: `dist_angle/{E4,E8}`, `dist_dist/{E4,E8,F1}`, `equal_dist/{E8,F1}`,
    `dist_angle_sequence/{B1,B1/002,B3/002}` and `dist_dist_sequence/{B1,B1/002,B2}`. The blend does
    not determine that curve. OCCT scales it with bounds of its approximated surface, and Truck with
    lengths at the end. They stay failed.
@@ -196,7 +216,10 @@ comparison. The other 65 are these 35 and 30 under streams B (F9, G2, G6, G9, H9
 D5), C (A2) and G. The five failures are the tied corners in stream A.
 
 OCCT's classifier can keep a sample that lies off the trimmed face when it falls exactly on
-the edge of the chart. Check a failing sample against the actual trim first.
+the edge of the chart. Check a failing sample against the actual trim first. The shell
+`chamfer/equal_dist/A1` fails only by such a sample, 0.0138 outside the trim of its face. Inside
+the trim, 10,830 separate samples each way differ by at most 2.4e-4. It counts among the 96
+shells of stream D, not among these 35, and stays failed.
 
 - Resolve seven multi-span C1 differences. Check `chamfer/dist_angle_sequence/C1/003`
   and `chamfer/{dist_dist,equal_dist}_sequence/C1` captures 003, 005 and 007.
@@ -259,7 +282,7 @@ Each row gives a remaining case from the capability inventory.
 | G05 | Curved and closed spline spines | partial | Resolve G1 in stream F, check the closed shell in `bug30940_1` |
 | T01 | Tangent propagation across support changes | partial | Open contours; several neighboring supports within one original edge |
 | T02 | Closed chains and periodic seams | partial | Toroidal seams through terminations; closed single-edge spline contours |
-| T04 | Open shells and free-boundary terminations | partial | Seams at inner vertices, consumed neighboring edges and corners of a shell (stream D) |
+| T04 | Open shells and free-boundary terminations | partial | Self-crossing contacts, consumed neighboring edges and corners of a shell (stream D) |
 | J02 | Single blend ending across several faces | partial | Nonplanar multi-face caps, moved seams |
 | J04 | Two-edge junction, nonorthogonal supports | partial | Nearly parallel or edge-consuming unequal radii (stream C), equal radii on unequal draft angles, multi-blend configurations |
 | J05 | Mixed convex/concave corners | partial | Each concavity pattern, selected subset and oblique angle; the opposite mixed-pair fillet |
@@ -285,8 +308,6 @@ accuracy, STEP, modeling or performance failure.
    (`6df3e1d7`). It changes existing replay meshes; revisit only as its own mesher change.
 2. Original-scale F5 replay takes 11.4 s and 1.7 GB; it needs a benchmark median before any
    speed claim.
-3. Resolve the Clippy warnings in `truck-shapeops/tests/curved_terminal_junctions.rs`,
-   `delete_features.rs` and `spherical_corner_junctions.rs`.
 
 ## Other kernel work
 

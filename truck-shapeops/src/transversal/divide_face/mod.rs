@@ -45,7 +45,7 @@ where
             Entry::Vacant(entry) => {
                 let curve = edge.curve();
                 let mut points = match &curve {
-                    Alternative::FirstType(c) => c.parameter_division(c.range_tuple(), tol).1,
+                    Alternative::FirstType(c) => c.try_parameter_division(c.range_tuple(), tol)?.1,
                     // Cut leaders already contain the solved samples. Replace interpolated
                     // ends with the shared vertices.
                     Alternative::SecondType(c) => {

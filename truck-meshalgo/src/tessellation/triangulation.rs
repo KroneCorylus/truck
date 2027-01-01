@@ -152,13 +152,15 @@ fn search_in_domain(
     })
 }
 
+/// The samples of an edge, which are empty if the curve has no point where it needs one.
 fn edge_polyline<C: PolylineableCurve>(
     curve: &C,
     front: Point3,
     back: Point3,
     tol: f64,
 ) -> PolylineCurve {
-    let mut poly = PolylineCurve::from_curve(curve, curve.range_tuple(), tol);
+    let division = curve.try_parameter_division(curve.range_tuple(), tol);
+    let mut poly = PolylineCurve::from(division.map_or_else(Vec::new, |(_, points)| points));
     // Close fitted-curve seams with shared vertices, preserving roundoff at singular poles.
     if let Some(point) = poly.first_mut().filter(|p| p.distance(front) > TOLERANCE2) {
         *point = front;
@@ -467,6 +469,7 @@ fn repair_compressed_trims<C: PolylineableCurve, S: PreMeshableSurface>(
                 continue;
             }
             let curve = &source.edges[index].curve;
+            // A requested edge has samples, so this division at the same tolerance exists.
             let params = parameters
                 .entry(index)
                 .or_insert_with(|| curve.parameter_division(curve.range_tuple(), tol).0);
@@ -490,11 +493,15 @@ fn repair_compressed_trims<C: PolylineableCurve, S: PreMeshableSurface>(
             }
             // Keep the existing shared vertices, including fitted-curve endpoint corrections.
             let old = &mesh.edges[index].curve;
-            let mut points: PolylineCurve = refined.iter().map(|t| curve.subs(*t)).collect();
-            points[0] = old[0];
-            let last = points.len() - 1;
-            points[last] = old[old.len() - 1];
-            mesh.edges[index].curve = points;
+            let samples: Option<PolylineCurve> =
+                refined.iter().map(|t| curve.try_subs(*t)).collect();
+            let points = samples.map(|mut points| {
+                points[0] = old[0];
+                let last = points.len() - 1;
+                points[last] = old[old.len() - 1];
+                points
+            });
+            mesh.edges[index].curve = points.unwrap_or_else(|| Vec::new().into());
             *params = refined;
             changed[index] = true;
         }
@@ -506,7 +513,7 @@ fn repair_compressed_trims<C: PolylineableCurve, S: PreMeshableSurface>(
                 .boundaries
                 .iter()
                 .flatten()
-                .any(|edge| changed[edge.index])
+                .any(|edge| changed.get(edge.index) == Some(true))
             {
                 meshed.surface = compressed_face_polygon(face, &mesh.edges, tol, &sp);
             }
@@ -597,12 +604,10 @@ impl PolyBoundaryPiece {
     ) -> Option<Self> {
         let (up, vp) = (surface.u_period(), surface.v_period());
         let (urange, vrange) = surface.try_range_tuple();
-        let mut bdry3d: Vec<Point3> = wire
-            .flat_map(|poly_edge| {
-                let n = poly_edge.len() - 1;
-                poly_edge.into_iter().take(n)
-            })
-            .collect();
+        let mut bdry3d = Vec::<Point3>::new();
+        for poly_edge in wire {
+            bdry3d.extend(poly_edge.split_last()?.1);
+        }
         bdry3d.push(bdry3d[0]);
         let mut previous =
             algo::surface::boundary_search_hint(surface, bdry3d.iter().copied(), &sp);

@@ -118,6 +118,12 @@ where
         range: (f64, f64),
         tol: f64
     );
+    derive_method!(
+        try_parameter_division,
+        Option<(Vec<f64>, Vec<C0::Point>)>,
+        range: (f64, f64),
+        tol: f64
+    );
 }
 
 impl<S0, S1> ParameterDivision2D for Alternative<S0, S1>

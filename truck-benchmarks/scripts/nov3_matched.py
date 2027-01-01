@@ -15,6 +15,8 @@ import shutil
 import statistics
 import subprocess
 
+import replay_helpers
+
 ROOT = Path(__file__).resolve().parents[2]
 BASE = ROOT / 'target/occt-capture-exact-knots-2026-10-24'
 CASES = [f'blend/simple/{c}' for c in ('H1', 'F9', 'P9')]
@@ -68,7 +70,7 @@ def sources():
     paths = [ROOT/'Cargo.lock',ROOT/'Cargo.toml']
     for crate in ROOT.glob('truck-*'):
         paths += list(crate.glob('src/**/*.rs')) + list(crate.glob('Cargo.toml'))
-    paths += [ROOT/'truck-shapeops/examples/replay_occt_blend.rs',Path(__file__).resolve(),ROOT/'truck-benchmarks/examples/nov3_matched.rs',ROOT/'truck-benchmarks/occt/nov3_matched.cpp']
+    paths += [replay_helpers.REPLAY,Path(replay_helpers.__file__).resolve(),Path(__file__).resolve(),ROOT/'truck-benchmarks/examples/nov3_matched.rs',ROOT/'truck-benchmarks/occt/nov3_matched.cpp']
     return {str(p.relative_to(ROOT)):digest(p) for p in sorted(set(paths))}
 
 def build(out):
@@ -78,11 +80,7 @@ def build(out):
         raise FileExistsError('Build artifacts already exist; prepare a new campaign directory')
     (out/'build-stage').mkdir(exist_ok=False)
     before = sources()
-    replay = (ROOT/'truck-shapeops/examples/replay_occt_blend.rs').read_text()
-    # Reuse the existing capture adapter verbatim, excluding unrelated QA/replay entry points.
-    helpers = replay[replay.index('use serde_json'):replay.index('fn chamfer_angle_wire(')]
-    helpers += replay[replay.index('fn chamfer_distance_selection('):replay.index('fn replay(')]
-    helper = out/'capture_helpers.rs';helper.write_text(helpers)
+    helper = out/'capture_helpers.rs';helper.write_text(replay_helpers.helpers(replay_helpers.REPLAY.read_text()))
     env = dict(ENV, NOV3_CAPTURE_HELPERS=str(helper), CARGO_TARGET_DIR=str(out/'build'))
     run(['cargo','build','--release','--locked','-p','truck-benchmarks','--example','nov3_matched'],out/'truck-build.log',env)
     libs = ['TKDESTEP','TKXSBase','TKShHealing','TKFillet','TKTopAlgo','TKGeomAlgo','TKBRep','TKGeomBase','TKG3d','TKG2d','TKMath','TKernel']

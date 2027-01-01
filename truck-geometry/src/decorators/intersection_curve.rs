@@ -383,6 +383,14 @@ where
         self.try_parameter_division(range, tol)
             .expect("unresolved intersection")
     }
+    #[inline(always)]
+    fn try_parameter_division(
+        &self,
+        range: (f64, f64),
+        tol: f64,
+    ) -> Option<(Vec<f64>, Vec<Point3>)> {
+        IntersectionCurve::try_parameter_division(self, range, tol)
+    }
 }
 
 impl<C, S0, S1> IntersectionCurve<C, S0, S1>
@@ -530,6 +538,27 @@ mod double_projection_tests {
         assert_eq!(curve.try_subs(0.5), None);
         assert!(curve.try_parameter_division((0., 1.), 0.001).is_none());
         assert_eq!(curve.search_parameter(line.subs(0.5), None, 10), None);
+
+        fn assert_unresolved<C>(curve: &C)
+        where C: ParametricCurve3D + ParameterDivision1D<Point = Point3> {
+            assert_eq!(curve.try_subs(0.5), None);
+            let division = ParameterDivision1D::try_parameter_division(curve, (0., 1.), 0.001);
+            assert!(division.is_none());
+        }
+        assert_unresolved(&&curve);
+        assert_unresolved(&Box::new(curve.clone()));
+        assert_unresolved(&TrimmedCurve::new(curve.clone(), (0., 1.)));
+        let scaled = Processor::with_transform(curve.clone(), Matrix4::from_scale(2.));
+        assert_unresolved(&scaled);
+        assert_unresolved(&scaled.inverse());
+
+        let across = Line(line.subs(0.5), line.subs(0.5) + Vector3::unit_y());
+        let search = algo::curve::search_intersection_parameter::<Point3, _, _>;
+        assert_eq!(search(&line, &across, (0.4, 0.1), 10), Some((0.5, 0.)));
+        let search = algo::curve::search_intersection_parameter::<Point3, _, _>;
+        assert_eq!(search(&curve, &across, (0.4, 0.1), 10), None);
+        let search = algo::curve::search_intersection_parameter::<Point3, _, _>;
+        assert_eq!(search(&across, &curve, (0.1, 0.4), 10), None);
     }
 
     fn get_one_vector(u: [f64; 2]) -> Vector3 {

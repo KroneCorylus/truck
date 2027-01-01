@@ -417,6 +417,7 @@ pub fn derive_parameter_division_1d(input: TokenStream) -> TokenStream {
             let methods = methods! {
                 variants, trait_name,
                 fn parameter_division(&self, range: (f64, f64), tol: f64) -> (Vec<f64>, Vec<Self::Point>),
+                fn try_parameter_division(&self, range: (f64, f64), tol: f64) -> Option<(Vec<f64>, Vec<Self::Point>)>,
             };
             quote! {
                 #[automatically_derived]
@@ -445,6 +446,9 @@ pub fn derive_parameter_division_1d(input: TokenStream) -> TokenStream {
                     type Point = <#field_type as #trait_name>::Point;
                     fn parameter_division(&self, range: (f64, f64), tol: f64) -> (Vec<f64>, Vec<Self::Point>) {
                         self.0.parameter_division(range, tol)
+                    }
+                    fn try_parameter_division(&self, range: (f64, f64), tol: f64) -> Option<(Vec<f64>, Vec<Self::Point>)> {
+                        self.0.try_parameter_division(range, tol)
                     }
                 }
             }

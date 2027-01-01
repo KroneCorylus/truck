@@ -61,7 +61,7 @@ fn capped_feature(rectangular: bool, height: f64) -> (Solid, Vec<FaceID>) {
     } else {
         circle(2., 5.)
     };
-    let disk = builder::try_attach_plane(&[profile.clone()]).unwrap();
+    let disk = builder::try_attach_plane(std::slice::from_ref(&profile)).unwrap();
     let feature: Solid = builder::tsweep(&disk, Vector3::unit_z() * height);
     let top = base
         .face_iter()

@@ -290,7 +290,7 @@ impl<P: Copy + Tolerance + MetricSpace<Metric = f64>, C: Clone> Loops<P, C> {
             } else {
                 b - (b - a) * 1.0e-4
             };
-            curve.subs(t) - edge.front().point()
+            Some(curve.try_subs(t)? - edge.front().point())
         };
         let position = |incoming: &Edge<P, C>| {
             let candidates: Vec<_> = self
@@ -307,16 +307,16 @@ impl<P: Copy + Tolerance + MetricSpace<Metric = f64>, C: Clone> Loops<P, C> {
             }
             // Follow the next clockwise ray from the incoming edge's reverse. This
             // selects the face sector even when earlier cuts repeat the vertex.
-            let reverse = direction(&incoming.inverse());
+            let reverse = direction(&incoming.inverse())?;
             let n = normal(incoming.back().point())?;
-            Some(candidates.into_iter().min_by(|&(i, j), &(k, l)| {
-                let angle = |d: Vector3| {
-                    (-n.dot(reverse.cross(d)))
-                        .atan2(reverse.dot(d))
-                        .rem_euclid(std::f64::consts::TAU)
-                };
-                angle(direction(&self[i][j])).total_cmp(&angle(direction(&self[k][l])))
-            }))
+            let angle = |(i, j): (usize, usize)| {
+                let d = direction(&self[i][j])?;
+                let angle = (-n.dot(reverse.cross(d))).atan2(reverse.dot(d));
+                Some((angle.rem_euclid(std::f64::consts::TAU), (i, j)))
+            };
+            let angles: Vec<_> = candidates.into_iter().map(angle).collect::<Option<_>>()?;
+            let first = angles.into_iter().min_by(|a, b| a.0.total_cmp(&b.0));
+            Some(first.map(|(_, position)| position))
         };
         let a = position(&edge0)?;
         let b = position(&edge0.inverse())?;
@@ -468,67 +468,72 @@ fn projected_parameter<C, S>(curve: &C, surface: &S, v: &Vertex<Point3>) -> Opti
 where
     C: ParametricCurve3D + SearchNearestParameter<D1, Point = Point3>,
     S: ParametricSurface3D + SearchNearestParameter<D2, Point = Point3>, {
-    let (pt, t, _) = curve_surface_projection(curve, None, surface, None, v.point(), 100)?;
+    let (pt, t, _) = curve_surface_projection(curve, surface, v.point(), 100)?;
     v.set_point(pt);
     Some(t)
 }
 
+/// The point of `curve` on `surface` that Newton steps reach from `point`, with its parameters.
+/// Steps continue within tolerance, and the closest point wins, the earliest one in a tie.
 fn curve_surface_projection<C, S>(
     curve: &C,
-    curve_hint: Option<f64>,
     surface: &S,
-    surface_hint: Option<(f64, f64)>,
-    point: Point3,
+    mut point: Point3,
     trials: usize,
 ) -> Option<(Point3, f64, Point2)>
 where
     C: ParametricCurve3D + SearchNearestParameter<D1, Point = Point3>,
     S: ParametricSurface3D + SearchNearestParameter<D2, Point = Point3>,
 {
-    if trials == 0 {
-        return None;
-    }
-    let t = curve.search_nearest_parameter(point, curve_hint, 10)?;
-    let pt0 = curve.subs(t);
-    // A seam may lie entirely on the other surface. Project onto the exact curve
-    // first so the Newton step does not divide by a zero normal derivative.
-    let (cu, cv) = surface.search_nearest_parameter(pt0, surface_hint, 10)?;
-    let foot = surface.subs(cu, cv);
-    if pt0.near(&foot) {
-        // A split vertex is shared by curves on both supports, so being within
-        // tolerance of one is not enough: refine while Newton steps shrink the gap.
-        let gap = pt0.distance(foot);
-        let step =
-            (foot - pt0).dot(surface.normal(cu, cv)) / curve.der(t).dot(surface.normal(cu, cv));
-        if gap > TOLERANCE2 && trials > 1 && step.is_finite() {
-            let point = pt0 + step * curve.der(t);
-            if let Some(refined) =
-                curve_surface_projection(curve, Some(t), surface, Some((cu, cv)), point, trials - 1)
-            {
-                if refined.0.distance(surface.subs(refined.2.x, refined.2.y)) < gap {
-                    return Some(refined);
-                }
-            }
+    let (mut curve_hint, mut surface_hint) = (None, None);
+    let mut closest: Option<(f64, (Point3, f64, Point2))> = None;
+    let mut keep = |gap: f64, found| {
+        if closest.is_none_or(|(least, _)| gap < least) {
+            closest = Some((gap, found));
         }
-        return Some((pt0, t, Point2::new(cu, cv)));
-    }
-    let (u, v) = surface.search_nearest_parameter(point, surface_hint, 10)?;
-    let pt1 = surface.subs(u, v);
-    if point.near(&pt0) && point.near(&pt1) && pt0.near(&pt1) {
-        Some((point, t, Point2::new(u, v)))
-    } else {
+    };
+    for trials in (1..=trials).rev() {
+        let Some(t) = curve.search_nearest_parameter(point, curve_hint, 10) else {
+            break;
+        };
+        let Some(pt0) = curve.try_subs(t) else {
+            break;
+        };
+        // A seam may lie entirely on the other surface. Project onto the exact curve
+        // first so the Newton step does not divide by a zero normal derivative.
+        let Some((cu, cv)) = surface.search_nearest_parameter(pt0, surface_hint, 10) else {
+            break;
+        };
+        let foot = surface.subs(cu, cv);
+        if pt0.near(&foot) {
+            // A split vertex is shared by curves on both supports, so being within
+            // tolerance of one is not enough.
+            let gap = pt0.distance(foot);
+            keep(gap, (pt0, t, Point2::new(cu, cv)));
+            let step =
+                (foot - pt0).dot(surface.normal(cu, cv)) / curve.der(t).dot(surface.normal(cu, cv));
+            if gap <= TOLERANCE2 || trials == 1 || !step.is_finite() {
+                break;
+            }
+            point = pt0 + step * curve.der(t);
+            (curve_hint, surface_hint) = (Some(t), Some((cu, cv)));
+            continue;
+        }
+        let Some((u, v)) = surface.search_nearest_parameter(point, surface_hint, 10) else {
+            break;
+        };
+        let pt1 = surface.subs(u, v);
+        if point.near(&pt0) && point.near(&pt1) && pt0.near(&pt1) {
+            keep(point.distance(pt1), (point, t, Point2::new(u, v)));
+            break;
+        }
         let l = curve.der(t);
         let n = surface.normal(u, v);
         let t0 = (pt1 - pt0).dot(n) / l.dot(n);
-        curve_surface_projection(
-            curve,
-            Some(t),
-            surface,
-            Some((u, v)),
-            pt0 + t0 * l,
-            trials - 1,
-        )
+        point = pt0 + t0 * l;
+        (curve_hint, surface_hint) = (Some(t), Some((u, v)));
     }
+    closest.map(|(_, found)| found)
 }
 
 fn create_independent_loop<P, C, D>(mut poly_curve0: C) -> Wire<P, D>
@@ -708,8 +713,11 @@ where
                     .filter(|(_, curve)| curve.leader().windows(2).any(|p| !p[0].near2(&p[1])))
                     .filter(|(polyline, curve)| {
                         let periodic = |s: &S| s.u_period().is_some() || s.v_period().is_some();
-                        let point =
-                            curve.subs((curve.range_tuple().0 + curve.range_tuple().1) * 0.5);
+                        let (a, b) = curve.range_tuple();
+                        // The cut that needs this point reports that it is missing.
+                        let Some(point) = curve.try_subs((a + b) * 0.5) else {
+                            return true;
+                        };
                         if (periodic(&surface1)
                             && runs_along_geometric_boundary(curve, &geom_shell0[face_index0])
                             && !crosses_geometric_boundary(
@@ -1009,10 +1017,11 @@ where
     let mut parameters = vec![a, a + (b - a) * 0.25, a.midpoint(b), a + (b - a) * 0.75, b];
     parameters.extend(((a.floor() as usize + 1)..=(b.floor() as usize)).map(|i| i as f64));
     parameters.into_iter().all(|t| {
-        let p = curve.subs(t);
-        curves
-            .iter()
-            .any(|boundary| coincident::curve_parameter(boundary, p).is_some())
+        curve.try_subs(t).is_some_and(|p| {
+            curves
+                .iter()
+                .any(|boundary| coincident::curve_parameter(boundary, p).is_some())
+        })
     })
 }
 

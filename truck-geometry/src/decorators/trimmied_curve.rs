@@ -20,6 +20,8 @@ impl<C: ParametricCurve> ParametricCurve for TrimmedCurve<C> {
     #[inline(always)]
     fn subs(&self, t: f64) -> Self::Point { self.curve.subs(t) }
     #[inline(always)]
+    fn try_subs(&self, t: f64) -> Option<Self::Point> { self.curve.try_subs(t) }
+    #[inline(always)]
     fn der(&self, t: f64) -> Self::Vector { self.curve.der(t) }
     #[inline(always)]
     fn der2(&self, t: f64) -> Self::Vector { self.curve.der2(t) }
@@ -86,5 +88,12 @@ impl<C: ParameterDivision1D> ParameterDivision1D for TrimmedCurve<C> {
     type Point = C::Point;
     fn parameter_division(&self, range: (f64, f64), tol: f64) -> (Vec<f64>, Vec<Self::Point>) {
         self.curve.parameter_division(range, tol)
+    }
+    fn try_parameter_division(
+        &self,
+        range: (f64, f64),
+        tol: f64,
+    ) -> Option<(Vec<f64>, Vec<Self::Point>)> {
+        self.curve.try_parameter_division(range, tol)
     }
 }
